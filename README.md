@@ -1,25 +1,60 @@
+<div align="center">
+
 # Soc智能限频
 
-Android 的 CPU / GPU 频率封顶模块：平时按百分比限频，进游戏自动交还系统；附带 WebUI 与深度睡眠。
+**按百分比给 CPU / GPU 封顶，进游戏自动交还系统**
 
-作者：梦笙Mess1on & Ktwo
-适用：KernelSU / Magisk / APatch · arm64-v8a
+[![License](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
+[![Version](https://img.shields.io/badge/Version-V2.5%20Beta7-2f6bff.svg)](CHANGELOG.md)
+[![Platform](https://img.shields.io/badge/Platform-Android%20%C2%B7%20arm64--v8a-3ddc84.svg)](#安装)
+[![Root](https://img.shields.io/badge/Root-KernelSU%20%7C%20Magisk%20%7C%20APatch-orange.svg)](#安装)
+
+适用于 KernelSU / Magisk / APatch 的调频模块，附带 WebUI、深度睡眠与 Android 控制端。
+
+作者：梦笙Mess1on & Ktwo　·　[文档](#文档)　·　[配置](#配置)　·　[来源与许可](#来源与许可)
+
+</div>
+
+---
+
+## 它做什么
+
+- **平时限频**：按百分比封顶 CPU 各簇与 GPU，封顶值向下吸附到真实频点，绝不超过设定比例。
+- **游戏放开**：识别到游戏、满血应用或请求开机满血时撤掉模块自己的上限，把节点交还系统调度。
+- **什么 SoC 都能用**：按 `policy*` 频率表自动分档，不写死核心编号；内置主流骁龙 / 天玑平台的省电、均衡落档参数。
+- **两种策略**：固定百分比封顶，或按六态负载自动给目标的智能调度。
 
 ## 核心特性
 
 | 特性 | 说明 |
 |---|---|
 | 按簇自动分档 | 读每个 `policy*` 的频率表自动分档，不写死 CPU 编号；封顶值向下吸附到频点，绝不超过设定百分比 |
-| 芯片预设 | 全新安装默认「均衡」档；CPU/GPU 封顶页可一键套「省电 / 均衡」，覆盖 14 套骁龙/天玑落档参数；点预设会同时打开动态封顶并切到对应风格 |
-| 动态封顶 | 仅限频模式；页面一个开关；省电风格持续低载后把静置天花板收到 960MHz（按真实频点向上取，不低过硬件最低），下限放回硬件最低、hispeed 置 0；负载统计排除 CPU0；普通/智能模式的百分比不会超过厂商原始上限 |
-| 超大核离线 | 常态直接关掉最高频簇；游戏、满血应用、开机满血窗口先拉回在线（最多 2.5 秒）再交还，熄屏保持离线；开机完成前不执行，退出/停用会按账本还原 |
-| 应用分类 | 视频 / 社交 / 阅读自动分类，可手动调整；默认按本机芯片的三场景参数落档，每类可按 BIG / MID2 / MID / LITTLE 分别设 CPU 上限，GPU 0 = 跟随当前封顶百分比；分类按场景覆盖当前封顶，滑条只改草稿，点保存并确认后才写入 |
-| 智能调度 | 首页可在「限频 / 智能」间切换；智能按六态动态给目标，PSI/皮肤温/ADPF 只作辅助输入；页面可逐状态调 BIG/其他 CPU 上限、下限和 GPU，阈值/窗口/驻留可调；`CPU_PCT_*` 只当天花板 |
-| 游戏与分应用放开 | `games.txt` 认包名，进游戏解除封顶并把节点权限交还系统（只撤模块自己的帽，厂商已压低的游戏/热控上限保留）；`app_modes.conf` 支持 `full` / `keep` / 单独数值 |
-| 辅助调速器 | 按实测负载给每簇算上限（当前频率 × 负载 + 固定余量），绕开内核调速器过冲/过钝；低载自动交还，游戏/满血/熄屏不参与 |
+| 芯片预设 | 全新安装默认「均衡」档；一键套「省电 / 均衡」，覆盖多套骁龙 / 天玑落档参数；套用预设会同时打开动态封顶并切到对应风格 |
+| 动态封顶 | 仅限频模式生效；按负载分档收紧天花板，活动恢复时放回。与辅助调速器互斥，具体档位与生效值显示在状态页 |
+| 超大核离线 | 常态关掉最高频簇；游戏、满血应用、开机满血窗口先拉回在线（最多 2.5 秒）再交还，熄屏保持离线；开机完成前不执行，退出 / 停用按账本还原 |
+| 应用分类 | 视频 / 社交 / 阅读自动归类，可手动调整；每类可按 BIG / MID2 / MID / LITTLE 分别设 CPU 上限，GPU 0 = 跟随当前封顶。分类只收紧，不会抬高当前上限 |
+| 智能调度 | 「限频 / 智能」随时切换；智能按六态给目标，PSI、皮肤温、ADPF 只作辅助输入；可逐状态调 CPU / GPU 上限、阈值与驻留 |
+| 游戏与分应用放开 | `games.txt` 认包名，进游戏解除封顶并交还节点权限（只撤模块自己的帽，厂商已压低的游戏 / 热控上限保留）；`app_modes.conf` 支持 `full` / `keep` / 单独数值 |
+| 辅助调速器 | 按实测负载给每簇算上限（当前频率 × 负载 + 固定余量），绕开内核调速器过冲 / 过钝；低载自动交还，游戏 / 满血 / 熄屏不参与 |
 | GPU 多后端 | 高通 KGSL、MTK Mali devfreq、天玑 `gpufreqv2 limit_table`，以及老 MTK 的 `gpufreq_opp_dump` + GED `custom_upbound_gpu_freq` |
 | WebUI + 深度睡眠 | 页面调参 / 名单 / 建议；熄屏后 Doze 收口（force-idle + 白名单），可配豁免与唤醒榜 |
-| 参数导入 / 导出 | 维护页一键导出 `socfreq.conf`，粘贴导入；逐项校验、原子替换，失败不留半份配置 |
+| 参数导入 / 导出 | 一键导出 `socfreq.conf`，粘贴导入；逐项校验、原子替换，失败不留半份配置 |
+
+## 模块与 App
+
+模块 ZIP 负责全部判频与限频逻辑；Android App 只是它的**控制端**，不内置第二份守护。
+
+| | 模块版 | App |
+|---|---|---|
+| 限频、游戏识别、深睡 | `socfreqd` + `scripts/` | 调用已安装模块的同一份后端 |
+| 界面 | 管理器注入的 WebUI | 同一页面，原生外壳 |
+| 安装 / 卸载 | 模块管理器 | 由管理器负责，App 不代劳 |
+| 数据 | `/data/adb/soc_freqcap` | 同一份数据，两端改动互相同步 |
+
+- **先刷模块，再装 App。** 没刷模块时 App 只显示演示数据，不执行任何调频命令。
+- 装全新的 APK **不会**更新模块核心；核心只随模块 ZIP 发布。
+- 模块与 APK 建议使用同一版本，避免新页面调用旧后端不存在的接口。
+- App 另外提供 Android 无障碍入口，可把前台包名推给守护；管理器 WebUI 没有这项能力。
 
 ## 安装
 
@@ -41,63 +76,82 @@ Android 的 CPU / GPU 频率封顶模块：平时按百分比限频，进游戏�
 
 ## 更新
 
-管理器（Magisk / KernelSU / APatch）通过 `module.prop` 里的 `updateJson`
-读 [update.json](update.json)，线上 `versionCode` 更大时在模块卡片标出新版。
+管理器通过 `module.prop` 里的 `updateJson` 读 [update.json](update.json)，线上 `versionCode` 更大时在模块卡片标出新版。
 
-模块**只负责报版本号，不下载、不安装**，新版统一放网盘，地址写在
-`update.json` 的 `zipUrl`，并同步置顶在 [CHANGELOG.md](CHANGELOG.md)。
+模块**只负责报版本号，不下载、不安装**；安装包统一放网盘，地址写在 `update.json` 的 `zipUrl`，并同步置顶在 [CHANGELOG.md](CHANGELOG.md)。
 
 当前下载地址：[https://pan.quark.cn/s/ee8cc937ae5e](https://pan.quark.cn/s/ee8cc937ae5e)。
-点管理器里的「更新」会下载失败，这是预期行为：GitHub 只放版本号，安装包在夸克网盘，
-复制上面的地址下载 zip 后再手动安装。
+点管理器里的「更新」会下载失败，这是预期行为：GitHub 只放版本号，安装包在夸克网盘，复制地址下载 zip 后手动安装。
 
-历史版本安装包归档在 [releases/](releases/)。发版流程见
-[docs/cli.md](docs/cli.md) 的「版本检查」一节。
+历史版本安装包归档在 [releases/](releases/)。发版流程见 [docs/cli.md](docs/cli.md) 的「版本检查」一节。
 
-## 最小运行示例
+## 快速开始
 
 ```sh
-D=/data/adb/modules/soc_freqcap      # APatch: /data/adb/ap/modules/soc_freqcap
-$D/socfreqd status                 # 守护在不在、当前档位
-$D/socfreqd probe                  # 会封到多少（只读，不改任何东西）
+D=/data/adb/modules/soc_freqcap       # APatch: /data/adb/ap/modules/soc_freqcap
+$D/socfreqd status                    # 守护在不在、当前档位
+$D/socfreqd probe                     # 会封到多少（只读，不改任何东西）
+$D/socfreqd cores                     # 各簇当前频点与封顶
 ```
 
-WebUI：管理器模块页 → 打开 WebUI。首页徽标显示「常态限频中」或「游戏中 · 已解锁」。
+- **WebUI**：管理器模块页 → 打开 WebUI。首页徽标显示「常态限频中」「游戏中 · 已解锁」等状态。
+- **日志**：`/data/adb/soc_freqcap/socfreqd.log`；深睡日志在同目录 `dsleep.log`。
+- **暂停**：页面暂停会停止限频并还原节点；恢复后重新接管。停用、安全模式与暂停状态不会被打开 App 或 WebUI 自动解除。
 
-## 基本配置
+## 配置
 
-配置在 `/data/adb/soc_freqcap/socfreq.conf`，每项带注释；常用项：
+配置在 `/data/adb/soc_freqcap/socfreq.conf`，每项带注释。常用项：
 
 | 键 | 默认 | 说明 |
 |---|---|---|
-| `CPU_PCT_BIG` / `CPU_PCT_LITTLE` | 65 / 65 | 超大核 / 小核封顶百分比 |
-| `CPU_MIN_PCT_*` | 0 | 进阶最低频百分比，0 = 跟随系统；页面在 CPU 封顶里折叠 |
-| `CPU_FLOOR_M` | 0 | M 簇封顶下限（Hz，0=不设）；动态封顶/智能/温控/电量偏移都不会把它压到该值以下。Find N5 设 1785600 |
-| `CPU_PCT_MID` / `CPU_PCT_MID2` | 66 / 64 | 中间两档（4 簇以上机型用） |
+| `CPU_PCT_BIG` / `CPU_PCT_MID2` / `CPU_PCT_MID` / `CPU_PCT_LITTLE` | 65 / 64 / 66 / 65 | 四簇封顶百分比；没有的簇忽略 |
+| `CPU_MIN_PCT_*` | 0 | 进阶最低频百分比，0 = 跟随系统 |
+| `CPU_FLOOR_M` | 0 | M 簇封顶下限（Hz，0 = 不设）；动态封顶 / 智能 / 温控 / 电量偏移都不会压到该值以下 |
 | `GPU_PCT` | 45 | GPU 封顶百分比 |
 | `STRATEGY` | cap | `cap` 固定百分比封顶；`smart` 六态智能调度，百分比只当天花板 |
-| `APP_SWITCH_TIER` | 2 | 智能模式切前台首拍预热档：0=关、1=轻载、2=中载、3=重载 |
-| `SCREEN_POLICY` | cap | 熄屏保持封顶（默认开，页面一个开关）；关 = `uncap` 交还系统；高级用户可手工写 `keep` |
-| `CAP_BACKEND` | auto | CPU 封顶第二道锁：自动叠加 MTK PPM；`sysfs` 可一键退回只写 sysfs。高通 msm 为实验性强制项。隐藏项，无页面开关 |
+| `APP_SWITCH_TIER` | 0 | 智能模式切前台首拍预热档：0 = 关、1 = 轻载、2 = 中载、3 = 重载 |
+| `SCREEN_POLICY` | cap | 熄屏保持封顶；`uncap` 熄屏交还系统；高级用户可手工写 `keep` |
+| `CAP_BACKEND` | auto | CPU 封顶第二道锁：自动叠加 MTK PPM；`sysfs` 退回只写 sysfs。隐藏项，无页面开关 |
 | `INTERVAL` | 5 | 巡检间隔（秒） |
 
 数值会被夹回合法区间，调速器名只认白名单。完整键表、分应用档位、实时偏移（PSI / 温控 / 电量阶梯）见 [配置文档](docs/configuration.md)。
 
 ## 智能调度
 
-首页「调度策略」可在「限频 / 智能」间切换，对应 `socfreq.conf` 的 `STRATEGY=cap|smart`。
+首页「调度策略」可在「限频 / 智能」间切换，对应 `STRATEGY=cap|smart`。
 
-| 负载状态 | 目标 |
+| 负载状态 | 目标（通用比例） |
 |---|---|
 | 空闲 | 天花板 ×45% |
 | 轻载 | 天花板 ×65% |
 | 中载 | 天花板 ×85% |
 | 重载 | 天花板 ×100% |
 
-每个簇按自己的 `CPU_PCT_*` 算，m=3/4 机型的中间档也一样；重载就是天花板。
-CPU 用全核平均 80/60%、GPU 90/80/65%，2 秒一拍；升档 4s、降档 10s。
-智能模式由 FSM 独占：动态封顶、PSI 借额度和实时温控都不生效；动态封顶开关仍可切换并保留选择，切回限频后恢复；电量阶梯仍保留。
+每个簇按自己的 `CPU_PCT_*` 算，重载就是天花板；部分机型对超大核与主簇另有细分比例。
+切换带驻留与回差，参数可在页面调整。
+智能模式由 FSM 独占：动态封顶、PSI 借额度和实时温控都不生效；电量阶梯仍保留。
 插电时充电地板仍会把目标抬高，省电对比请拔电。游戏、满血、熄屏交还三条路径两种策略完全一样。
+
+## 模块目录
+
+```text
+/data/adb/modules/soc_freqcap/     # 模块本体（升级会重建）
+├── socfreqd                       # 守护（静态 aarch64）
+├── webroot/                       # WebUI 与 api.sh
+├── scripts/deep_sleep.sh          # 深睡脚本
+├── adapt/                         # 芯片适配表
+└── module.prop
+
+/data/adb/soc_freqcap/             # 可变数据（升级保留）
+├── socfreq.conf                   # 运行配置
+├── games.txt / app_modes.conf / app_categories.conf
+├── dsleep.conf                    # 深睡与白名单
+├── run/                           # 状态、账本、pid
+└── socfreqd.log / dsleep.log
+```
+
+卸载会先停止守护、按账本还原被改过的节点，再删除模块目录和整个 `/data/adb/soc_freqcap`
+（配置、名单、日志一并删除）。需要保留配置请先导出或自行备份。
 
 ## 文档
 
@@ -113,6 +167,19 @@ CPU 用全核平均 80/60%、GPU 90/80/65%，2 秒一拍；升档 4s、降档 10
 | [排查与恢复](docs/troubleshooting.md) | 卸载残留、管理器输出、已知边界 |
 | [开发与自检](docs/development.md) | 文件清单、测试命令、从源码编译 |
 
-## License
+## 反馈
 
-源码公开：可以查看、复制源码，并为了自己的设备修改、编译和使用（含个人备份）。**不允许再分发**（打包、转载、上架、随成品或链接提供下载），**不允许任何商业用途**（销售、收费、广告变现等）。修改版同样适用；商业或再分发授权需事先取得作者书面同意。完整条款以 [LICENSE](LICENSE) 为准。
+- 问题与建议：[GitHub Issues](https://github.com/Mess1on/Soc-Freqcap/issues)
+- 提交问题请附：机型 / 系统 / 管理器版本、`socfreqd status` 输出、`socfreqd.log` 末尾若干行，以及复现步骤。
+- 涉及具体的应用名单或账号信息，请先自行删减。
+
+## 来源与许可
+
+本项目以 **GNU General Public License v3.0（GPL-3.0）** 发布，版权归 梦笙Mess1on & Ktwo 所有。
+完整条款见 [LICENSE](LICENSE)，来源、派生关系与再分发要求见 [NOTICE.md](NOTICE.md)。
+
+- **[Kin](https://github.com/kktwo2923-creator/Kin)**（GPL-3.0）：智能调度交互、应用画像与前台检测思路对齐其实现。
+- **「动态智能限频」分支**（自适配动态限频 / `powerd_freqcap`）：限频策略、六态调度与前台检测调整来自该分支。
+- **上游模块 [Mess1on/Soc-Freqcap](https://github.com/Mess1on/Soc-Freqcap)**：模块外壳、WebUI 与守护的原始实现。
+
+再分发时请保留版权与许可证声明、提供完整对应源码，并让修改版继续以 GPL-3.0 授权。本软件不提供任何担保。

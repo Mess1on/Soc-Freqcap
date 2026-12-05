@@ -190,7 +190,8 @@ gcc -static -O2 -std=gnu11 -I tools/musl_shim \
 # 2) 模块包（WebUI + 核心）
 zip -qr soc_module.zip module.prop service.sh customize.sh uninstall.sh \
   action.sh post-fs-data.sh socfreq.conf games.txt app_modes.conf \
-  app_categories.conf vendors.txt socfreqd webroot scripts adapt META-INF
+  app_categories.conf vendors.txt socfreqd webroot scripts adapt META-INF \
+  LICENSE NOTICE.md
 
 # 3) App（WebUI 在 assets 里，必须重编）
 cd app && ./gradlew assembleRelease
