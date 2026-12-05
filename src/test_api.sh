@@ -105,7 +105,7 @@ ok "$(A conf_set_many CPU_PCT_BIG=55 2>&1)" "OK 1" "值没变的键照常计入�
 BATCHOUT=$(A conf_set_many CPU_PCT_BIG=66 CPU_PCT_BIG=999 2>&1); BRC=$?
 ok "$BRC" "7" "批量遇到坏值返回非零（7）"
 ok "$(printf '%s' "$BATCHOUT" | grep -c 'CPU_PCT_BIG')" "1" "错误里点名是哪个键，不是一句 WRITE"
-ok "$(A conf_get | sed -n 's/^CPU_PCT_BIG=//p')" "66" "坏值之前那几条已经生效（和逐条保存同语义）"
+ok "$(A conf_get | sed -n 's/^CPU_PCT_BIG=//p')" "55" "坏值拒绝整批，原有值不变（与导入事务同语义）"
 A conf_set_many CPU_PCT_BIG=60 CPU_PCT_MID2=65 >/dev/null
 reject conf_set_many
 reject conf_set_many CPU_PCT_BIG

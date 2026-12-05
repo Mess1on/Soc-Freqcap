@@ -9,9 +9,7 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import java.io.ByteArrayInputStream
-import java.io.ByteArrayOutputStream
 import java.io.IOException
-import java.io.InputStream
 
 /**
  * 把 APK 里的 WebUI 以 https://appassets.local/ 的形式提供给 WebView。
@@ -25,71 +23,30 @@ class AssetClient(private val ctx: Context) : WebViewClient() {
     companion object {
         const val ORIGIN = "https://appassets.local"
         const val HOME = "$ORIGIN/webroot/index.html"
-
-        /**
-         * 桥必须叫 kernelsu：WebUI 的 exec() 按 kernelsu → ksu → mm → magisk 挑接口，
-         * 名字对不上就走不到 Promise 分支。
-         */
-        private fun buildShim(): String = """
-            (function(){
-              if(typeof SOC_APP_NATIVE==='undefined'){return;}
-              var R='';try{R=SOC_APP_NATIVE.modRoots()||'';}catch(e){R='';}
-              window.SOC_APP={modRoots:function(){return R;}};
-              var cbs={};
-              window.__sfcb=function(id,json){
-                var f=cbs[id];if(!f){return;}delete cbs[id];
-                var o;try{o=JSON.parse(json);}catch(e){o={code:-1,stdout:'',stderr:'回调数据损坏'};}
-                f(o);
-              };
-              window.kernelsu={exec:function(cmd){
-                return new Promise(function(res){
-                  var id='sf'+Math.random().toString(36).slice(2);
-                  cbs[id]=res;
-                  try{SOC_APP_NATIVE.execAsync(String(cmd),id);}
-                  catch(e){delete cbs[id];res({code:-1,stdout:'',stderr:String(e)});}
-                });
-              }};
-            })();
-        """.trimIndent()
     }
-
-    private val injectJs: String = buildShim()
 
     override fun shouldInterceptRequest(
         view: WebView,
         request: WebResourceRequest
     ): WebResourceResponse? {
-        val u = request.url ?: return null
-        val scheme = u.scheme
-        val host = u.host
-        if (scheme != "https" || host != "appassets.local") return null
-
-        var path = u.path
-        if (path.isNullOrEmpty() || path == "/") path = "/webroot/index.html"
-        if (path.contains("..")) return notFound()
-
-        val assetPath = "module$path"
+        val u = request.url
+        // 图标通过模块/PackageManager 返回的 data:image URL 渲染，不走网络。
+        if (!request.isForMainFrame && u.scheme == "data" && u.schemeSpecificPart.startsWith("image/")) return null
+        if (u.scheme != "https" || u.host != "appassets.local" || (u.port != -1 && u.port != 443)) return notFound()
+        val path = u.path ?: return notFound()
+        if (!path.startsWith("/webroot/") || path.split('/').any { it == ".." }) return notFound()
         return try {
-            if (path.endsWith("/index.html")) {
-                val html = readAsset(assetPath) ?: return notFound()
-                val out = inject(html)
-                val headers = HashMap<String, String>()
-                headers["Cache-Control"] = "no-store"
-                WebResourceResponse(
-                    "text/html", "utf-8",
-                    ByteArrayInputStream(out.toByteArray(Charsets.UTF_8))
-                ).apply { responseHeaders = headers }
-            } else {
-                val input: InputStream = ctx.assets.open(assetPath, AssetManager.ACCESS_STREAMING)
-                WebResourceResponse(mimeOf(path), null, input)
+            val input = ctx.assets.open(path.removePrefix("/"), AssetManager.ACCESS_STREAMING)
+            WebResourceResponse(mimeOf(path), if (path.endsWith(".html")) "utf-8" else null, input).apply {
+                if (path.endsWith(".html")) responseHeaders = mapOf("Cache-Control" to "no-store")
             }
-        } catch (e: IOException) {
+        } catch (_: IOException) {
             notFound()
         }
     }
 
     override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
-        openOutside(request.url)
+        if (request.isForMainFrame) openOutside(request.url) else true
 
     @Deprecated("Deprecated in Java")
     @Suppress("DEPRECATION")
@@ -117,43 +74,9 @@ class AssetClient(private val ctx: Context) : WebViewClient() {
     }
 
     private fun notFound(): WebResourceResponse = WebResourceResponse(
-        "text/plain", "utf-8",
+        "text/plain", "utf-8", 404, "Not Found", emptyMap(),
         ByteArrayInputStream("not found".toByteArray())
     )
-
-    private fun readAsset(assetPath: String): String? {
-        var input: InputStream? = null
-        return try {
-            input = ctx.assets.open(assetPath, AssetManager.ACCESS_STREAMING)
-            val b = ByteArrayOutputStream()
-            val buf = ByteArray(16384)
-            while (true) {
-                val n = input.read(buf)
-                if (n <= 0) break
-                b.write(buf, 0, n)
-            }
-            String(b.toByteArray(), Charsets.UTF_8)
-        } catch (e: IOException) {
-            null
-        } finally {
-            try {
-                input?.close()
-            } catch (ignored: Exception) {
-            }
-        }
-    }
-
-    /** 在 <head> 之后插入桥；找不到 head 就插在最前面，宁可早不要晚。 */
-    private fun inject(html: String): String {
-        val tag = "<script>$injectJs</script>"
-        val i = html.indexOf("<head>")
-        return if (i >= 0) {
-            val at = i + "<head>".length
-            html.substring(0, at) + tag + html.substring(at)
-        } else {
-            tag + html
-        }
-    }
 
     private fun mimeOf(path: String): String {
         val p = path.lowercase()

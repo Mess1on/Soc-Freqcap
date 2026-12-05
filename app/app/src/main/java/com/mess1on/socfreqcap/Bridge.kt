@@ -8,65 +8,46 @@ import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import org.json.JSONObject
 
-/**
- * 注入到 WebView 的原生对象（window.SOC_APP_NATIVE）。
- *
- *  - modRoots()：告诉 WebUI 模块根在哪
- *  - execAsync(cmd, cbId)：跑一条 root 命令，完成后回调 window.__sfcb(cbId, json)
- *
- * 用回调而不是让 exec 直接返回：addJavascriptInterface 只能返回基础类型，
- * 而 WebUI 需要 {code, stdout, stderr} 三样东西；同步阻塞 JS 线程等 su 也不行。
- */
-class Bridge(private val webView: WebView) {
-
+/** Native adapter for the same WebUI root API used by module managers. */
+class Bridge(private val webView: WebView, private val activity: MainActivity) {
     private val ui = Handler(Looper.getMainLooper())
 
     @JavascriptInterface
-    fun setDark(dark: Int) {
-        MainActivity.CUR?.fromWebDark(dark != 0)
-    }
+    fun setDark(dark: Int) = activity.fromWebDark(dark != 0)
 
     @JavascriptInterface
-    fun redeploy() {
-        MainActivity.CUR?.fromWebRedeploy()
-    }
+    fun setTab(tab: String) = activity.fromWebTab(tab)
 
     @JavascriptInterface
-    fun modRoots(): String = "/data/adb/modules"
+    fun setStatus(label: String, kind: String) = activity.fromWebStatus(label, kind)
+
+    @JavascriptInterface
+    fun moduleRoot(): String = activity.moduleRoot()
+
+    @JavascriptInterface
+    fun isDemo(): Boolean = moduleRoot().isEmpty()
 
     @JavascriptInterface
     fun execAsync(cmd: String?, cbId: String?) {
-        if (cmd == null || cbId == null) return
-        android.util.Log.i("SocExec", "call " + cbId + " :: " + cmd.take(120))
-        RootShell.exec(cmd, 8000) { r ->
-            android.util.Log.i("SocExec", "ret " + cbId + " code=" + r.code + " out=" + (r.out ?: "").take(80) + " err=" + (r.err ?: "").take(80))
-            val json = try {
-                JSONObject()
-                    .put("code", r.code)
-                    .put("stdout", r.out ?: "")
-                    .put("stderr", r.err ?: "")
-                    .toString()
-            } catch (e: Exception) {
-                """{"code":-1,"stdout":"","stderr":"回调序列化失败"}"""
-            }
-            /* 函数名里带 cbId：原来用 window.__sfcb(id, json) 查表，
-               实测回调到了但表里找不到对应 id（页面可能重载过），
-               改成"一调用一个全局函数"，不存在查不到的情况。 */
-            val fn = "__sfcb_" + cbId
-            val js = "window['" + fn + "'] && window['" + fn + "'](" + JSONObject.quote(json) + ")"
-            ui.post {
-                try {
-                    android.util.Log.i("SocExec", "eval " + js.take(100))
-                    webView.evaluateJavascript(js, null)
-                } catch (ignored: Throwable) {
-                }
-            }
+        if (cmd == null || cbId == null || !Regex("cb_[a-z0-9]{1,48}").matches(cbId)) return
+        if (isDemo()) {
+            reply(cbId, -1, "", "E/NO_MODULE")
+            return
+        }
+        RootShell.exec(cmd, 10000) { r ->
+            reply(cbId, if (r.timeout) -1 else r.code, r.out.orEmpty(),
+                if (r.timeout) "执行超时" else r.err.orEmpty())
         }
     }
 
-    /** 当前是否演示模式（未安装模块）。 */
-    @JavascriptInterface
-    fun isDemo(): Boolean = MainActivity.CUR?.isDemoMode() ?: false
+    private fun reply(cbId: String, code: Int, out: String, err: String) {
+        val json = JSONObject().put("code", code).put("stdout", out).put("stderr", err).toString()
+        val key = JSONObject.quote("__sfcb_$cbId")
+        val data = JSONObject.quote(json)
+        ui.post {
+            if (!activity.isDestroyed) webView.evaluateJavascript("if (window[$key]) window[$key]($data)", null)
+        }
+    }
 
     /** 本机已安装的第三方应用：pkg\t名称，一行一个。 */
     @JavascriptInterface
@@ -75,7 +56,7 @@ class Bridge(private val webView: WebView) {
             val pm = webView.context.packageManager
             pm.getInstalledApplications(0)
                 .filter { (it.flags and android.content.pm.ApplicationInfo.FLAG_SYSTEM) == 0 }
-                .map { it.packageName + "\t" + pm.getApplicationLabel(it).toString() }
+                .map { it.packageName + "\t" + pm.getApplicationLabel(it).toString().replace(Regex("[\\t\\r\\n]+"), " ") }
                 .sorted()
                 .joinToString("\n")
         } catch (e: Throwable) {

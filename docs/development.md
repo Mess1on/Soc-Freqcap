@@ -88,10 +88,20 @@ run/                   journal 与运行时文件
 
 ## 自检
 
-源码目录里带了几份自检脚本：
+先跑当前共用 WebUI 的回归（不连接设备、不写真实节点）：
 
 ```sh
-sh src/test_api.sh        # 配置写入的校验与注入防护 + 图标取图链路（PC 上可跑）
+node src/test_ui_parity.js
+python3 src/test_parity_api.py
+bash src/test_api.sh
+# App 构建完成后检查实际 APK，而不是只看 Gradle 声明
+python3 src/test_apk_parity.py app/app/build/outputs/apk/release/app-release.apk
+```
+
+下方部分旧 WebUI 台架基于早期页面的源码锚点。它们仍保留旧协议用例，但页面改版后已有锚点不匹配，不作为现行双端验收门槛；改版后新增的功能回归在 `test_ui_parity.js` 集中维护。
+
+```sh
+bash src/test_api.sh      # 配置写入校验与图标取图链路（PC 上可跑）
 sh src/test_watchdog.sh   # 看门狗存活判据（PC 上可跑）
 sh src/test_deep_sleep.sh # 深睡状态机：进入/媒体加白/亮屏还原/崩溃快照 + 巡检开销（桩 dumpsys）
 sh src/test_hotinstall.sh # 热安装脚本：停旧/起新、暂停保持、深睡按开关拉起

@@ -3,47 +3,28 @@ plugins {
     id 'org.jetbrains.kotlin.plugin.compose'
 }
 
-// 模块源码目录：构建时把 payload 同步进 assets，不在本仓库复制第二份。
-// 布局假设：Desktop\Soc智能限频\ 下同时放着模块仓库 Soc智能限频\ 和本工程 Soc智能限频_App\
-// 可用 -PmoduleDir=... 覆盖（CI 或换机器时用）。
+// App 是模块的控制器，页面资源只有仓库根 webroot 一份；后端留在已安装模块。
 def moduleDir = project.findProperty('moduleDir')
-        ?: new File(project.rootDir, '../Soc智能限频').getCanonicalPath()
+        ? project.file(project.property('moduleDir')) : project.rootDir.parentFile
+def webUiDir = new File(moduleDir, 'webroot')
+def webUiAssets = ['index.html', 'icon.png', 'reward-wechat.jpg', 'reward-alipay.png']
+def webUiOutput = layout.buildDirectory.dir('generated/webUiAssets')
 
-def payloadFiles = [
-        'service.sh', 'customize.sh', 'uninstall.sh', 'action.sh',
-        'post-fs-data.sh', 'socfreq.conf', 'games.txt', 'app_modes.conf',
-        'app_categories.conf', 'vendors.txt', 'module.prop'
-]
-def payloadDirs = ['adapt', 'scripts', 'webroot']
-
-def syncPayload = tasks.register('syncPayload', Sync) {
-    into layout.buildDirectory.dir('generated/moduleAssets/module')
-    from(moduleDir) {
-        payloadFiles.each { f -> include f }
-        payloadDirs.each { d -> include "$d/**" }
-        // scripts/hotinstall.sh 是模块管理器热安装专用的，App 用不到；
-        // 留着会让 customize.sh 的 set_perm 去 chmod 一个不存在的路径。
-        exclude 'scripts/hotinstall.sh'
-        // 图标缓存目录如果有，不要打进来
-        exclude 'webroot/icon/**'
-        /* App 只负责界面：守护、脚本、适配表、模块元数据都归刷进管理器的模块。
-           以前这些全打进来（~900KB），是"单 App 自带 payload"的遗留。 */
-        exclude 'socfreqd'
-        exclude 'scripts/**'
-        exclude 'adapt/**'
-        exclude '**/*.sh'
-        exclude 'META-INF/**'
-        exclude 'module.prop'
-        exclude 'update.json'
-        exclude 'src/**'
-        exclude 'docs/**'
-    }
-    // 没有源目录时直接报错，别产出一个"能装但跑不起来"的空壳
-    doFirst {
-        if (!new File(moduleDir, 'socfreqd').exists()) {
-            throw new GradleException("找不到模块 payload：${moduleDir}（用 -PmoduleDir=... 指定）")
+def verifyWebUiSource = tasks.register('verifyWebUiSource') {
+    doLast {
+        def missing = webUiAssets.findAll { !new File(webUiDir, it).isFile() }
+        if (missing) {
+            throw new GradleException("WebUI 资源不完整：${webUiDir} 缺少 ${missing}（可用 -PmoduleDir=... 指定）")
         }
     }
+}
+def syncWebUi = tasks.register('syncWebUi', Sync) {
+    dependsOn verifyWebUiSource
+    from(webUiDir) {
+        include(webUiAssets)
+        into 'webroot'
+    }
+    into webUiOutput
 }
 
 android {
@@ -54,16 +35,14 @@ android {
         applicationId 'com.mess1on.socfreqcap'
         minSdk 23
         targetSdk 34
-        // 与模块版同一条版本线：改了内核版本就跟着改，WebUI 的「关于」读的是 payload 里的 module.prop
+        // App 版本；设备页另从已安装模块读取核心版本。
         versionCode 25015
         versionName 'V2.5 Beta7'
     }
 
     sourceSets {
         main {
-            assets.srcDirs += layout.buildDirectory.dir('generated/moduleAssets')
-            assets.srcDirs += layout.buildDirectory.dir('generated/daemon')
-            java.srcDirs += 'src/main/java'
+            assets.setSrcDirs([webUiOutput])
         }
     }
 
@@ -110,14 +89,9 @@ android {
         checkReleaseBuilds false
     }
 
-    // 守护二进制不做压缩：解包更快，也避免 AssetManager 的压缩流在某些
-    // ROM 上读长文件时返回截断（历史上见过，虽然与本项目无关）。
-    androidResources {
-        noCompress 'socfreqd'
-    }
 }
 
-tasks.named('preBuild') { dependsOn syncPayload }
+tasks.named('preBuild') { dependsOn syncWebUi }
 
 // 对外发布用的文件名：Soc智能限频_V2.5_Beta2.apk
 // 桌面显示名不带版本（strings.xml 的 app_name），版本只体现在这里和「关于」页，
@@ -135,31 +109,6 @@ tasks.register('exportApk') {
         println "已导出：${dst.absolutePath}"
     }
 }
-
-// 守护二进制必须带 APK 版路径重编，不能直接用模块目录里那份（见脚本注释）。
-// 单独一个 assets 根，不能写进 syncPayload 的输出目录：Sync 每次都会把目标目录
-// 清成"只剩源里有的文件"，第二次构建时 socfreqd 会被删掉，而 buildAppDaemon
-// 因为输入没变处于 UP-TO-DATE 不会重新生成 —— 结果是打出一个没有守护的包。
-def daemonOut = layout.buildDirectory.file('generated/daemon/module/socfreqd')
-def buildDaemon = tasks.register('buildAppDaemon', Exec) {
-    dependsOn syncPayload
-    def script = new File(project.rootDir, 'tools/build_app_daemon.ps1')
-    def outFile = daemonOut.get().asFile
-    inputs.dir(new File(moduleDir, 'src'))
-    inputs.file(script)
-    outputs.file(outFile)
-    commandLine 'powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass',
-            '-File', script.absolutePath,
-            '-ModuleDir', moduleDir,
-            '-Out', outFile.absolutePath,
-            '-ForceNdk'          /* 只上安卓：走 NDK/bionic，不用 musl */
-}
-
-// Linux 沙箱没有 PowerShell/NDK：跳过重编守护，使用预置二进制（真机构建请用 Windows 脚本）
-if (!project.hasProperty('skipDaemon')) {
-    tasks.named('preBuild') { dependsOn buildDaemon }
-}
-
 
 dependencies {
     implementation platform('androidx.compose:compose-bom:2026.05.01')

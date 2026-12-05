@@ -93,6 +93,11 @@ api_write_lock() {
   done
   printf '%s\n' "$$" > "$_lk/pid" 2>/dev/null
   _API_LOCK_HELD=1
+  # die() 和中断也释放锁；下一次进来不会反复清理正常退出的进程。
+  trap 'api_write_unlock' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  trap 'exit 129' HUP
 }
 api_write_unlock() {
   [ "$_API_LOCK_HELD" = "1" ] || return 0
@@ -203,10 +208,13 @@ st_status() {
   _hw=$("$BIN" export 2>/dev/null) || die "DUMP" 3
   [ -n "$_hw" ] || die "DUMP" 3
   printf '%s\n' "$_hw"
+  printf 'disabled=%s\n' "$(module_disabled && echo 1 || echo 0)"
   # 状态文件在数据目录下（守护的 RUN_DIR/status）。
   # 兼容读一份 $ROOT/run/status：老装机残留仍在模块目录时，
   _st=""
   for _f in "$STATUS" "$ROOT/run/status"; do
+    # export 已由核心查过锁与真实进程，旧 status 文件不能证明 daemon 仍在。
+    if printf '%s\n' "$_hw" | grep -Fxq 'alive=0'; then break; fi
     [ -f "$_f" ] || continue
     _st=$(grep -E '^(state|screen|soff|soff_keep|game_pkg|reason|fg|fgsrc|fgtype|alpha|acnf|abkt|app_mode|app_big|app_little|app_gpu|pid|capbe|dlt|batt|bcut|stall|psib|avg10|psiv|temp|skin|adpf|cur|pw|chg|psi|th|psifrz|strat|ntier|smart|fsm|prime|still|sup|cat|src|gsrc|fsmrs|fsmw|hr|hrv|hrs|hrh|catcpu|catgpu|lrn|lim|lmsrc|limt0|liml0|limt1|liml1|limt2|liml2|supup|supfall|supbusy|suprel|supstuck0|supstuck1|supstuck2|supstuck3|tick|fgprobe|gminw|cminw|cminf|cminpaused|cming)=' "$_f" 2>/dev/null)
     [ -n "$_st" ] && break
@@ -316,8 +324,9 @@ st_about() {
 cfg_get() {
   [ -f "$CONF" ] || die "NO_CONF" 4
   # 一次 awk 读完整份配置：逐键起 sed 会产生两百多次进程。
-  CONF="$CONF" KEYS="$KEYS CPU_GOVERNOR" awk '
+  FORMAT="${1:-ui}" KEYS="$KEYS CPU_GOVERNOR" awk '
     BEGIN {
+      mode = ENVIRON["FORMAT"]
       n = split(ENVIRON["KEYS"], ks, " ")
       for (i = 1; i <= n; i++) want[ks[i]] = 1
     }
@@ -333,9 +342,15 @@ cfg_get() {
       val[k] = v
     }
     END {
-      for (i = 1; i <= n; i++) print ks[i] "=" ((ks[i] in val) ? val[ks[i]] : "")
+      for (i = 1; i <= n; i++) {
+        k = ks[i]
+        if (mode == "export" && (!(k in val) ||
+            (val[k] == "" && k !~ /^(CPU_GOVERNOR|SCREEN_STATE_PATH|BATT_CURRENT_PATH|CAMERA_HOLD_PKGS)$/))) continue
+        print k "=" ((k in val) ? val[k] : "")
+      }
     }
-  ' "$CONF"
+  ' "$CONF" || die "NO_CONF" 4
+  [ "${1:-ui}" = "ui" ] || return 0
   # 荣耀 / 华为内核不切换调速器（守护侧同一判断，见 socfreqd.c 的
   case "$(getprop ro.product.brand 2>/dev/null | tr 'a-z' 'A-Z') $(getprop ro.product.manufacturer 2>/dev/null | tr 'a-z' 'A-Z')" in
     *HONOR*|*HUAWEI*|*SAMSUNG*) printf 'gov_locked=1\n' ;;
@@ -355,6 +370,13 @@ cfg_set() {
     case "$_v" in uncap|keep|cap|cap_off) ;; *) die "BAD_POLICY" ;; esac
   elif [ "$_k" = SCREEN_STATE_PATH ] || [ "$_k" = BATT_CURRENT_PATH ]; then
     case "$_v" in ''|/sys/*) ;; *) die "BAD_PATH" ;; esac
+  elif [ "$_k" = CAMERA_HOLD_PKGS ]; then
+    _camera_rest=$_v
+    case "$_camera_rest" in ,*|*,|*,,*) die "BAD_PKG" ;; esac
+    while [ -n "$_camera_rest" ]; do
+      is_package "${_camera_rest%%,*}" || die "BAD_PKG"
+      case "$_camera_rest" in *,*) _camera_rest=${_camera_rest#*,} ;; *) break ;; esac
+    done
   elif [ "$_k" = BATT_CURRENT_UNIT ]; then
     case "$_v" in auto|ua|ma) ;; *) die "BAD_UNIT" ;; esac
   elif [ "$_k" = SUP_STYLE ]; then
@@ -522,8 +544,7 @@ cmd_conf_set_many() {
   cmd_conf_import_many "$@"
 }
 
-# 导入参数：先在一份临时副本上逐项验证/写入，全部成功才原子替换。
-# 和 conf_set_many 的区别是"失败不留半份"，导入一整份配置时，不能
+# 导入/批量保存共用事务：在临时副本验证全部字段，只一次原子替换。
 cmd_conf_import_many() {
   [ "$#" -gt 0 ] || die "BAD_ARGS"
   # 成对阈值按"本批最终值"校验：逐键看临时文件时，结果会随参数顺序变化
@@ -715,10 +736,9 @@ preset_apply() {
   _add TH_LOW           "$(_preset_val default_th_low)"
   _add PSI_GAIN         "$(_preset_val default_psi_gain)"
   _add CPU_FLOOR_M      "$(_preset_val default_cpu_floor_m)"
-  # 省电预设同时打开动态封顶（省电风格 = 静置 960MHz 静态低功耗）；
+  # 预设是一个批次；不要由 UI 再分开改压制或已停用的主动温控。
   _add SUPPRESS         1
   _add SUP_STYLE        "$_mode"
-  # 四条策略随预设一起落（与 WebUI 的两个预设按钮同一语义）：
   _add TH_CAP           0
   _add PSI_ADAPT        0
   _add CHG_UNCAP        1
@@ -734,7 +754,7 @@ preset_apply() {
 # 名单中已安装在设备上的项。
 # 所以行尾必须在这里就干净：带 \r 的行 -x 永远判不相等。
 _installed_set() {
-  pm list packages 2>/dev/null | sed -n 's/^package://p' \
+  { pm list packages 2>/dev/null; pm list packages --user all 2>/dev/null; } | sed -n 's/^package://p' \
     | awk '{print $1}' | tr -d '\r' | grep -v '^$' | sort
 }
 
@@ -1215,6 +1235,54 @@ cat_move() {
   printf 'OK %s=%s\n' "$_p" "$_c"
 }
 
+# 应用场景由模块保存。分批 UI 请求也只改一次每份名单，避免逐包抢锁。
+app_scene_set() {
+  _scene=${1:-}; shift
+  case "$_scene" in none|game|video|social|reading) ;; *) die "BAD_CAT" ;; esac
+  [ "$#" -ge 1 ] && [ "$#" -le 300 ] || die "BAD_ARGS"
+  for _pkg in "$@"; do is_package "$_pkg" || die "BAD_PKG"; done
+  _cat_init || die "WRITE" 5
+  _pkgs="$*"
+  _list_in=/dev/null; _modes_in=/dev/null
+  [ ! -f "$LIST" ] || _list_in=$LIST
+  [ ! -f "$MODES" ] || _modes_in=$MODES
+  _stage=$(mktemp -d "$DATA/.scene.XXXXXX") || die "WRITE" 5
+  # 先生成所有副本再提交；移动分类会清掉优先于分类的游戏/自定义档位。
+  if awk -v pkgs="$_pkgs" -v scene="$_scene" '
+       BEGIN { n=split(pkgs,a," "); for(i=1;i<=n;i++) chosen[a[i]]=1 }
+       {
+         sub(/\r$/, ""); pkg=$0; gsub(/^[ \t]+|[ \t]+$/, "", pkg)
+         if (!(pkg in chosen)) print
+       }
+       END { if (scene=="game") for(i=1;i<=n;i++) if (!seen[a[i]]++) print a[i] }
+     ' "$_list_in" > "$_stage/games" &&
+     awk -v pkgs="$_pkgs" '
+       BEGIN { n=split(pkgs,a," "); for(i=1;i<=n;i++) chosen[a[i]]=1 }
+       {
+         sub(/\r$/, ""); p=index($0,"="); k=substr($0,1,p-1)
+         gsub(/^[ \t]+|[ \t]+$/, "", k); if (!p || !(k in chosen)) print
+       }
+     ' "$_modes_in" > "$_stage/modes" &&
+     awk -v pkgs="$_pkgs" -v scene="$_scene" '
+       BEGIN { n=split(pkgs,a," "); for(i=1;i<=n;i++) chosen[a[i]]=1 }
+       {
+         sub(/\r$/, ""); p=index($0,"="); k=substr($0,1,p-1); v=substr($0,p+1)
+         gsub(/^[ \t]+|[ \t]+$/, "", k); gsub(/^[ \t]+|[ \t]+$/, "", v)
+         if (tolower(k) !~ /^(video|social|reading|tool)$/ || !(v in chosen)) print
+       }
+       END { if (scene ~ /^(video|social|reading)$/) for(i=1;i<=n;i++) if (!seen[a[i]]++) print scene "=" a[i] }
+     ' "$CAT" > "$_stage/categories" &&
+     chmod 0644 "$_stage/games" "$_stage/modes" "$_stage/categories" &&
+     mv -f "$_stage/modes" "$MODES" && mv -f "$_stage/categories" "$CAT" &&
+     mv -f "$_stage/games" "$LIST"; then
+    rmdir "$_stage"
+  else
+    rm -rf "$_stage"
+    die "WRITE" 5
+  fi
+  printf 'OK %s\n' "$#"
+}
+
 # 图标
 # 不依赖外部 unzip：Android 的 toybox 通常不带该命令，且各家实现输出格式不一。
 
@@ -1644,6 +1712,7 @@ _ds_state_val() {
 }
 
 _ds_start() {
+  [ ! -f "$PAUSE" ] && [ ! -f "$SAFEMODE" ] && ! module_disabled || return 0
   [ -f "$DS_SH" ] || return 0
   # 外部墓碑接管时不再拉起深睡进程。
   if [ -d "/data/adb/modules/NoActive" ] || [ -d "/data/adb/modules/noactive" ]; then
@@ -1691,7 +1760,7 @@ _ds_stop() {
       ;;
   esac
   rm -f "$DS_PID" 2>/dev/null
-  [ -f "$DS_SH" ] && ( . "$DS_SH" >/dev/null 2>&1; ds_freeze_restore_if_any; ds_ops_restore_if_any; ds_snap_restore_if_any )
+  [ -f "$DS_SH" ] && ( . "$DS_SH" >/dev/null 2>&1; ds_freeze_restore_if_any; ds_ops_restore_if_any; ds_appops_restore_if_any; ds_snap_restore_if_any )
   _ds_state_active_off
   return 0
 }
@@ -1727,12 +1796,9 @@ cmd_ds_state() { _ds_dump; }
 
 # 退出安全模式：删标记 + 清短启动计数，再把守护拉起来。
 cmd_safemode_off() {
-  if [ -f "$ROOT/remove" ] || [ -f "$ROOT/disable" ]; then
-    die "DISABLED" 8
-  fi
-  rm -f "$SAFEMODE" "$BOOT_GUARD" 2>/dev/null
-  [ -x "$BIN" ] && "$BIN" restart >/dev/null 2>&1
-  printf 'OK\n'
+  module_disabled && die "DISABLED" 8
+  rm -f "$SAFEMODE" "$BOOT_GUARD" 2>/dev/null || die "WRITE" 5
+  if [ ! -f "$PAUSE" ]; then cmd_start; else printf 'OK paused\n'; fi
 }
 
 cmd_ds_set() {
@@ -1857,19 +1923,66 @@ cmd_ds_white_del() {
 
 # 守护控制
 
-cmd_start()   { [ -f "$BIN" ] || die "NO_BIN" 3; "$BIN" restart; _ds_start; }
-cmd_stop()    { [ -f "$BIN" ] || die "NO_BIN" 3; "$BIN" stop; _ds_stop; }
-cmd_restart() { cmd_start; }
-# 暂停是模块级动作：深度睡眠也要先退出并还原，否则暂停期间系统还关在 Doze 里。
-cmd_pause()   {
-  _ds_stop
-  touch "$PAUSE" 2>/dev/null || die "WRITE" 5
-  echo "OK paused"
+module_disabled() { [ -f "$ROOT/disable" ] || [ -f "$ROOT/remove" ]; }
+require_startable() {
+  module_disabled && die "DISABLED" 8
+  [ ! -f "$SAFEMODE" ] || die "SAFE_MODE" 8
+  [ -x "$BIN" ] || die "NO_BIN" 3
 }
-cmd_resume()  {
-  rm -f "$PAUSE" 2>/dev/null
-  # 立刻拉起，不等看门狗。等的话最坏 30 秒，用户会以为没反应。
-  cmd_start
+
+# 只查核心确认的存活值，不信残留的 status PID。
+daemon_is() {
+  _live=$("$BIN" export 2>/dev/null) || return 1
+  printf '%s\n' "$_live" | grep -Fxq "alive=$1"
+}
+wait_for_daemon() {
+  _try=0
+  while [ "$_try" -lt 12 ]; do
+    daemon_is "$1" && return 0
+    sleep 0.2
+    _try=$((_try + 1))
+  done
+  return 1
+}
+start_daemon() {
+  if [ "$ROOT" = /data/adb/ap/modules/soc_freqcap ] && [ ! -x /data/adb/modules/soc_freqcap/socfreqd ]; then
+    # 部分 APatch 布局没有 modules 别名，旧核心 restart 会 exec 到编译时路径。
+    touch "$PAUSE" 2>/dev/null || return 1
+    "$BIN" stop >/dev/null 2>&1 && daemon_is 0 || return 1
+    rm -f "$PAUSE" 2>/dev/null || return 1
+    (exec nohup "$BIN" start >/dev/null 2>&1 </dev/null) &
+  else
+    "$BIN" restart >/dev/null 2>&1 || return 1
+  fi
+  wait_for_daemon 1
+}
+cmd_start() {
+  require_startable
+  [ ! -f "$PAUSE" ] || die "PAUSED" 8
+  start_daemon || die "START" 7
+  _ds_start
+  printf 'OK started\n'
+}
+cmd_stop() {
+  touch "$PAUSE" 2>/dev/null || die "WRITE" 5
+  _ds_stop
+  [ -x "$BIN" ] || die "NO_BIN" 3
+  "$BIN" stop >/dev/null 2>&1 && daemon_is 0 || die "STOP" 7
+  printf 'OK paused\n'
+}
+cmd_restart() { cmd_start; }
+cmd_pause() { cmd_stop; }
+cmd_resume() {
+  require_startable
+  _was_paused=0
+  [ ! -f "$PAUSE" ] || _was_paused=1
+  rm -f "$PAUSE" 2>/dev/null || die "WRITE" 5
+  if ! start_daemon; then
+    [ "$_was_paused" = 0 ] || touch "$PAUSE" 2>/dev/null
+    die "START" 7
+  fi
+  _ds_start
+  printf 'OK started\n'
 }
 cmd_ping()    { printf 'PONG\n'; }
 
@@ -1883,7 +1996,6 @@ cmd_reset_all() {
   _def_cat="$DATA/defaults/app_categories.conf"
   [ -f "$_def_cat" ] || _def_cat="$ROOT/app_categories.conf"
   _ds_stop
-  rm -f "$PAUSE" 2>/dev/null
 
   # 先写临时文件再 mv：守护每 5 秒按 mtime 重读，直接覆盖可能读到半截配置。
   cp -f "$_def_conf" "$CONF.tmp" 2>/dev/null \
@@ -1928,15 +2040,16 @@ cmd_reset_all() {
   rm -f "$DATA/learn.tsv" "$DATA/learn_app.tsv" "$DATA/learn.tsv.since" \
         "$DATA/learn_meta.tsv" 2>/dev/null
 
-  [ -f "$BIN" ] && "$BIN" restart >/dev/null 2>&1
+  # 守护会热读配置；恢复默认不改用户的暂停/安全模式状态。
+  if [ -x "$BIN" ] && daemon_is 1; then _ds_start; fi
   printf 'OK reset_all\n'
 }
 
 # 分发
 # 所有会改配置/名单/系统状态的入口共用一把锁，覆盖整个读改写过程。
 case "${1:-}" in
-  conf_set|conf_set_many|conf_import_many|preset_apply|games_add|games_del|\
-  modes_set|modes_del|cat_set|cat_move|reset_all|pkg|ovr_clear|ds_set|\
+  conf_sync|conf_set|conf_set_many|conf_import_many|preset_apply|games_add|games_del|\
+  modes_set|modes_del|cat_set|cat_move|app_scene_set|reset_all|pkg|ovr_clear|ds_set|\
   ds_white_add|ds_white_del|ds_seed_builtin|start|stop|restart|pause|resume|safemode_off)
     api_write_lock ;;
 esac
@@ -1948,7 +2061,8 @@ case "${1:-}" in
   logs)       shift; cmd_logs "$@" ;;
   log_export) cmd_log_export ;;
   about)      st_about ;;
-  conf_get)   cfg_get ;;
+  conf_get|conf_sync) cfg_get ;;
+  conf_export) cfg_get export ;;
   conf_keys)
     for _k in $KEYS; do printf '%s\n' "$_k"; done ;;
   conf_set)   cfg_set "${2:-}" "${3:-}" ;;
@@ -1970,6 +2084,7 @@ case "${1:-}" in
   cat_get)    cat_get ;;
   cat_set)    cat_set "${2:-}" "${3:-}" "${4:-}" ;;
   cat_move)   cat_move "${2:-}" "${3:-}" ;;
+  app_scene_set) shift; app_scene_set "$@" ;;
   cores)      [ -f "$BIN" ] && "$BIN" cores ;;
   icon)       cmd_icon "${2:-}" ;;
   icons)      shift; cmd_icons "$@" ;;

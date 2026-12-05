@@ -100,8 +100,9 @@ FSM_SKIN_HI/LO / FSM_ADPF_HI / FSM_HR_SOFT / FSM_HR_HARD
 | UI | 键 |
 |---|---|
 | 六态上限（深度空闲…游戏） | `FSM_CPU_<状态>_BIG`、`FSM_CPU_<状态>_OTHER`、`FSM_GPU_<状态>` |
-| 分类封顶 | `APP_PROFILE` |
-| 允许分类关核 | `BIG_OFFLINE` |
+| 视频 / 社交 / 阅读各档封顶 | `app_categories.conf` 的各簇 / GPU 数值 |
+
+应用归类在「应用策略」写入，`APP_PROFILE` 是未分类应用的兜底开关；`BIG_OFFLINE` 只在「限频策略」维护。
 
 ### 智能模式 → 智能监控
 
@@ -121,8 +122,8 @@ FSM_SKIN_HI/LO / FSM_ADPF_HI / FSM_HR_SOFT / FSM_HR_HARD
 
 | UI | 键 / 文件 |
 |---|---|
-| 应用策略 | `games.txt`、`app_modes.conf` |
-| 后台与休眠 | `SOFF_INTERVAL`、`IDLE_INTERVAL`、`GAME_DND`、`CAMERA_HOLD`、`GAME_CPUSET_FIX` |
+| 应用策略 | `APP_PROFILE`、`CAMERA_HOLD` / `CAMERA_HOLD_PCT`；场景保存在 `games.txt` / `app_categories.conf`，既有手工 `app_modes.conf` 档位照常读取 |
+| 后台与休眠 | `SOFF_INTERVAL`、`IDLE_INTERVAL`、`GAME_DND`、`GAME_CPUSET_FIX`；深睡及白名单在应用页「休眠」管理 |
 | 诊断与日志 | `LOG_VERBOSE`、`PROBE_CADENCE` |
 | 其他设置 | 导入 / 导出 / 重启 / 恢复默认 |
 
@@ -195,4 +196,4 @@ zip -qr soc_module.zip module.prop service.sh customize.sh uninstall.sh \
 cd app && ./gradlew assembleRelease
 ```
 
-**App 与模块的关系**：App 只是界面 + root 部署外壳，`build.gradle` 里 `exclude 'socfreqd'`。装 APK 不会更新核心；核心只在模块包里。
+**App 与模块的关系**：仓库根 `webroot/` 是唯一界面来源，`:app:syncWebUi` 只同步页面和图片。App 调用已安装模块的同一份 `webroot/api.sh`，不附带核心或安装脚本，也不在启动时解除暂停。模块 ZIP 与 APK 应从同一提交构建。用 `src/test_apk_parity.py` 验证 APK 内的页面哈希。

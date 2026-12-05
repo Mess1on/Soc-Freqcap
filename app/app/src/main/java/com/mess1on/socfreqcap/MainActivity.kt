@@ -14,6 +14,7 @@ import android.webkit.ConsoleMessage
 import android.webkit.WebChromeClient
 import android.webkit.WebView
 import androidx.activity.ComponentActivity
+import androidx.activity.addCallback
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
 import androidx.compose.ui.geometry.Offset
@@ -69,8 +70,6 @@ import com.kyant.backdrop.effects.blur
 import com.kyant.backdrop.effects.lens
 import com.kyant.backdrop.effects.vibrancy
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -94,7 +93,6 @@ data class DialogSpec(
 data class MenuEntry(
     val glyph: String,
     val label: String,
-    val danger: Boolean = false,
     val action: () -> Unit
 )
 
@@ -115,9 +113,7 @@ sealed interface Action {
     data object OpenMenu : Action
     data object CloseMenu : Action
     data object Restart : Action
-    data object Redeploy : Action
     data object Logs : Action
-    data object Uninstall : Action
     data object GameWatch : Action
     data object About : Action
     data object Retry : Action
@@ -132,20 +128,11 @@ sealed interface Action {
  */
 class MainActivity : ComponentActivity() {
 
-    companion object {
-        @JvmField
-        @Volatile
-        var CUR: MainActivity? = null
-    }
-
     private var web: WebView? = null
-    private var pageLoaded = false
+    private var pageLoad = 0
+    private var connecting = false
     @Volatile
-    private var demoMode = false
-
-    @Volatile
-    private var alive = true
-    private var pollJob: Job? = null
+    private var connectedRoot: String? = null
 
     private var ui by mutableStateOf(UiState())
     private var dark by mutableStateOf(false)
@@ -153,7 +140,6 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        CUR = this
         edgeToEdge()
         createWebView()
         setContent {
@@ -163,14 +149,13 @@ class MainActivity : ComponentActivity() {
                 webView = web,
                 selectedTab = selectedTab,
                 onSelectTab = { tab ->
-                    selectedTab = tab
-                    web?.evaluateJavascript(
-                        "window.__sfTab && window.__sfTab('" + tab + "')", null
-                    )
+                    web?.evaluateJavascript("window.__sfTab && window.__sfTab('$tab')", null)
                 },
-                onAction = ::handle
+                onAction = ::handle,
+                onDismissDialog = ::dismissDialog
             )
         }
+        onBackPressedDispatcher.addCallback(this) { closeOrNavigateBack() }
         bootstrap()
     }
 
@@ -213,15 +198,28 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    fun fromWebRedeploy() {
-        runOnUiThread { actRedeploy() }
+    fun moduleRoot(): String = connectedRoot.orEmpty()
+
+    fun fromWebTab(tab: String) {
+        if (tab in setOf("home", "tune", "apps", "me")) runOnUiThread { selectedTab = tab }
     }
 
-    fun isDemoMode(): Boolean = demoMode
-
-    fun dismissDialog() {
-        ui = ui.copy(dialog = null)
+    fun fromWebStatus(label: String, kind: String) {
+        if (connectedRoot == null) return
+        runOnUiThread {
+            if (!ui.overlay && connectedRoot != null) {
+                val level = when (kind) {
+                    "bad" -> Level.ERR
+                    "off" -> Level.MUTED
+                    "warn" -> Level.WARN
+                    else -> Level.OK
+                }
+                ui = ui.copy(status = label, level = level)
+            }
+        }
     }
+
+    private fun dismissDialog() { ui = ui.copy(dialog = null) }
 
     /* ── WebView ──────────────────────────────────────────── */
 
@@ -246,7 +244,7 @@ class MainActivity : ComponentActivity() {
                 return true
             }
         }
-        w.addJavascriptInterface(Bridge(w), "SOC_APP_NATIVE")
+        w.addJavascriptInterface(Bridge(w, this), "SOC_APP_NATIVE")
         web = w
     }
 
@@ -254,13 +252,11 @@ class MainActivity : ComponentActivity() {
 
     private fun handle(a: Action) {
         when (a) {
-            Action.Reload -> web?.reload()
+            Action.Reload -> bootstrap()
             Action.OpenMenu -> ui = ui.copy(sheet = true)
             Action.CloseMenu -> ui = ui.copy(sheet = false)
-            Action.Restart -> { ui = ui.copy(sheet = false); actRestart() }
-            Action.Redeploy -> { ui = ui.copy(sheet = false); actRedeploy() }
-            Action.Logs -> { ui = ui.copy(sheet = false); actLog() }
-            Action.Uninstall -> { ui = ui.copy(sheet = false); actUninstall() }
+            Action.Restart -> openWebAction("restart")
+            Action.Logs -> openWebAction("logs")
             Action.GameWatch -> { ui = ui.copy(sheet = false); actGameWatch() }
             Action.About -> { ui = ui.copy(sheet = false); actAbout() }
             Action.Retry -> bootstrap()
@@ -270,237 +266,58 @@ class MainActivity : ComponentActivity() {
     /* ── 启动流程 ─────────────────────────────────────────── */
 
     private fun bootstrap() {
+        if (connecting) return
+        connecting = true
+        connectedRoot = null
         ui = ui.copy(
-            overlay = true, loading = true, button = null,
-            title = "正在准备", message = "检查 root 权限…",
-            level = Level.WARN, status = "检查 root…"
+            overlay = true, loading = true, button = null, sheet = false,
+            title = "正在准备", message = "检查 root 与已安装模块…",
+            level = Level.WARN, status = "检查模块…"
         )
         lifecycleScope.launch {
-            val rootOk = withContext(Dispatchers.IO) { RootShell.haveRoot() }
-            if (!rootOk) {
-                val probe = withContext(Dispatchers.IO) { RootShell.execSync("id", 30000) }
+            val connection = withContext(Dispatchers.IO) { ModuleBackend.connect() }
+            connecting = false
+            if (connection.error != null) {
                 ui = ui.copy(
-                    loading = false, title = "需要 root 权限",
-                    message = "首次使用请在系统弹出的授权框里选「允许」。\n" +
-                        "如果没看到授权框：打开管理器（KernelSU / Magisk / APatch）→ 超级用户 → " +
-                        "把「Soc智能限频」设为允许，再点下面的按钮。\n\n诊断：" + probe.why(),
-                    button = "重新申请", level = Level.ERR, status = "无 root"
+                    loading = false, title = if (connection.incomplete) "模块安装不完整" else "无法连接 root",
+                    message = if (connection.incomplete) connection.error else
+                        "请在管理器的超级用户列表检查「Soc智能限频」的 root 授权。\n\n" + connection.error,
+                    button = "重新检查", level = Level.ERR,
+                    status = if (connection.incomplete) "模块不完整" else "无法连接 root"
                 )
                 return@launch
             }
-
-            val deployed = withContext(Dispatchers.IO) { Payload.isDeployed(this@MainActivity) }
-            android.util.Log.i("SocBoot", "isDeployed=" + deployed)
-            if (!deployed) {
-                // 没刷模块也能进：界面用演示数据，功能动作会提示"未安装模块"。
-                demoMode = true
-                showWeb(demo = true)
-                return@launch
+            connectedRoot = connection.module
+            selectedTab = "home"
+            ui = if (connection.module == null) {
+                ui.copy(overlay = false, loading = false, status = "演示模式 · 未检测到已安装模块", level = Level.WARN)
+            } else {
+                ui.copy(overlay = false, loading = false, status = "读取模块状态…", level = Level.WARN)
             }
-            demoMode = false
-
-            ui = ui.copy(message = "启动守护…")
-            withContext(Dispatchers.IO) { Payload.ensureRunning() }
-            showWeb()
+            web?.loadUrl(AssetClient.HOME + "?open=" + (++pageLoad))
+            if (connection.module != null) maybeAskAccOnce()
         }
-    }
-
-    private fun showWeb(demo: Boolean = false) {
-        if (!alive) return
-        ui = if (demo) {
-            ui.copy(overlay = false, status = "演示模式 · 未安装模块", level = Level.WARN)
-        } else {
-            ui.copy(overlay = false, status = "运行中", level = Level.OK)
-        }
-        web?.visibility = View.VISIBLE
-        if (!pageLoaded) {
-            web?.loadUrl(AssetClient.HOME)
-            pageLoaded = true
-        }
-        if (!demo) startPolling()
-        maybeAskAccOnce()
     }
 
     private fun maybeAskAccOnce() {
-        try {
-            val sp = getSharedPreferences("app", Context.MODE_PRIVATE)
-            if (sp.getBoolean("acc_prompted", false)) return
-            sp.edit().putBoolean("acc_prompted", true).apply()
-            if (GameWatchService.enabled(this)) return
-        } catch (e: Exception) {
-            return
-        }
-        web?.postDelayed({ if (alive) actGameWatch() }, 1200)
+        val sp = getSharedPreferences("app", Context.MODE_PRIVATE)
+        if (sp.getBoolean("acc_prompted", false) || GameWatchService.enabled(this)) return
+        sp.edit().putBoolean("acc_prompted", true).apply()
+        web?.postDelayed({ if (!isDestroyed && !ui.overlay && !ui.sheet && ui.dialog == null) actGameWatch() }, 1200)
     }
 
-    /* ── 状态轮询 ─────────────────────────────────────────── */
-
-    private fun startPolling() {
-        pollJob?.cancel()
-        pollJob = lifecycleScope.launch {
-            while (alive) {
-                val snap = withContext(Dispatchers.IO) { Payload.statusSnapshot() }
-                applyStatus(snap)
-                delay(5000)
-            }
-        }
-    }
-
-    private fun applyStatus(snap: String?) {
-        if (!alive || demoMode) return
-        val running = snap != null && snap.contains("ALIVE=1")
-        if (running) {
-            val state = field(snap, "STATE=")
-            val screen = field(snap, "SCREEN=")
-            val b = StringBuilder("运行中")
-            if (state.isNotEmpty()) b.append(" · ").append(state)
-            if (screen.isNotEmpty()) b.append(" · 屏").append(screen)
-            ui = ui.copy(status = b.toString(), level = Level.OK)
-        } else {
-            ui = ui.copy(status = "已停止", level = Level.MUTED)
-        }
-    }
-
-    private fun field(text: String?, key: String): String {
-        if (text == null) return ""
-        for (line in text.split("\n")) if (line.startsWith(key)) return line.substring(key.length).trim()
-        return ""
-    }
-
-    /* ── 菜单动作 ─────────────────────────────────────────── */
-
-    private fun actRestart() {
-        if (demoMode) {
-            ui = ui.copy(
-                dialog = DialogSpec(
-                    "演示模式",
-                    "当前没有检测到已刷入的模块，所以没有守护可启动。\n\n" +
-                        "界面、场景和开关都可以点，但不会写入任何配置。\n" +
-                        "刷入模块并重启后，重新打开 App 即可连接。"
-                )
-            )
-            return
-        }
-        ui = ui.copy(status = "正在启动守护…", level = Level.WARN)
-        lifecycleScope.launch {
-            val r = withContext(Dispatchers.IO) { Payload.ensureRunning() }
-            if (r == null || r.ok()) {
-                ui = ui.copy(status = "已启动", level = Level.OK)
-                if (pageLoaded) web?.reload()
-            } else {
-                ui = ui.copy(status = "启动失败：" + r.why(), level = Level.ERR)
-            }
-        }
-    }
-
-    private fun actRedeploy() {
-        ui = ui.copy(
-            dialog = DialogSpec(
-                title = "重新部署 payload",
-                message = "会把模块文件重新解包到 /data/adb/soc_freqcap/app 并重跑一次安装脚本。\n" +
-                    "现有配置和名单不会丢（它们在数据目录里，不在 payload 里）。",
-                buttons = listOf(
-                    DialogButton("部署", primary = true) { startDeploy(Payload.moduleEnabled()) },
-                    DialogButton("取消")
-                )
-            )
-        )
-    }
-
-    private fun startDeploy(takeover: Boolean) {
-        ui = ui.copy(
-            overlay = true, loading = true, button = null,
-            title = if (takeover) "接管并部署" else "重新部署",
-            message = "准备…", level = Level.WARN, status = "部署中…"
-        )
-        lifecycleScope.launch {
-            val err = withContext(Dispatchers.IO) {
-                val progress = object : Payload.Progress {
-                    override fun step(msg: String) {
-                        runOnUiThread { ui = ui.copy(message = "$msg…") }
-                    }
-                }
-                if (!takeover) RootShell.execSync("rm -f " + Payload.APP + "/payload.stamp", 8000)
-                Payload.deploy(this@MainActivity, progress, takeover)
-            }
-            if (err != null) {
-                ui = ui.copy(
-                    loading = false, title = "部署失败", message = err,
-                    button = "重试", level = Level.ERR, status = "部署失败"
-                )
-            } else {
-                pageLoaded = false
-                showWeb()
-            }
-        }
-    }
-
-    private fun actLog() {
-        lifecycleScope.launch {
-            val r = withContext(Dispatchers.IO) {
-                RootShell.execSync("tail -n 400 " + Payload.DATA + "/socfreqd.log 2>/dev/null", 15000)
-            }
-            val text = if (r.out.isNullOrBlank()) "（没有日志：守护可能还没启动过）" else r.out
-            ui = ui.copy(dialog = DialogSpec("守护日志", text ?: ""))
-        }
-    }
-
-    private fun actUninstall() {
-        ui = ui.copy(
-            dialog = DialogSpec(
-                title = "卸载还原",
-                message = "会停掉守护、还原频率节点、删掉开机脚本和 payload。\n\n" +
-                    "配置与名单（socfreq.conf / games.txt 等）怎么处理？",
-                buttons = listOf(
-                    DialogButton("保留配置", primary = true) { doUninstall(false) },
-                    DialogButton("全部删除", danger = true) { doUninstall(true) },
-                    DialogButton("取消")
-                )
-            )
-        )
-    }
-
-    private fun doUninstall(purge: Boolean) {
-        ui = ui.copy(
-            overlay = true, loading = true, button = null,
-            title = "正在还原", message = "停止守护、还原节点…",
-            level = Level.WARN, status = "还原中…"
-        )
-        lifecycleScope.launch {
-            val r = withContext(Dispatchers.IO) { Payload.runUninstall(this@MainActivity, purge) }
-            pollJob?.cancel()
-            if (r.ok()) {
-                pageLoaded = false
-                ui = ui.copy(
-                    loading = false, title = "已还原",
-                    message = "守护已停止、节点已还原、payload 已删除。\n" +
-                        (if (purge) "配置与名单也已清除。\n" else "配置与名单已保留。\n") +
-                        "\n现在可以直接卸载本应用。",
-                    button = "重新部署", level = Level.OK, status = "已还原"
-                )
-            } else {
-                ui = ui.copy(
-                    loading = false, title = "还原失败",
-                    message = r.why() + "\n\n可以再点一次重试。",
-                    button = "重试", level = Level.ERR, status = "还原失败"
-                )
-            }
-        }
+    private fun openWebAction(action: String) {
+        ui = ui.copy(sheet = false)
+        web?.evaluateJavascript("window.__sfAction && window.__sfAction('$action')", null)
     }
 
     private fun actAbout() {
-        val stamp = Payload.deployedStamp()
-        ui = ui.copy(
-            dialog = DialogSpec(
-                "关于",
-                "应用版本 " + BuildConfig.VERSION_NAME + " (" + BuildConfig.VERSION_CODE + ")\n\n" +
-                    "payload: " + Payload.MOD + "\n" +
-                    "数据目录: " + Payload.DATA + "\n" +
-                    "开机脚本: " + Payload.BOOT + "\n" +
-                    "已部署标记: " + (if (stamp.isEmpty()) "（未部署）" else stamp) + "\n\n" +
-                    "限频由 payload 里的 socfreqd 负责，App 只做部署、启停和界面。"
-            )
-        )
+        ui = ui.copy(dialog = DialogSpec(
+            "关于",
+            "App 版本 ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})\n\n" +
+                "模块：${connectedRoot ?: "未检测到"}\n\n" +
+                "App 和 WebUI 共用模块后端。安装、停用与卸载模块由管理器负责。"
+        ))
     }
 
     private fun actGameWatch() {
@@ -535,38 +352,27 @@ class MainActivity : ComponentActivity() {
 
     /* ── 生命周期 ─────────────────────────────────────────── */
 
-    @Deprecated("Deprecated in Java")
-    override fun onBackPressed() {
-        val w = web
-        if (w != null) {
-            /* 页面用 pushState 记了每个 tab，canGoBack 永远为真——直接 goBack 会
-               回到"上一次点的页面"，用户要的是：二级页回一级，一级才退 App。 */
-            w.evaluateJavascript("(window.sfBack && window.sfBack()) ? '1' : '0'") { r ->
-                if (r != "\"1\"") {
-                    /* 一级页：直接退出，别再走回 onBackPressed（会绕回自己） */
-                    finish()
+    private fun closeOrNavigateBack() {
+        when {
+            ui.dialog != null -> dismissDialog()
+            ui.sheet -> ui = ui.copy(sheet = false)
+            ui.overlay -> finish()
+            else -> {
+                val w = web ?: return finish()
+                w.evaluateJavascript("Boolean(window.sfBack && window.sfBack())") { handled ->
+                    if (handled != "true" && !isDestroyed) finish()
                 }
             }
-            return
         }
-        @Suppress("DEPRECATION")
-        super.onBackPressed()
     }
 
     override fun onDestroy() {
-        alive = false
-        pollJob?.cancel()
-        web?.let {
-            try {
-                it.loadUrl("about:blank")
-                it.destroy()
-            } catch (ignored: Throwable) {
-            }
-        }
+        web?.removeJavascriptInterface("SOC_APP_NATIVE")
+        web?.destroy()
         web = null
-        if (CUR === this) CUR = null
         super.onDestroy()
     }
+
 }
 
 /* ── Compose 界面 ─────────────────────────────────────────── */
@@ -578,7 +384,8 @@ private fun AppScreen(
     webView: WebView?,
     selectedTab: String,
     onSelectTab: (String) -> Unit,
-    onAction: (Action) -> Unit
+    onAction: (Action) -> Unit,
+    onDismissDialog: () -> Unit
 ) {
     val backdrop = rememberLayerBackdrop()
     /* 顶栏是 wrap_content，写死 86dp 会小于实际高度，栏就压到内容上。
@@ -627,7 +434,7 @@ private fun AppScreen(
         )
         if (state.overlay) Overlay(state, dark, backdrop, onAction)
         if (state.sheet) MenuSheet(dark, backdrop, onAction)
-        state.dialog?.let { DialogHost(it, dark, backdrop) }
+        state.dialog?.let { DialogHost(it, dark, backdrop, onDismissDialog) }
     }
 }
 
@@ -701,7 +508,7 @@ private fun TopBar(
                             .padding(horizontal = 7.dp, vertical = 1.dp)
                     ) {
                         Text(
-                            moduleVersion(),
+                            BuildConfig.VERSION_NAME,
                             color = Color(0xFF2F6BFF),
                             fontSize = 10.sp,
                             fontWeight = FontWeight.SemiBold
@@ -849,12 +656,10 @@ private fun MenuSheet(
     onAction: (Action) -> Unit
 ) {
     val entries = listOf(
-        MenuEntry("▷", "启动 / 重启守护") { onAction(Action.Restart) },
-        MenuEntry("⇣", "重新部署 payload") { onAction(Action.Redeploy) },
+        MenuEntry("▷", "重启守护") { onAction(Action.Restart) },
         MenuEntry("≡", "查看日志") { onAction(Action.Logs) },
         MenuEntry("◌", "游戏识别") { onAction(Action.GameWatch) },
-        MenuEntry("ⓘ", "关于") { onAction(Action.About) },
-        MenuEntry("↺", "卸载还原", danger = true) { onAction(Action.Uninstall) }
+        MenuEntry("ⓘ", "关于") { onAction(Action.About) }
     )
     Box(
         Modifier
@@ -888,13 +693,13 @@ private fun MenuSheet(
                 ) {
                     Text(
                         e.glyph,
-                        color = if (e.danger) Miuix.danger(dark) else Miuix.text2(dark),
+                        color = Miuix.text2(dark),
                         fontSize = 15.sp
                     )
                     Spacer(Modifier.width(14.dp))
                     Text(
                         e.label,
-                        color = if (e.danger) Miuix.danger(dark) else Miuix.text(dark),
+                        color = Miuix.text(dark),
                         fontSize = 15.sp
                     )
                 }
@@ -905,7 +710,7 @@ private fun MenuSheet(
 }
 
 @Composable
-private fun DialogHost(spec: DialogSpec, dark: Boolean, backdrop: Backdrop) {
+private fun DialogHost(spec: DialogSpec, dark: Boolean, backdrop: Backdrop, onDismiss: () -> Unit) {
     Box(
         Modifier
             .fillMaxSize()
@@ -951,8 +756,8 @@ private fun DialogHost(spec: DialogSpec, dark: Boolean, backdrop: Backdrop) {
                         danger = b.danger,
                         modifier = Modifier.weight(1f),
                         onClick = {
+                            onDismiss()
                             b.action?.invoke()
-                            MainActivity.CUR?.dismissDialog()
                         }
                     )
                 }
@@ -1015,17 +820,6 @@ private fun TabGlyph(kind: String, color: Color, modifier: Modifier = Modifier) 
     }
 }
 
-
-/** 从 assets/module/module.prop 读版本号；读不到就退回常量。 */
-private fun moduleVersion(): String {
-    return try {
-        MainActivity.CUR?.assets?.open("module/module.prop")?.bufferedReader()?.useLines { lines ->
-            lines.firstOrNull { it.startsWith("version=") }?.removePrefix("version=")?.trim()
-        }?.let { v -> if (v.startsWith("V")) v else "V$v" } ?: "V2.5 Beta7"
-    } catch (e: Throwable) {
-        "V2.5 Beta7"
-    }
-}
 
 /** 头部那条波形图标：和网页里的 path 同形。 */
 @Composable

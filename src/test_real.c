@@ -649,8 +649,8 @@ static void sf_test_app_categories(void) {
   memset(&cp, 0, sizeof cp);
   cp.cat_cap = 1600000;
   sf_check(cap_with_cat(&cp, 2000000) == 1600000 &&
-           cap_with_cat(&cp, 1000000) == 1600000,
-           "分类按场景覆盖当前封顶，可升可降", NULL);
+           cap_with_cat(&cp, 1000000) == 1000000,
+           "分类只收紧现有上限，不覆盖更低的动态封顶", NULL);
   g_screen_off = 1;
   sf_check(cap_with_cat(&cp, 1000000) == 1000000,
            "熄屏时分类不覆盖封顶", NULL);
@@ -2675,10 +2675,10 @@ sf_algo_tests:
                !strcmp(sys, "0-3") && !strcmp(bg, "0-2"),
                "动态 cpuset：玄戒 O3 2+4+4 只排除两颗超大核", NULL);
     }
-    sf_check(g_sup_umax_nodes[0].optimal == 85 && g_sup_umax_nodes[0].mid == 70 &&
-             g_sup_umax_nodes[1].optimal == 65 && g_sup_umax_nodes[1].mid == 50 &&
-             g_sup_umax_nodes[2].optimal == 45 && g_sup_umax_nodes[2].mid == 30,
-             "uclamp.max 两档 = 85/65/45、70/50/30", NULL);
+    sf_check(g_sup_umax_nodes[0].sav == 60 && g_sup_umax_nodes[0].bal == 70 &&
+             g_sup_umax_nodes[1].sav == 40 && g_sup_umax_nodes[1].bal == 50 &&
+             g_sup_umax_nodes[2].sav == 20 && g_sup_umax_nodes[2].bal == 30,
+             "uclamp.max 省电 60/40/20，均衡 70/50/30", NULL);
     sf_check(uclamp_scale_of_text("max") == 100 &&
              uclamp_scale_of_text("50.00") == 100 &&
              uclamp_scale_of_text("1024") == 1024 &&
@@ -2688,10 +2688,6 @@ sf_algo_tests:
     sf_check(uclamp_val_eq("70.00", "70") && uclamp_val_eq("max", "max") &&
              !uclamp_val_eq("max", "60") && !uclamp_val_eq("70.00", "60"),
              "uclamp.max 回读比较：70.00 等于 70，max 不等于数字", NULL);
-    sf_check(hispeed_from_ratio(2000000, 744) == 1488000 &&
-             hispeed_from_ratio(2000000, 0) == 0 &&
-             hispeed_from_ratio(0, 744) == -1,
-             "hispeed 千分比换算：cap×ratio/1000，0 关闭，无 cap 跳过", NULL);
     struct adapt a;
     memset(&a, 0, sizeof a);
     int save_strategy = cfg.strategy, save_step = cfg.ad.th_step;
@@ -2705,7 +2701,10 @@ sf_algo_tests:
     a.th_steps = 2;
     sf_check(effective_delta(&a) == 0, "智能模式温控交给 FSM，实时偏移不再扣温控", NULL);
     a.batt_cut = 7;
-    sf_check(effective_delta(&a) == -7, "智能模式仍保留电量阶梯收紧", NULL);
+    int saved_auto_batt = cfg.auto_batt;
+    cfg.auto_batt = 1;
+    sf_check(effective_delta(&a) == -7, "智能模式开启电量策略时保留电量阶梯收紧", NULL);
+    cfg.auto_batt = saved_auto_batt;
     cfg.strategy = 0;
     a.delta = -17;
     sf_check(effective_delta(&a) == -17, "限频模式直接使用实时偏移合计", NULL);

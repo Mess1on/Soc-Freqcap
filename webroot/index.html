@@ -723,7 +723,7 @@ window.addEventListener('error', function (e) {
       <div class="empty-t">这里是空的</div>
       <div class="empty-s" id="appEmptyText">还没有添加任何应用</div>
     </div>
-    <button class="btn primary block" id="appAddBtn" type="button" style="display:none">＋ 添加应用</button>
+    <button class="btn primary block" id="appAddBtn" type="button" hidden>＋ 添加应用</button>
   </section>
 
   <!-- ══════════ 我的 ══════════ -->
@@ -886,146 +886,111 @@ function humanize(err) {
     'NO_CONF': '找不到配置文件',
     'NO_BIN': '找不到守护程序',
     'WRITE': '写入失败',
-    'DISABLED': '模块已被禁用或标记删除',
+    'E/DISABLED': '模块已被禁用或标记删除',
+    'E/SAFE_MODE': '当前为安全模式，请先退出安全模式',
+    'E/PAUSED': '模块已暂停，请先在概览点「恢复」',
+    'E/NO_MODULE': '未检测到已安装的模块',
+    'E/START': '未能启动守护，请查看诊断日志',
+    'E/STOP': '守护未确认停止，请查看诊断日志',
     'NO_PM': '读取应用列表失败'
   };
   for (var k in map) if (s.indexOf(k) >= 0) return map[k];
   return s.replace(/^E\/\S*\s*/, '') || '操作失败';
 }
 
-/* ── 桥接：四种管理器 ───────────────────────────────────── */
-var MODID = 'soc_freqcap';
-var ROOTS = [
-  '/data/adb/modules/' + MODID,
-  '/data/adb/modules_update/' + MODID,
-  '/data/adb/ap/modules/' + MODID,
-  '/data/adb/ap/modules_update/' + MODID
-];
-/* APK 版把 payload 放在自己的目录，由注入的 SOC_APP.modRoots() 给出父目录 */
-var IS_APP = (typeof SOC_APP !== 'undefined' && SOC_APP) ||
-  (typeof SOC_APP_NATIVE !== 'undefined' && SOC_APP_NATIVE);
-try {
-  if (typeof SOC_APP !== 'undefined' && SOC_APP && typeof SOC_APP.modRoots === 'function') {
-    var mr = SOC_APP.modRoots();
-    if (mr) ROOTS = [mr + '/' + MODID, mr + '_update/' + MODID].concat(ROOTS);
-  }
-} catch (e) {}
-var apiRoot = null;
-var bridgeName = '未知';
-/* APK 版通过 addJavascriptInterface 注入 SOC_APP_NATIVE.execAsync(cmd, cbId)，
-   结果从 window.__sfcb(cbId, json) 回来。这里维护 id→回调 的映射，
-   并发调用也不会互相覆盖（原来页面根本没接这个桥，App 里就一直“连接中”）。 */
-window.__sfcbMap = window.__sfcbMap || {};
-if (!window.__sfcb) {
-  window.__sfcb = function (cid, json) {
-    var f = window.__sfcbMap[cid];
-    if (!f) return;
-    delete window.__sfcbMap[cid];
-    f(json);
-  };
-}
+/* ── 同一套 API，适配不同 root 桥 ───────────────────────── */
+var ROOTS = ['/data/adb/modules/soc_freqcap', '/data/adb/ap/modules/soc_freqcap'];
+var nativeBridge = typeof SOC_APP_NATIVE !== 'undefined' ? SOC_APP_NATIVE : null;
+var IS_APP = !!nativeBridge;
+var apiRoot = null, rootProbe = null;
+var bridgeNonce = Date.now().toString(36) + Math.random().toString(36).slice(2);
+var bridgeSeq = 0;
 
 function rawExec(cmd) {
   return new Promise(function (resolve) {
-    var done = false;
-    function fin(r) { if (!done) { done = true; resolve(r); } }
-    var to = setTimeout(function () { fin({ errno: -1, stdout: '', stderr: '调用超时' }); }, 12000);
+    var done = false, key = null;
+    function fin(r) {
+      if (done) return;
+      done = true;
+      clearTimeout(to);
+      if (key) delete window[key];
+      resolve(r);
+    }
+    function failed(e) { fin({ errno: -1, stdout: '', stderr: String(e && e.message || e) }); }
+    function response(r) {
+      if (typeof r === 'string') return fin({ errno: 0, stdout: r, stderr: '' });
+      if (!r || typeof r.code !== 'number') return failed('E_BRIDGE 回调数据无效');
+      fin({ errno: r.code, stdout: r.stdout || '', stderr: r.stderr || '' });
+    }
+    var to = setTimeout(function () { failed('调用超时'); }, 12000);
+    var id = 'cb_' + bridgeNonce + (++bridgeSeq).toString(36);
     try {
-      if (typeof SOC_APP_NATIVE !== 'undefined' && SOC_APP_NATIVE &&
-          typeof SOC_APP_NATIVE.execAsync === 'function') {
-        bridgeName = 'APP';
-        var aid = 'cb_' + Math.random().toString(36).slice(2);
-        window['__sfcb_' + aid] = function (json) {
-          clearTimeout(to);
-          try { delete window['__sfcb_' + aid]; } catch (e) {}
-          try {
-            var o = JSON.parse(json);
-            fin({ errno: (o.code | 0), stdout: o.stdout || '', stderr: o.stderr || '' });
-          } catch (e) {
-            fin({ errno: -1, stdout: '', stderr: '回调解析失败' });
-          }
+      if (nativeBridge && typeof nativeBridge.execAsync === 'function') {
+        key = '__sfcb_' + id;
+        window[key] = function (json) {
+          try { response(JSON.parse(json)); } catch (e) { failed('E_BRIDGE 回调解析失败'); }
         };
-        SOC_APP_NATIVE.execAsync(cmd, aid);
-        return;
-      }
-      if (typeof kernelsu !== 'undefined' && kernelsu && typeof kernelsu.exec === 'function') {
-        bridgeName = 'KernelSU';
-        Promise.resolve(kernelsu.exec(cmd)).then(function (r) {
-          clearTimeout(to);
-          if (typeof r === 'string') fin({ errno: 0, stdout: r, stderr: '' });
-          else fin({ errno: (r && r.code) || 0, stdout: (r && r.stdout) || '', stderr: (r && r.stderr) || '' });
-        }).catch(function (e) { clearTimeout(to); fin({ errno: -1, stdout: '', stderr: String(e && e.message || e) }); });
-        return;
-      }
-      if (typeof ksu !== 'undefined' && ksu && typeof ksu.exec === 'function') {
-        bridgeName = 'KernelSU';
-        var id = 'cb_' + Math.random().toString(36).slice(2);
-        var t2 = setTimeout(function () { fin({ errno: -1, stdout: '', stderr: '调用超时' }); }, 12000);
-        window[id] = function (errno, stdout, stderr) {
-          clearTimeout(t2);
-          try { delete window[id]; } catch (e) { window[id] = undefined; }
-          fin({ errno: errno || 0, stdout: stdout || '', stderr: stderr || '' });
+        nativeBridge.execAsync(cmd, id);
+      } else if (typeof kernelsu !== 'undefined' && kernelsu && typeof kernelsu.exec === 'function') {
+        Promise.resolve(kernelsu.exec(cmd)).then(response).catch(failed);
+      } else if (typeof ksu !== 'undefined' && ksu && typeof ksu.exec === 'function') {
+        key = id;
+        window[key] = function (errno, stdout, stderr) {
+          fin({ errno: Number(errno) || 0, stdout: stdout || '', stderr: stderr || '' });
         };
         ksu.exec(cmd, JSON.stringify({ cwd: '/' }), id);
-        return;
-      }
-      if (typeof mm !== 'undefined' && mm && typeof mm.exec === 'function') {
-        bridgeName = 'MM';
-        Promise.resolve(mm.exec(cmd)).then(function (out) {
-          clearTimeout(to);
-          var s = out == null ? '' : String(out);
-          var bad = /^E\/|\b(error|denied|not found)\b/i.test(s);
-          fin({ errno: bad ? 1 : 0, stdout: s, stderr: bad ? s : '' });
-        }).catch(function (e) { clearTimeout(to); fin({ errno: -1, stdout: '', stderr: String(e) }); });
-        return;
-      }
-      if (typeof magisk !== 'undefined' && magisk && typeof magisk.exec === 'function') {
-        bridgeName = 'Magisk';
-        Promise.resolve(magisk.exec(cmd)).then(function (r) {
-          clearTimeout(to);
-          var s = r == null ? '' : String(r);
-          fin({ errno: 0, stdout: s, stderr: '' });
-        }).catch(function (e) { clearTimeout(to); fin({ errno: -1, stdout: '', stderr: String(e) }); });
-        return;
-      }
-      fin({ errno: -1, stdout: '', stderr: '当前管理器没有 root 调用接口' });
-    } catch (e) {
-      clearTimeout(to);
-      fin({ errno: -1, stdout: '', stderr: String(e) });
-    }
+      } else if (typeof mm !== 'undefined' && mm && typeof mm.exec === 'function') {
+        Promise.resolve(mm.exec(cmd)).then(function (out) { response(String(out == null ? '' : out)); }).catch(failed);
+      } else if (typeof magisk !== 'undefined' && magisk && typeof magisk.exec === 'function') {
+        Promise.resolve(magisk.exec(cmd)).then(function (out) { response(String(out == null ? '' : out)); }).catch(failed);
+      } else failed('当前管理器没有 root 调用接口');
+    } catch (e) { failed(e); }
   });
 }
 
 function findRoot() {
+  if (IS_APP) {
+    var installed = nativeBridge.moduleRoot ? nativeBridge.moduleRoot() : '';
+    return ROOTS.indexOf(installed) >= 0 ? Promise.resolve(installed) : Promise.reject(new Error('E/NO_MODULE'));
+  }
   if (apiRoot) return Promise.resolve(apiRoot);
+  if (rootProbe) return rootProbe;
   var probe = ROOTS.map(function (r) {
-    return '[ -f ' + q(r + '/webroot/api.sh') + ' ] && echo ' + r;
-  }).join('; ');
-  return rawExec(probe).then(function (r) {
+    return 'if [ -f ' + q(r + '/webroot/api.sh') + ' ] && [ -x ' + q(r + '/socfreqd') +
+      ' ]; then printf "%s\\n" ' + q(r) + '; exit 0; fi';
+  }).join('; ') + '; exit 0';
+  rootProbe = rawExec(probe).then(function (r) {
+    rootProbe = null;
+    if (r.errno !== 0) throw new Error(r.stderr || '查找模块失败');
     var line = String(r.stdout || '').split('\n').map(function (x) { return x.trim(); })
       .filter(function (x) { return ROOTS.indexOf(x) >= 0; })[0];
-    if (!line) {
-      console.log('[findRoot] 失败 stdout=' + JSON.stringify(String(r.stdout || '').slice(0, 120)) +
-                  ' errno=' + r.errno + ' stderr=' + JSON.stringify(String(r.stderr || '').slice(0, 80)));
-      throw new Error('未找到模块（api.sh 不存在）');
-    }
-    console.log('[findRoot] ok ' + line);
+    if (!line) throw new Error('E/NO_MODULE');
     apiRoot = line;
     return line;
   });
+  return rootProbe;
 }
 
 function api() {
+  if (DEMO) return Promise.reject(new Error('E/NO_MODULE'));
   var args = Array.prototype.slice.call(arguments);
   return findRoot().then(function (root) {
-    var cmd = 'sh ' + q(root + '/webroot/api.sh') + ' ' + args.map(q).join(' ');
+    var cmd = 'sh ' + q(root + '/webroot/api.sh') + ' ' + args.map(q).join(' ') +
+      ' 2>&1; _sf_rc=$?; printf "\\n__SOCFREQ_RC__=%s\\n" "$_sf_rc"; exit "$_sf_rc"';
     return rawExec(cmd);
   }).then(function (r) {
-    if (r.errno !== 0) throw new Error((r.stderr || r.stdout || '执行失败').trim());
-    return r.stdout;
-  }).catch(function (e) {
-    window.__lastErr = ((e && e.message) || String(e)).trim();   /* 诊断用 */
-    throw e;
+    var text = String(r.stdout || '');
+    // 有些管理器只把 stdout 字符串带回，必须由 shell 自己带上真实退出码。
+    var trailer = /\n__SOCFREQ_RC__=(\d+)\s*$/.exec(text);
+    if (trailer) {
+      text = text.slice(0, trailer.index);
+      var code = Number(trailer[1]);
+      if (code === 127 || code === 126) apiRoot = null;
+      if (code !== 0) throw new Error(text.trim() || '退出码 ' + code);
+      return text;
+    }
+    if (r.errno !== 0) throw new Error(String(r.stderr || text || '执行失败').trim());
+    throw new Error('E_BRIDGE 未收到执行回执');
   });
 }
 
@@ -1039,26 +1004,26 @@ var DEMO = false;
 var confirmed = {};   /* 服务端已确认值，刷新时更新 */
 /* 结果待确认的批次：超时/断连时写请求可能已落盘也可能没有。
    在拿到终态前，不能发下一批（成对阈值也可能互相依赖）。 */
-var uncertain = null, reconciling = false;
+var uncertain = null, reconciling = false, configAction = false, inFlight = {};
 var confGen = 0;
 
-function refreshConf() {
+function refreshConf(command) {
   var my = ++confGen;
-  return api('conf_get').then(function (t) {
+  return api(command || 'conf_get').then(function (t) {
     if (my !== confGen) return null;         /* 迟到的读回：明确 stale，不参与对账 */
     var fresh = parseKV(t);
     /* confirmed 是服务端快照，不跳过 pending：界面显示 = confirmed + 草稿叠加，
        否则"在用乐观值对账"的问题会一直在。 */
     confirmed = fresh;
-    store.conf = {};
-    for (var k in confirmed) store.conf[k] = confirmed[k];
-    for (var dk in pending) store.conf[dk] = pending[dk];
+    store.conf = Object.assign({}, confirmed, inFlight, pending);
     return fresh;
   });
 }
+var statusGen = 0;
 function refreshStatus() {
+  var gen = ++statusGen;
   return api('status').then(function (t) {
-    store.status = parseKV(t);
+    if (gen === statusGen) store.status = parseKV(t);
     return store.status;
   });
 }
@@ -1070,7 +1035,7 @@ function refreshPreset() {
 }
 
 /* ── 保存：合并 + 撤销 ──────────────────────────────────── */
-var pending = {}, pendingOld = {}, saveTimer = null, saving = false;
+var pending = {}, saveTimer = null, saving = false;
 
 function applyLocal(patch) {
   for (var k in patch) {
@@ -1085,19 +1050,15 @@ function applyLocal(patch) {
 
 function commit(patch, opts) {
   opts = opts || {};
-  for (var k in patch) {
-    if (!(k in pending)) pendingOld[k] = store.conf[k];
-    pending[k] = String(patch[k]);
-  }
-  applyLocal(patch);
+  if (configAction || (!store.ready && !DEMO)) { toast('配置尚不可写，请稍后重试', { bad: true }); return; }
   if (DEMO) {
-    for (var dk in patch) store.conf[dk] = String(patch[dk]);
-    renderScene();
-    renderStrength();
-    renderPolicy();
+    applyLocal(patch);
+    renderAll();
     toast('预览模式：未写入模块');
-    return Promise.resolve();
+    return;
   }
+  for (var k in patch) pending[k] = String(patch[k]);
+  applyLocal(patch);
   clearTimeout(saveTimer);
   saveTimer = setTimeout(flush, 260);
   if (opts.now) flush();
@@ -1107,7 +1068,7 @@ function commit(patch, opts) {
 /* 服务端已确认的值。之前把"发批时的乐观值"当原值，
    连点两次都失败时会把界面回滚到第一次的值（65），而不是服务端的 55。 */
 function confConfirmed(k) {
-  return (k in confirmed) ? confirmed[k] : store.conf[k];
+  return confirmed[k];
 }
 
 function reconcileUncertain() {
@@ -1115,70 +1076,84 @@ function reconcileUncertain() {
   var batch = uncertain;
   var want = batch.patch;
   reconciling = true;
-  return refreshConf().then(function (snap) {
+  return refreshConf('conf_sync').then(function (snap) {
     if (uncertain !== batch) return;          /* 批次已换：这次结果无关 */
     if (!snap) return;                        /* stale 快照不能用来销账 */
     var all = true;
     Object.keys(want).forEach(function (k) {
       if (String(snap[k]) !== String(want[k])) all = false;
     });
-    if (all) {
-      uncertain = null;
-      toast('已确认写入（当前配置匹配）');
-      if (Object.keys(pending).length) flush();
-    } else {
-      toast('写入未确认，请稍后手动重查', { bad: true });
-    }
+    uncertain = null;
+    toast(all ? '已确认写入' : '上一批写入未生效，已读取模块配置', { bad: !all });
+    renderAll();
+    flush();
   }).catch(function () {}).then(function () { reconciling = false; });
 }
 
 function flush() {
-  if (saving || uncertain) return;   /* 有未确认批次时先对账，不发下一批 */
-  var patch = pending;
-  if (!Object.keys(patch).length) return;
+  if (saving || uncertain || configAction || !Object.keys(pending).length) return;
+  var patch = inFlight = pending;
   pending = {};
   var old = {};
-  Object.keys(patch).forEach(function (k) { old[k] = confConfirmed(k); });
-  pendingOld = {};
+  Object.keys(patch).forEach(function (k) {
+    var v = confConfirmed(k);
+    // 未设置的数字键无合法空值；这种情况下不提供会误报成功的撤销。
+    if (v != null && v !== '') old[k] = v;
+  });
   saving = true;
   var args = ['conf_set_many'];
   Object.keys(patch).forEach(function (k) { args.push(k + '=' + patch[k]); });
-  confGen++;                                  /* 写入代次推进：之前的读回一律作废 */
+  confGen++;
   api.apply(null, args).then(function () {
-    confGen++;                                /* 成功落盘也推进，挡住迟到读回 */
-    /* 整批确认：即使同键有新草稿，服务端也已经落了这批值 */
-    Object.keys(patch).forEach(function (k) { confirmed[k] = patch[k]; });
-    Object.keys(patch).forEach(function (k) {
-      if (!(k in pending)) store.conf[k] = patch[k];
-    });
-    toast('已保存', { undo: function () { commit(old, { toast: false }); } });
+    confGen++;
+    Object.assign(confirmed, patch);
+    inFlight = {};
+    store.conf = Object.assign({}, confirmed, pending);
+    toast('已保存', Object.keys(old).length === Object.keys(patch).length ?
+      { undo: function () { commit(old); } } : {});
     renderScene();
     renderStrength();
+    if (Object.prototype.hasOwnProperty.call(patch, 'STRATEGY')) renderAll();
   }).catch(function (e) {
-    var msg = String((e && e.message) || e || '');
-    /* 明确的拒绝（值域/权限）说明没写进去，直接回滚；
-       超时/断连属于"结果待确认"，不能当失败回滚，也不能据此放行同键下一批。 */
+    inFlight = {};
+    var msg = String(e && e.message || e || '');
     if (/timeout|超时|timed out|ECONN|network|无响应|E_BRIDGE/i.test(msg)) {
-      /* 传输层不确定：不重发、不放行同键下一批，等终态或用户手动重查 */
-      uncertain = { patch: patch, at: Date.now() };
-      toast('结果待确认，正在对账…', { bad: true });
+      uncertain = { patch: patch };
+      toast('结果待确认，正在读取模块配置…', { bad: true });
       setTimeout(reconcileUncertain, 1500);
       return;
     }
-    return refreshConf().catch(function () {}).then(function () {
-      var back = {};
-      Object.keys(old).forEach(function (k) {
-        if (!(k in pending)) back[k] = confConfirmed(k);
-      });
-      Object.keys(back).forEach(function (k) { store.conf[k] = back[k]; });
-      applyLocal(back);
+    return refreshConf().catch(function () {
+      store.conf = Object.assign({}, confirmed, pending);
+    }).then(function () {
       toast(humanize(e), { bad: true });
       renderAll();
     });
   }).then(function () {
     saving = false;
-    /* 保存期间攒下的改动要立刻接着发，否则"最后一次拖动"永远留在队列里 */
-    if (Object.keys(pending).length) flush();
+    flush();
+  });
+}
+
+function runConfigAction(args, message, after) {
+  if (DEMO) { toast('预览模式：未写入模块'); return Promise.resolve(); }
+  if (uncertain || saving || configAction || Object.keys(pending).length) {
+    toast('上一项设置尚未确认，请稍后重试', { bad: true });
+    return Promise.resolve();
+  }
+  configAction = true;
+  confGen++;
+  return api.apply(null, args).then(function () {
+    if (after) after();
+    toast(message);
+    return refreshConf().then(renderAll).catch(function () {
+      toast('已写入，暂未能刷新配置', { bad: true });
+    });
+  }).catch(function (e) {
+    toast(humanize(e), { bad: true });
+    return refreshConf('conf_sync').then(renderAll).catch(function () {});
+  }).then(function () {
+    configAction = false;
   });
 }
 
@@ -1308,40 +1283,27 @@ sheetWrap.addEventListener('click', function (e) {
   if (e.target && e.target.getAttribute('data-close')) closeSheet();
 });
 document.addEventListener('keydown', function (e) {
-  if (e.key === 'Escape' && !sheetWrap.hidden) closeSheet();
+  if (e.key === 'Escape' && (g_sheet || !sheetWrap.hidden)) closeSheet();
 });
 
 /* @@PART2@@ */
 
-/* ── 一级开关 ───────────────────────────────────────────── */
-var SWITCHES = [
-  {
-    key: 'smart', label: '智能调度', hint: '按负载自动升降，关掉则固定按比例封顶',
-    get: function (c) { return c.STRATEGY === 'smart'; },
-    patch: function (on) { return { STRATEGY: on ? 'smart' : 'cap' }; }
-  },
-  {
-    key: 'game', label: '游戏时放开', hint: '识别到游戏就交还系统，退出后 30 秒复位',
-    get: function (c) { return c.FSM_GAME_HINT === '1'; },
-    patch: function (on) { return { FSM_GAME_HINT: on ? 1 : 0, GAME_GRACE_SEC: on ? 30 : 0 }; }
-  },
-  {
-    key: 'bg', label: '后台压制', hint: '后台应用收窄到小核、限制调度上限',
-    get: function (c) { return c.BG_LIGHT === '1'; },
-    patch: function (on) { return { BG_LIGHT: on ? 1 : 0 }; }
-  }
-];
-
 /* ── 工具 ───────────────────────────────────────────────── */
-function num(v, d) { var n = Number(v); return isFinite(n) ? n : d; }
+function num(v, d) {
+  if (v == null || v === '') return d;
+  var n = Number(v);
+  return isFinite(n) ? n : d;
+}
 
-function makeSwitch(on, onChange) {
+function makeSwitch(on, onChange, disabled, label) {
   var lab = el('label', 'switch');
   var inp = el('input');
   inp.type = 'checkbox';
   inp.checked = !!on;
+  inp.disabled = !!disabled;
   inp.setAttribute('role', 'switch');
-  inp.addEventListener('change', function () { onChange(inp.checked); });
+  if (label) inp.setAttribute('aria-label', label);
+  inp.addEventListener('change', function () { if (!inp.disabled) onChange(inp.checked); });
   lab.appendChild(inp);
   lab.appendChild(el('i'));
   return lab;
@@ -1355,11 +1317,6 @@ function makeRow(label, hint, control, cls) {
   row.appendChild(l);
   if (control) row.appendChild(control);
   return row;
-}
-
-function switchByKey(k) {
-  for (var i = 0; i < SWITCHES.length; i++) if (SWITCHES[i].key === k) return SWITCHES[i];
-  return null;
 }
 
 function topCluster(s) {
@@ -1405,8 +1362,10 @@ function capPct(s) {
 }
 
 function stateInfo(s) {
+  if (s.disabled === '1') return { t: '模块已停用', cls: 'off' };
   if (s.safemode === '1') return { t: '安全模式 · 未限频', cls: 'bad' };
-  if (s.paused === '1') return { t: '已暂停', cls: 'off' };
+  if (s.paused === '1') return s.alive === '1' ? { t: '正在停止', cls: 'warn' } : { t: '已暂停', cls: 'off' };
+  if (s.alive === '0') return { t: '未运行', cls: 'off' };
   var st = s.state || '';
   if (st === 'normal') {
     return { t: (s.screen === 'off' && s.soff_keep === '1') ? '熄屏 · 保持封顶' : '常态限频中', cls: '' };
@@ -1433,8 +1392,9 @@ function renderStatus() {
   $('#statusText').textContent = info.t;
   $('#statusPid').textContent = s.pid ? 'PID ' + s.pid : (s.npkg ? s.npkg + ' 个游戏' : '');
   var pb = $('#pauseBtn');
-  pb.textContent = s.paused === '1' ? '恢复' : '暂停';
-  pb.disabled = !store.ready;
+  pb.textContent = s.safemode === '1' ? '退出安全模式' : (s.paused === '1' ? '恢复' : '暂停');
+  pb.disabled = !store.ready || DEMO || s.disabled === '1' || lifecycleBusy || (s.paused === '1' && s.alive === '1');
+  if (nativeBridge && typeof nativeBridge.setStatus === 'function' && !DEMO) nativeBridge.setStatus(info.t, info.cls);
 }
 
 function renderMeter() {
@@ -1473,33 +1433,28 @@ function presetNum(mode, key) {
 
 function sceneOf() {
   var c = store.conf || {};
-  var savHit = 0, savN = 0, balHit = 0, balN = 0;
-  SCENE_KEYS.forEach(function (p) {
-    var v = num(c['CPU_PCT_' + p[0]], null);
-    if (v == null) return;
-    var sv = presetNum('sav', p[1]);
-    var bv = presetNum('bal', p[1]);
-    if (sv != null) { savN++; if (Math.abs(v - sv) <= 1) savHit++; }
-    if (bv != null) { balN++; if (Math.abs(v - bv) <= 1) balHit++; }
-  });
-  if (savN && savHit === savN) return 'sav';
-  if (balN && balHit === balN) return 'bal';
+  if (c.STRATEGY === 'smart') return 'custom';
+  var keys = SCENE_KEYS.map(function (p) { return ['CPU_PCT_' + p[0], p[1]]; }).concat([['GPU_PCT','gpu']]);
+  function matches(mode) {
+    var comparable = keys.filter(function (p) { return presetNum(mode, p[1]) != null; });
+    return comparable.length > 0 && comparable.every(function (p) {
+      return c[p[0]] != null && c[p[0]] !== '' && Number(c[p[0]]) === presetNum(mode, p[1]);
+    });
+  }
+  if (matches('sav')) return 'sav';
+  if (matches('bal')) return 'bal';
   return 'custom';
 }
 
 function renderScene() {
   if (!store.conf || !Object.keys(store.conf).length) return;
   var cur = sceneOf();
-  /* 没有预设表的机型，百分比永远对不上预设值，sceneOf() 只会返回 custom，
-     概览就会一直显示"自定义"——哪怕用户刚点了省电。这种机型按 SUP_STYLE 兜底。 */
-  if (cur === 'custom' && store.preset && store.preset.none === '1') {
-    var st = String(store.conf.SUP_STYLE || '').toLowerCase();
-    if (st === 'sav' || st === 'bal') cur = st;
-  }
   $$('#sceneSeg button').forEach(function (b) {
     var on = b.getAttribute('data-scene') === cur;
     b.classList.toggle('on', on);
     b.setAttribute('aria-selected', on ? 'true' : 'false');
+    b.disabled = b.getAttribute('data-scene') === 'custom' ||
+      (store.preset.none === '1' && b.getAttribute('data-scene') === 'bal');
   });
   var hint = $('#sceneHint');
   if (store.preset.none === '1') hint.textContent = '这台芯片没有适配预设，点省电按当前值等比下压';
@@ -1508,70 +1463,18 @@ function renderScene() {
 }
 
 function applyScene(scene) {
-  if (scene === 'custom') return;
-  store.sceneDirty = false;
-  if (DEMO) { toast('预览模式：场景未写入'); return; }
-  if (store.preset.none === '1' && scene === 'sav') {
-    var c = store.conf;
-    var patch = {};
-    SCENE_KEYS.forEach(function (p) {
-      var v = num(c['CPU_PCT_' + p[0]], 60);
-      patch['CPU_PCT_' + p[0]] = Math.max(1, Math.round(v * 0.78));
-    });
-    patch.GPU_PCT = Math.max(1, Math.round(num(c.GPU_PCT, 100) * 0.85));
-    patch.STRATEGY = 'cap';
-    /* 这个分支原来只压百分比，没写 SUP_STYLE：动态封顶的"压制档位"会继续
-       显示上一次的风格，看着像切换没生效。 */
-    patch.SUP_STYLE = 'sav';
-    store.conf.SUP_STYLE = 'sav';
-    commit(patch);
-    renderAll();
-    return;
-  }
-  /* 先把选中态切过去：写配置要连 root 跑两三条命令（1–2 秒），
-     等它回来再变色就会"点了半天没反应"。数据回来后 renderAll 会再刷一次，
-     万一写失败也会被 catch 里的 toast 报出来。 */
-  store.conf.SUP_STYLE = scene === 'sav' ? 'sav' : 'bal';
-  /* 选中态是按"当前百分比 == 预设值"比出来的（sceneOf），只改 SUP_STYLE 没用，
-     得把预设值也先算进 store.conf，界面才会立刻跳到省电/均衡。 */
-  if (store.preset && store.preset.none !== '1') {
-    SCENE_KEYS.forEach(function (p) {
-      var v = presetNum(scene, p[1]);
-      if (v != null) store.conf['CPU_PCT_' + p[0]] = v;
-    });
-    var gv = presetNum(scene, 'gpu');
-    if (gv != null) store.conf.GPU_PCT = gv;
-  }
-  renderAll();
-
-  if (uncertain) { toast('上一次写入待确认，请稍后重试', { bad: true }); return; }
-  /* 先报成功、后写入：写失败时用户已经看到"已切到"，然后界面又跳回去。
-     改成整批落盘并回读一致之后再提示。 */
-  api('preset_apply', scene).then(function () {
-    return refreshConf();
-  }).then(function () {
-    toast(scene === 'sav' ? '已切到省电' : '已切到均衡');
-    renderAll();
-  }).catch(function (e) {
-    return refreshConf().then(renderAll).then(function () {
-      toast(humanize(e), { bad: true });
-    });
-  }).then(function () {
-    // preset_apply 固定关主动温控；省电档按场景语义再打开
-    /* 场景要同时改核心的压制风格：只改预设的话，选"均衡"而 SUP_STYLE 还是 sav，
-       核心照旧按省电的限速/温控跑——界面上选了等于没选。
-       这里不能直接 .then 接着写：preset_apply 一失败整条链就断，风格永远不写。
-       两者本来就该独立，所以先吞掉预设的错，再单独写风格。 */
-    /* conf_set_many 收的是多个 K=V 参数，不是一个带空格的字符串——
-       拼成单个参数时只有第一对生效，SUP_STYLE 永远写不进去。 */
-    return api('conf_set_many',
-               'TH_CAP=' + (scene === 'sav' ? 1 : 0),
-               'SUP_STYLE=' + (scene === 'sav' ? 'sav' : 'bal'));
-  }).then(function () {
-    return refreshConf();
-  }).then(function () {
-    renderAll();
-  }).catch(function (e) { toast(humanize(e), { bad: true }); });
+  if (scene !== 'sav' && scene !== 'bal') return;
+  var message = scene === 'sav' ? '已切到省电' : '已切到均衡';
+  function applied() { store.sceneDirty = false; strVal = scene === 'sav' ? 30 : 60; }
+  if (store.preset.none !== '1') return runConfigAction(['preset_apply', scene], message, applied);
+  if (scene === 'bal') { toast('本机没有均衡预设', { bad: true }); return; }
+  var args = ['conf_set_many', 'STRATEGY=cap', 'SUP_STYLE=sav'];
+  SCENE_KEYS.forEach(function (p) {
+    var k = 'CPU_PCT_' + p[0];
+    args.push(k + '=' + Math.max(1, Math.round(num(store.conf[k], 60) * 0.78)));
+  });
+  args.push('GPU_PCT=' + Math.max(1, Math.round(num(store.conf.GPU_PCT, 100) * 0.85)));
+  return runConfigAction(args, message, applied);
 }
 
 /* ── 强度滑杆 ───────────────────────────────────────────── */
@@ -1580,7 +1483,8 @@ var strVal = 60;
 function strengthPct(s, key) {
   var sav = presetNum('sav', key);
   var bal = presetNum('bal', key);
-  var cur = num(store.conf['CPU_PCT_' + key.toUpperCase()], 60);
+  var confKey = key === 'gpu' ? 'GPU_PCT' : 'CPU_PCT_' + key.toUpperCase();
+  var cur = num(store.conf[confKey], key === 'gpu' ? 100 : 60);
   if (bal == null) bal = cur;
   if (sav == null) sav = Math.max(1, Math.round(bal * 0.78));
   if (s <= 60) return clamp(lerp(sav, bal, (s - 30) / 30), 1, 100);
@@ -1591,10 +1495,8 @@ function strengthPct(s, key) {
    两处（滑杆 input / 整页渲染）共用这一份，避免各写一套阈值导致标签打架。 */
 function strengthTag() {
   if (!store.sceneDirty) {
-    var st = String((store.conf && store.conf.SUP_STYLE) || '').toLowerCase();
     var sc = sceneOf();
-    if (st === 'sav' || sc === 'sav') return '省电';
-    if (st === 'bal' || sc === 'bal') return '均衡';
+    return sc === 'sav' ? '省电' : sc === 'bal' ? '均衡' : '自定义';
   }
   return strVal <= 40 ? '省电' : strVal >= 85 ? '性能' : '均衡';
 }
@@ -1602,6 +1504,9 @@ function strengthTag() {
 function renderStrength() {
   if (!store.conf || !Object.keys(store.conf).length) return;
   var inp = $('#strSlider');
+  var scenario = sceneOf();
+  if (!store.sceneDirty && scenario !== 'custom') strVal = scenario === 'sav' ? 30 : 60;
+  inp.disabled = store.conf.STRATEGY === 'smart';
   inp.value = strVal;
   inp.style.setProperty('--p', ((strVal - 30) / 70 * 100) + '%');
   $('#strVal').textContent = strVal;
@@ -1639,6 +1544,7 @@ function renderClusterSliders() {
     inp.type = 'range';
     inp.className = 'slider';
     inp.min = 1; inp.max = 100; inp.value = cur;
+    inp.disabled = store.conf.STRATEGY === 'smart';
     inp.style.setProperty('--p', cur + '%');
     inp.oninput = function () {
       var v = num(inp.value, cur);
@@ -1662,6 +1568,7 @@ function renderClusterSliders() {
   gi.type = 'range';
   gi.className = 'slider';
   gi.min = 1; gi.max = 100; gi.value = gpuPct;
+  gi.disabled = store.conf.STRATEGY === 'smart';
   gi.style.setProperty('--p', gpuPct + '%');
   gi.oninput = function () {
     var v = num(gi.value, gpuPct);
@@ -1682,14 +1589,12 @@ function renderClusterSliders() {
 function applyStrength(v) {
   var hz = clusterHzMap(store.status || {});
   var patch = {};
-  var any = false;
+  if (store.conf.STRATEGY === 'smart') return;
+  var known = Object.keys(hz).length > 0;
   SCENE_KEYS.forEach(function (p) {
-    if (hz[p[1]]) { patch['CPU_PCT_' + p[0]] = strengthPct(v, p[1]); any = true; }
+    var k = 'CPU_PCT_' + p[0];
+    if (!known || hz[k]) patch[k] = strengthPct(v, p[1]);
   });
-  if (!any) {
-    // 还没连上守护：退回全写，避免一个都不写
-    SCENE_KEYS.forEach(function (p) { patch['CPU_PCT_' + p[0]] = strengthPct(v, p[1]); });
-  }
   patch.GPU_PCT = strengthPct(v, 'gpu');
   commit(patch);
 }
@@ -1734,8 +1639,7 @@ function renderFuncGrid() {
       b.onclick = function () {
         if (it[0] === 'perf') go('perf');
         else if (it[0] === 'apps') go('apps');
-        else if (it[0] === 'monitor') { go('monitor'); renderMonitor(); }
-        else if (it[0] === 'misc') { go('misc'); renderMisc(); }
+        else if (it[0] === 'monitor' || it[0] === 'misc') go(it[0]);
         else openAdv(it[0]);
       };
       grid.appendChild(b);
@@ -1870,11 +1774,7 @@ function renderMisc() {
   }
   item('导出配置', '复制 socfreq.conf 键值', exportConf);
   item('导入配置', '从文本粘贴键值', importConf);
-  item('重启守护', '重新读取配置并接管', function () {
-    api('restart').then(function () { toast('守护已重启'); return refreshStatus(); })
-      .then(function () { renderStatus(); renderMonitor(); })
-      .catch(function (e) { toast(humanize(e), { bad: true }); });
-  });
+  item('重启守护', '重新读取配置并接管', restartDaemon);
   item('恢复默认', '百分比、偏移、深睡、档位与分类', resetAll, true);
 }
 
@@ -1941,12 +1841,14 @@ function renderSmartStrategy(body) {
       openWrap = el('div', 'expand');
       var hz = clusterHzMap(store.status || {});
       [['big', '超大核'], ['mid2', '大核'], ['mid', '中核'], ['little', '小核']].forEach(function (cl) {
-        if (!hz[cl[0]]) return;
+        if (cl[0] !== 'big' && cl[0] !== 'little') return;
+        if (Object.keys(hz).length && !hz['CPU_PCT_' + cl[0].toUpperCase()]) return;
         var key = cl[0] === 'big' ? 'FSM_CPU_' + n[0] + '_BIG' : 'FSM_CPU_' + n[0] + '_OTHER';
         var val = cl[0] === 'big' ? big : other;
-        openWrap.appendChild(advSlider(cl[1] + '上限', key, val, 0, 100));
+        openWrap.appendChild(advSlider(cl[0] === 'big' ? '超大核上限' : '其余核心上限',
+          key, val, 0, 100, null, conf.STRATEGY !== 'smart'));
       });
-      openWrap.appendChild(advSlider('GPU 上限', 'FSM_GPU_' + n[0], gpu, 0, 100));
+      openWrap.appendChild(advSlider('GPU 上限', 'FSM_GPU_' + n[0], gpu, 0, 100, null, conf.STRATEGY !== 'smart'));
       openWrap.appendChild(el('p', 'seghint', '核心按「超大核 / 其余核心」两档包络，大核、中核、小核共用同一上限。'));
       row.parentNode.insertBefore(openWrap, row.nextSibling);
       row.classList.add('open');
@@ -1959,8 +1861,7 @@ function renderSmartStrategy(body) {
   body.appendChild(el('div', 'secttl', '应用分类策略'));
   body.appendChild(el('p', 'seghint', '分类与应用策略一致：在应用里选 游戏/视频/社交/阅读，智能模式按分类再封顶（只压不抬）。'));
   var catCard = el('div', 'card list');
-  catCard.appendChild(makeRow('分类封顶', '关闭则只按负载状态调频', makeSwitch(conf.APP_PROFILE === '1', function (v) { setK('APP_PROFILE', v ? 1 : 0); })));
-  catCard.appendChild(makeRow('允许分类关核', '命中时关掉多余核心', makeSwitch(conf.BIG_OFFLINE === '1', function (v) { setK('BIG_OFFLINE', v ? 1 : 0); })));
+  catCard.appendChild(el('p', 'seghint', '分类封顶统一在「应用策略」设置，超大核离线统一在「限频策略」设置。'));
   [['game', '游戏', '不限制'], ['video', '视频', catLine('video')], ['social', '社交', catLine('social')],
    ['reading', '阅读', catLine('reading')], ['music', '音乐', '未支持'], ['other', '未分类', '未设置']].forEach(function (c) {
     var row = el('div', 'row statrow');
@@ -1984,13 +1885,11 @@ function cfgSwitch(cardEl, label, key, def, desc, enabled) {
   /* def 传对象时用它自己的读写映射：STRATEGY 这种"不是 1/0 的开关"，
      原来统一写 1/0 会被核心按 BAD_STRATEGY 拒掉，表现为"开关点不动"。 */
   var map = (def && typeof def === 'object') ? def : null;
-  var on = map ? !!map.get(conf)
-               : (conf[key] !== undefined ? conf[key] === '1' : def === 1);
+  var on = map ? !!map.get(conf) : (conf[key] ? conf[key] === '1' : def === 1);
   var ctl = makeSwitch(on, function (v) {
-    if (enabled === false) { toast('当前核心未接入'); return; }
     if (map) { commit(map.patch(v)); return; }
     setK(key, v ? 1 : 0);
-  });
+  }, enabled === false, label);
   var row = makeRow(label, desc, ctl);
   if (enabled === false) row.classList.add('offrow');
   cardEl.appendChild(row);
@@ -2007,6 +1906,8 @@ function cfgSlider(cardEl, label, key, min, max, def, unit, desc, enabled, step)
   box.style.cssText = 'display:flex;align-items:center;gap:8px;flex:0 0 190px';
   var rg = el('input');
   rg.type = 'range'; rg.className = 'slider';
+  rg.disabled = enabled === false;
+  rg.setAttribute('aria-label', label);
   rg.min = min; rg.max = max; rg.step = step || 1;
   rg.value = clamp(v, min, max);
   rg.style.flex = '1';
@@ -2049,13 +1950,13 @@ function renderSmartSettings(body) {
 
 function renderSuppress(body) {
   var c = store.conf || {};
-  var on = c.SUPPRESS === '1';
+  var smart = c.STRATEGY === 'smart';
   var limiter = c.LIMITER === '1';
 
   cfgSection(body, '动态封顶');
   var c1 = cfgCard(body);
   cfgSwitch(c1, '动态封顶', 'SUPPRESS', 0,
-            '按负载每秒重算天花板：轻载放、重载压，默认关', true);
+            smart ? '智能模式已接管封顶，切到限频模式后可调整' : '负载恢复时放开，持续低载时收紧', !smart);
   c1.appendChild(makeRow('与辅助调速器互斥',
     limiter ? '辅助调速器已开启，动态封顶不会运行' : '两者同时开启时，动态封顶让位',
     el('span', 'tag' + (limiter ? ' bad' : ''), limiter ? '当前互斥' : '互斥')));
@@ -2068,27 +1969,21 @@ function renderSuppress(body) {
     var b = el('button', null, o[1]);
     b.type = 'button';
     b.className = c.SUP_STYLE === o[0] ? 'on' : '';
+    b.disabled = smart;
     b.onclick = function () {
-      if (c.SUPPRESS !== '1') { toast('先打开动态封顶'); return; }
-      setK('SUP_STYLE', o[0]);
-      store.sceneDirty = false;
-      $$('#advBody .seg button').forEach(function (x) { x.className = ''; });
-      b.className = 'on';
-      /* 这里的档位和使用场景是同一个键，回头看一眼概览要跟着变 */
-      renderScene();
-      toast(o[0] === 'sav' ? '已切到省电档' : '已切到均衡档');
+      if (store.conf.SUPPRESS !== '1') { toast('先打开动态封顶'); return; }
+      return runConfigAction(['conf_set_many', 'SUP_STYLE=' + o[0]], '已保存压制风格');
     };
     seg.appendChild(b);
   });
   cSeg.appendChild(seg);
   cSeg.appendChild(el('p', 'seghint',
-    '省电档：重载时天花板收到 85%，更早降档；均衡档：留 90%，掉帧更少。'));
+    '省电风格的中间档为 85%，均衡风格为 90%；这里显示的是相对固定上限的比例。'));
 
   cfgSection(body, '它会做什么');
   var c2 = cfgCard(body);
-  [['轻载', '天花板放到 100%，按你设的强度上限跑'],
-   ['中载', '收到 85%，给突发留一点余量'],
-   ['重载 / 发热', '压到 70%，优先保续航和温度']].forEach(function (r) {
+  [['活动恢复', '放回当前固定上限'],
+   ['持续低载', '收紧天花板；具体档位和生效值见状态页']].forEach(function (r) {
     c2.appendChild(makeRow(r[0], r[1], el('span', 'tag', '自动')));
   });
 
@@ -2121,9 +2016,8 @@ function renderCapStrategy(body) {
   var screenOn = store.conf.SCREEN_POLICY !== 'uncap';
   var screenRow = makeRow('熄屏保持封顶', '关掉则熄屏交还系统',
     makeSwitch(screenOn, function (v) {
-      if (smart) { toast('智能模式下只读'); return; }
       setK('SCREEN_POLICY', v ? 'cap' : 'uncap');
-    }));
+    }, smart, '熄屏保持封顶'));
   if (smart) screenRow.classList.add('offrow');
   c2.appendChild(screenRow);
 
@@ -2139,7 +2033,7 @@ function renderGlobalSettings(body) {
   var g1 = cfgCard(body);
   cfgSwitch(g1, '辅助调速器', 'LIMITER', 0, '按需求频率 + 固定余量接管上限', true);
   cfgSwitch(g1, '在 APP 中启用', 'LIMITER_APPS', 0, '亮屏常态生效', true);
-  cfgSwitch(g1, '在游戏中启用', 'LIMITER_GAMES', 0, '游戏内交还系统', true);
+  cfgSwitch(g1, '在游戏中启用', 'LIMITER_GAMES', 0, '游戏前台也由辅助调速器接管上限', true);
   cfgSlider(g1, '采样方式', 'LIMITER_SAMPLE', 1, 3, 3, '', '1 stat / 2 schedstat / 3 perf', true);
 
   cfgSection(body, '低电与夜间');
@@ -2167,7 +2061,8 @@ function catLine(cat) {
   var little = num(c[cat + '_cpu_little'], num(c[cat + '_cpu'], 0));
   var big = num(c[cat + '_cpu_big'], num(c[cat + '_cpu'], 0));
   var gpu = num(c[cat + '_gpu'], 0);
-  return '小核 ' + (little || '不限') + '% · 大核 ' + (big || '不限') + '% · GPU ' + (gpu || '不限');
+  function pct(n) { return n ? n + '%' : '不限'; }
+  return '小核 ' + pct(little) + ' · 大核 ' + pct(big) + ' · GPU ' + pct(gpu);
 }
 
 function advSlider(label, key, value, lo, hi, onCommit, disabled) {
@@ -2258,44 +2153,25 @@ function pkgLetter(pkg) {
   return s.charAt(0).toUpperCase();
 }
 
-function loadGames() {
-  return api('games_list').then(function (t) {
-    appData.games = String(t || '').split('\n').map(function (x) { return x.trim(); })
-      .filter(Boolean);
-    return Promise.all([loadIcons(appData.games), loadLabels(appData.games)]);
-  });
-}
-
-function loadModes() {
-  return api('modes_list').then(function (t) {
-    appData.modes = String(t || '').split('\n').map(function (x) { return x.trim(); })
-      .filter(Boolean).map(function (line) {
-        var i = line.indexOf('=');
-        return { pkg: line.slice(0, i), mode: line.slice(i + 1) };
-      });
-    var mpkgs = appData.modes.map(function (m) { return m.pkg; });
-    return Promise.all([loadIcons(mpkgs), loadLabels(mpkgs)]);
-  });
-}
-
 function loadAllApps() {
-  var native = [];
-  if (typeof SOC_APP_NATIVE !== 'undefined' && SOC_APP_NATIVE && typeof SOC_APP_NATIVE.apps === 'function') {
-    var t = '';
-    try { t = SOC_APP_NATIVE.apps() || ''; } catch (e) { t = ''; }
-    native = String(t).split('\n').map(function (line) {
-      var i = line.indexOf('\t');
-      if (i < 1) return { pkg: line.trim(), label: '' };
-      return { pkg: line.slice(0, i).trim(), label: line.slice(i + 1).trim() };
-    }).filter(function (x) { return x.pkg; });
+  var labels = {};
+  if (nativeBridge && typeof nativeBridge.apps === 'function') {
+    try {
+      String(nativeBridge.apps() || '').split('\n').forEach(function (line) {
+        var i = line.indexOf('\t');
+        if (i > 0) labels[line.slice(0, i)] = line.slice(i + 1).trim();
+      });
+    } catch (e) {}
   }
-  if (native.length) { appData.all = native; return Promise.resolve(); }
-  /* 原生这条路拿不到东西（没授 QUERY_ALL_PACKAGES、或 ROM 限制）就退回 root 的 apps_list。
-     之前这里直接 return，结果界面只剩"已配置的应用"，用户以为模块读不到应用。 */
+  // 包名由同一个模块接口决定；App 的 PackageManager 只补显示名。
+  if (DEMO) return Promise.resolve();
   return api('apps_list').then(function (t) {
     appData.all = String(t || '').split('\n').map(function (x) { return x.trim(); })
-      .filter(Boolean).map(function (pkg) { return { pkg: pkg, label: '' }; });
-  }).catch(function () { appData.all = []; });
+      .filter(Boolean).map(function (pkg) {
+        if (labels[pkg]) store.labels[pkg] = labels[pkg];
+        return { pkg: pkg, label: labels[pkg] || '' };
+      });
+  });
 }
 
 function loadApps() {
@@ -2384,46 +2260,44 @@ function loadIcons(pkgs) {
   });
 }
 
-function loadLabels(pkgs) {
-  var want = pkgs.filter(function (p) { return p && !store.labels[p]; }).slice(0, 40);
-  if (!want.length) return Promise.resolve();
-  return api.apply(null, ['labels'].concat(want)).then(function (t) {
-    String(t || '').split('\n').forEach(function (line) {
-      var i = line.indexOf('\t');
-      if (i < 1) return;
-      store.labels[line.slice(0, i)] = line.slice(i + 1).trim();
-    });
-  }).catch(function () {});
-}
-
-function getMode(pkg) {
-  try { return localStorage.getItem('socfreq-mode-' + pkg) || ''; } catch (e) { return ''; }
-}
-function setMode(pkg, mode) {
-  try {
-    if (mode) localStorage.setItem('socfreq-mode-' + pkg, mode);
-    else localStorage.removeItem('socfreq-mode-' + pkg);
-  } catch (e) {}
+function loadLabels(pkgs, onLoaded) {
+  var want = pkgs.filter(function (p) { return p && !store.labels[p]; });
+  function batch(at) {
+    if (at >= want.length) return Promise.resolve();
+    return api.apply(null, ['labels'].concat(want.slice(at, at + 16))).then(function (t) {
+      String(t || '').split('\n').forEach(function (line) {
+        var i = line.indexOf('\t');
+        if (i < 1) return;
+        store.labels[line.slice(0, i)] = line.slice(i + 1).trim();
+      });
+      if (onLoaded) onLoaded();
+    }).catch(function () {}).then(function () { return batch(at + 16); });
+  }
+  return batch(0);
 }
 
 function appName(pkg) {
   return store.labels[pkg] || String(pkg || '').split('.').pop();
 }
 
-var iconQueue = [], iconTimer = null;
+var iconQueue = [], iconTimer = null, iconsBusy = false, requestedIcons = {};
 function queueIcon(pkg) {
-  if (!pkg || store.icons[pkg]) return;
-  if (iconQueue.indexOf(pkg) >= 0) return;
+  if (!pkg || DEMO || store.icons[pkg] || requestedIcons[pkg]) return;
+  requestedIcons[pkg] = true;
   iconQueue.push(pkg);
-  if (!iconTimer) iconTimer = setTimeout(flushIcons, 50);
+  if (!iconTimer && !iconsBusy) iconTimer = setTimeout(flushIcons, 50);
 }
 function flushIcons() {
   iconTimer = null;
-  var batch = iconQueue.splice(0, 2);
-  var got = false;
-  batch.forEach(function (p) { if (ensureNativeIcon(p)) got = true; });
-  if (got) renderApps();
-  if (iconQueue.length) iconTimer = setTimeout(flushIcons, 60);
+  if (!iconQueue.length) return;
+  iconsBusy = true;
+  var batch = iconQueue.splice(0, 4).filter(function (p) { return !store.icons[p] && !ensureNativeIcon(p); });
+  var work = batch.length ? loadIcons(batch) : Promise.resolve();
+  work.then(function () {
+    patchIcons();
+    iconsBusy = false;
+    if (iconQueue.length) iconTimer = setTimeout(flushIcons, 60);
+  });
 }
 
 function ensureNativeIcon(pkg) {
@@ -2439,22 +2313,27 @@ function ensureNativeIcon(pkg) {
 
 function appIcon(pkg) {
   var d = el('div', 'ico');
-  if (store.icons[pkg]) {
-    var img = el('img');
-    img.setAttribute('data-pkg', pkg);
-    img.src = store.icons[pkg];
-    img.alt = '';
-    img.loading = 'lazy';
-    img.onerror = function () { d.textContent = pkgLetter(pkg); };
-    d.appendChild(img);
-  } else {
-    d.textContent = pkgLetter(pkg);
-    d.setAttribute('data-icon', pkg);
-  }
+  var letter = el('span', null, pkgLetter(pkg));
+  d.appendChild(letter);
+  var img = el('img');
+  img.setAttribute('data-pkg', pkg);
+  img.alt = '';
+  img.loading = 'lazy';
+  img.hidden = true;
+  img.onload = function () { img.hidden = false; letter.hidden = true; };
+  img.onerror = function () { img.hidden = true; letter.hidden = false; };
+  if (store.icons[pkg]) img.src = store.icons[pkg];
+  d.appendChild(img);
   return d;
 }
 
 function tag(text, cls) { return el('span', 'tag' + (cls ? ' ' + cls : ''), text); }
+
+var SCENE_NAMES = { game: '游戏', video: '视频', social: '社交', reading: '阅读', custom: '自定义档位' };
+function appScene(pkg, setting) {
+  if (setting) return setting.from === 'game' ? 'game' : 'custom';
+  return catByPkg[pkg] || '';
+}
 
 function renderApps() {
   $$('#appSeg button').forEach(function (b) {
@@ -2467,7 +2346,9 @@ function renderApps() {
   var empty = $('#appEmpty');
   var emptyText = $('#appEmptyText');
   var add = $('#appAddBtn');
-  add.hidden = false;
+  add.hidden = true;
+  var seed = document.getElementById('dsSeedBtn');
+  if (seed) seed.hidden = true;
 
   if (appTab === 'apps') {
     if (selectMode) {
@@ -2509,7 +2390,7 @@ function renderApps() {
     var set = {};
     (appData.apps || []).forEach(function (a) { set[a.pkg] = a; });
     var rows = (appData.all || []).map(function (x) {
-      return { pkg: x.pkg, label: x.label, setting: set[x.pkg] };
+      return { pkg: x.pkg, label: x.label || store.labels[x.pkg], setting: set[x.pkg] };
     });
     rows.sort(function (a, b) {
       var sa = a.setting ? 0 : 1, sb = b.setting ? 0 : 1;
@@ -2518,7 +2399,8 @@ function renderApps() {
     });
     var filtered = rows.filter(function (r) {
       if (!appQuery) return true;
-      return r.pkg.indexOf(appQuery) >= 0 || (r.label || '').indexOf(appQuery) >= 0;
+      var query = appQuery.toLowerCase();
+      return matchesApp(r.pkg, r.label, query);
     });
     empty.hidden = !!filtered.length;
     emptyText.textContent = '没有匹配的应用';
@@ -2540,17 +2422,8 @@ function renderApps() {
       info.appendChild(el('b', null, r.label || appName(r.pkg)));
       info.appendChild(el('span', null, r.pkg));
       row.appendChild(info);
-      if (r.setting) {
-        var m = r.setting.from === 'game' ? 'game'
-          : (getMode(r.setting.pkg) || (r.setting.mode === 'full' ? 'game' : 'other'));
-        var names = { game: '游戏', video: '视频', social: '社交', reading: '阅读', other: '其他' };
-        row.appendChild(tag(names[m] || '其他', m === 'game' ? '' : 'sav'));
-      } else {
-        /* 没单独特设过就显示内置分类（视频/社交/阅读），而不是一律"默认" */
-        var cat = catByPkg[r.pkg];
-        var cnames = { game: '游戏', video: '视频', social: '社交', reading: '阅读' };
-        row.appendChild(cat ? tag(cnames[cat] || cat, 'sav') : tag('默认', 'off'));
-      }
+      var scene = appScene(r.pkg, r.setting);
+      row.appendChild(scene ? tag(SCENE_NAMES[scene] || scene, scene === 'game' ? '' : 'sav') : tag('默认', 'off'));
       if (selectMode) {
         row.classList.add('sel');
         if (selectedPkgs[r.pkg]) row.classList.add('checked');
@@ -2575,119 +2448,10 @@ function renderApps() {
       }, { passive: true });
       row.addEventListener('touchend', function () { clearTimeout(pressTimer); });
       row.addEventListener('touchmove', function () { clearTimeout(pressTimer); });
+      row.addEventListener('touchcancel', function () { clearTimeout(pressTimer); });
       box.appendChild(row);
     });
     add.hidden = true;
-    return;
-  }
-
-  if (appTab === 'games') {
-    var list = appData.games.filter(function (p) { return !appQuery || p.indexOf(appQuery) >= 0; });
-    empty.hidden = !!list.length;
-    emptyText.textContent = '还没有添加游戏，点下面从已安装应用里挑';
-    var gotIcon = false;
-    list.forEach(function (pkg) {
-      if (ensureNativeIcon(pkg)) gotIcon = true;
-      var row = el('div', 'approw');
-      row.appendChild(appIcon(pkg));
-      var info = el('div', 'info');
-      info.appendChild(el('b', null, appName(pkg)));
-      info.appendChild(el('span', null, pkg));
-      row.appendChild(info);
-      row.appendChild(tag('满血'));
-      row.tabIndex = 0;
-      row.onclick = function () { confirmRemoveGame(pkg); };
-      box.appendChild(row);
-    });
-    add.textContent = '＋ 添加游戏';
-    if (gotIcon) setTimeout(renderApps, 0);
-    return;
-  }
-
-  if (appTab === 'modes') {
-    var ml = appData.modes.filter(function (m) { return !appQuery || m.pkg.indexOf(appQuery) >= 0; });
-    empty.hidden = !!ml.length;
-    emptyText.textContent = '没有分应用档位，点下面为应用单独设定';
-    var gotIconM = false;
-    ml.forEach(function (m) {
-      if (ensureNativeIcon(m.pkg)) gotIconM = true;
-      var row = el('div', 'approw');
-      row.appendChild(appIcon(m.pkg));
-      var info = el('div', 'info');
-      info.appendChild(el('b', null, appName(m.pkg)));
-      info.appendChild(el('span', null, m.pkg));
-      row.appendChild(info);
-      row.appendChild(tag(m.mode === 'full' ? '满血' : m.mode + '%', m.mode === 'full' ? '' : 'sav'));
-      row.onclick = function () { pickMode(m.pkg); };
-      box.appendChild(row);
-    });
-    add.textContent = '＋ 添加档位';
-    if (gotIconM) setTimeout(renderApps, 0);
-    return;
-  }
-
-  if (appTab === 'cat') {
-    add.hidden = true;
-    empty.hidden = true;
-
-    var policy = el('div', 'card');
-    var ph = el('h2');
-    ph.style.cssText = 'font-size:15px;font-weight:650;padding:10px 0 6px';
-    ph.textContent = '全局策略';
-    policy.appendChild(ph);
-    policy.appendChild(makeRow(
-      '画像自动匹配', '未显式设置的应用落到「其他」档',
-      makeSwitch(store.conf.APP_PROFILE === '1', function (v) { setK('APP_PROFILE', v ? 1 : 0); })
-    ));
-    policy.appendChild(makeRow(
-      '相机保持', '相机在前台时软钳上限',
-      makeSwitch(store.conf.CAMERA_HOLD === '1', function (v) { setK('CAMERA_HOLD', v ? 1 : 0); })
-    ));
-    var camPct = el('input');
-    camPct.type = 'number';
-    camPct.min = 1; camPct.max = 100;
-    camPct.value = num(store.conf.CAMERA_HOLD_PCT, 85);
-    camPct.style.cssText = 'width:72px;height:34px;text-align:right;padding:0 8px;border:1px solid var(--line);border-radius:9px;background:var(--surface-2)';
-    camPct.onchange = function () {
-      var v = clamp(num(camPct.value, 85), 1, 100);
-      camPct.value = v;
-      setK('CAMERA_HOLD_PCT', v);
-    };
-    policy.appendChild(makeRow('相机上限', '百分比', camPct));
-    box.appendChild(policy);
-
-    var cats = [
-      { id: 'video', name: '视频' },
-      { id: 'social', name: '社交' },
-      { id: 'reading', name: '阅读' }
-    ];
-    cats.forEach(function (c) {
-      var card = el('div', 'card');
-      var h = el('h2');
-      h.style.cssText = 'font-size:15px;font-weight:650;padding:10px 0 6px';
-      h.textContent = c.name;
-      card.appendChild(h);
-      [['cpu', '整簇'], ['cpu_big', '超大核'], ['cpu_mid2', '大核'], ['cpu_mid', '中核'], ['cpu_little', '小核'], ['gpu', 'GPU']].forEach(function (k) {
-        var key = c.id + '_' + k[0];
-        var v = num(appData.cat[key], 0);
-        var ctl = el('input');
-        ctl.type = 'number';
-        ctl.min = 0; ctl.max = 100; ctl.step = 1;
-        ctl.value = v;
-        ctl.style.cssText = 'width:72px;height:34px;text-align:right;padding:0 8px;border:1px solid var(--line);border-radius:9px;background:var(--surface-2)';
-        ctl.onchange = function () {
-          var nv = clamp(num(ctl.value, v), 0, 100);
-          ctl.value = nv;
-          api('cat_set', c.id, k[0], nv).then(function () {
-            appData.cat[key] = nv;
-            toast('已保存 ' + c.name + '·' + k[1]);
-          }).catch(function (e) { toast(humanize(e), { bad: true }); });
-        };
-        var row = makeRow(k[1], null, ctl);
-        card.appendChild(row);
-      });
-      box.appendChild(card);
-    });
     return;
   }
 
@@ -2695,15 +2459,26 @@ function renderApps() {
   var d = appData.doze || {};
   var on = d.enable === '1';
   var card = el('div', 'card');
-  card.appendChild(makeRow('深度睡眠', '息屏后进入低功耗，按白名单放行通知', makeSwitch(on, function (v) {
+  var state = d.enable == null ? '正在读取' : !on ? '未启用' : d.paused === '1' ? '已暂停' :
+    d.noactive === '1' ? '由 NoActive 接管' : d.alive !== '1' ? '进程未运行' :
+    d.dsactive === '1' ? '正在深睡' : '等待息屏';
+  var dsControl = makeSwitch(on, function (v) {
+    if (dsWriting) return;
+    dsWriting = true;
+    dsControl.querySelector('input').disabled = true;
     api('ds_set', 'enable', v ? 1 : 0).then(function () {
-      toast(v ? '已开启深度睡眠' : '已关闭深度睡眠');
-      return loadDoze().then(renderApps);
-    }).catch(function (e) { toast(humanize(e), { bad: true }); });
-  })));
+      toast(v ? '已启用深睡设置' : '已关闭深度睡眠');
+    }).catch(function (e) { toast(humanize(e), { bad: true }); }).then(function () {
+      return loadDoze().catch(function () {});
+    }).then(function () {
+      dsWriting = false;
+      if (route.tab === 'apps') renderApps();
+    });
+  }, d.enable == null || DEMO || dsWriting, '深度睡眠');
+  card.appendChild(makeRow('深度睡眠', state + ' · 息屏低功耗，按白名单放行通知', dsControl));
   box.appendChild(card);
 
-  var wl = (d.whitelist || []).filter(function (p) { return !appQuery || p.indexOf(appQuery) >= 0; });
+  var wl = (d.whitelist || []).filter(function (p) { return matchesApp(p, store.labels[p], appQuery); });
   if (wl.length) {
     var listCard = el('div', 'card list');
     var gotIconD = false;
@@ -2728,12 +2503,12 @@ function renderApps() {
     box.appendChild(listCard);
   }
   empty.hidden = !!wl.length;
-  emptyText.textContent = on ? '白名单为空，点下面添加需要放行的应用' : '深度睡眠未开启';
+  emptyText.textContent = appQuery ? '没有匹配的白名单项' :
+    (on ? '白名单为空，点下面添加需要放行的应用' : '深度睡眠未开启');
   add.hidden = !on;
   add.textContent = '＋ 添加白名单';
   /* 内置白名单（视频/社交/小说/音乐等）装机时只补"当时已装"的包，
      后来装的不会自动进来，这里给一个补录入口。 */
-  var seed = document.getElementById('dsSeedBtn');
   if (!seed) {
     seed = el('button', 'btn ghost sm', '补录内置白名单');
     seed.id = 'dsSeedBtn';
@@ -2753,26 +2528,12 @@ function renderApps() {
   if (gotIconD) setTimeout(renderApps, 0);
 }
 
-function confirmRemoveGame(pkg) {
-  openSheet('移除游戏', el('div', null, '把 ' + pkg + ' 从游戏名单里移除？移除后将按普通应用限频。'), [
-    { label: '取消', cls: 'ghost' },
-    {
-      label: '移除', cls: 'danger', run: function () {
-        api('games_del', pkg).then(function () {
-          toast('已移除');
-          return refreshStatus().then(loadGames).then(renderApps);
-        }).catch(function (e) { toast(humanize(e), { bad: true }); });
-      }
-    }
-  ]);
-}
-
 function pickAppMode(a) {
   var body = el('div');
   body.appendChild(el('p', null, a.pkg));
   var wrap = el('div');
   wrap.style.cssText = 'display:flex;gap:8px;margin-top:14px;flex-wrap:wrap';
-  var curMode = a.from === 'game' ? 'game' : (getMode(a.pkg) || '');
+  var curMode = appScene(a.pkg, a.from ? a : null);
   [['game', '游戏'], ['video', '视频'], ['social', '社交'], ['reading', '阅读']].forEach(function (o) {
     var b = el('button', 'btn', o[1]);
     b.type = 'button';
@@ -2784,7 +2545,7 @@ function pickAppMode(a) {
       applyMode(a, o[0]).then(function () {
         toast('已设为' + o[1]);
         closeSheet();
-        return loadApps().then(renderApps);
+        return refreshApps(true);
       }).catch(function (e) { toast(humanize(e), { bad: true }); });
     };
     wrap.appendChild(b);
@@ -2792,14 +2553,11 @@ function pickAppMode(a) {
   body.appendChild(wrap);
   openSheet('应用场景', body, [
     {
-      label: '移除', cls: 'ghost', run: function () {
-        api('games_del', a.pkg).catch(function () {}).then(function () {
-          return api('modes_del', a.pkg).catch(function () {});
-        }).then(function () {
-          setMode(a.pkg, '');
-          toast('已移除');
-          return loadApps().then(renderApps);
-        });
+      label: '设为默认', cls: 'ghost', run: function () {
+        applyMode(a, 'none').then(function () {
+          toast('已恢复默认场景');
+          return refreshApps(true);
+        }).catch(function (e) { toast(humanize(e), { bad: true }); });
       }
     },
     { label: '取消' }
@@ -2817,14 +2575,24 @@ function pickBulkMode() {
     var b = el('button', 'btn', o[1]);
     b.type = 'button';
     b.onclick = function () {
-      Promise.all(pkgs.map(function (pkg) {
-        return applyMode({ pkg: pkg, mode: '', from: '' }, o[0]);
-      })).then(function () {
-        toast('已设置 ' + pkgs.length + ' 个应用');
+      if (sceneBusy) return;
+      var completed = 0;
+      function step(at) {
+        if (at >= pkgs.length) return Promise.resolve();
+        var chunk = pkgs.slice(at, at + 300);
+        return api.apply(null, ['app_scene_set', o[0]].concat(chunk)).then(function () {
+          completed += chunk.length;
+          return step(at + 300);
+        });
+      }
+      sceneBusy = true;
+      step(0).then(function () {
+        toast('已设置 ' + completed + ' 个应用');
         selectMode = false; selectedPkgs = {};
         closeSheet();
-        return loadApps().then(renderApps);
-      }).catch(function (e) { toast(humanize(e), { bad: true }); });
+      }).catch(function (e) {
+        toast((completed ? '已设置 ' + completed + ' 个；' : '') + humanize(e), { bad: true });
+      }).then(function () { sceneBusy = false; return refreshApps(true); });
     };
     wrap.appendChild(b);
   });
@@ -2832,98 +2600,78 @@ function pickBulkMode() {
   openSheet('批量场景', body, [{ label: '取消' }]);
 }
 
+var sceneBusy = false;
 function applyMode(a, mode) {
-  if (mode === 'game') {
-    return api('games_add', a.pkg).catch(function () {}).then(function () {
-      return api('modes_del', a.pkg).catch(function () {});
-    }).then(function () {
-      setMode(a.pkg, 'game');
-    });
-  }
-  var prep = (appData.cat && Object.keys(appData.cat).length) ? Promise.resolve() : loadCat();
-  return prep.then(function () {
-    var v = num(appData.cat[mode + '_cpu'], 0);
-    if (!v) v = num(store.conf.CPU_PCT_BIG, 60);
-    return api('modes_set', a.pkg, v);
-  }).then(function () {
-    return api('games_del', a.pkg).catch(function () {});
-  }).then(function () {
-    setMode(a.pkg, mode);
+  if (sceneBusy) return Promise.reject(new Error('应用场景保存中'));
+  sceneBusy = true;
+  return api('app_scene_set', mode, a.pkg).then(function (r) {
+    sceneBusy = false;
+    return r;
+  }, function (e) {
+    sceneBusy = false;
+    throw e;
   });
-}
-
-function pickMode(pkg) {
-  var body = el('div');
-  body.appendChild(el('p', null, pkg));
-  var wrap = el('div');
-  wrap.style.cssText = 'display:flex;gap:8px;margin-top:14px;flex-wrap:wrap';
-  [['full', '满血'], ['90', '90%'], ['70', '70%'], ['50', '50%']].forEach(function (o) {
-    var b = el('button', 'btn', o[1]);
-    b.type = 'button';
-    b.onclick = function () {
-      api('modes_set', pkg, o[0]).then(function () {
-        toast('已设为 ' + o[1]);
-        closeSheet();
-        return loadModes().then(renderApps);
-      }).catch(function (e) { toast(humanize(e), { bad: true }); });
-    };
-    wrap.appendChild(b);
-  });
-  body.appendChild(wrap);
-  openSheet('分应用档位', body, [
-    { label: '删除档位', cls: 'ghost', run: function () { api('modes_del', pkg).then(function () { toast('已删除'); return loadModes().then(renderApps); }); } },
-    { label: '取消' }
-  ]);
 }
 
 /* 添加应用：从已安装列表挑选 */
-function openAppPicker(mode) {
+function matchesApp(pkg, label, query) {
+  var q = String(query || '').trim().toLowerCase();
+  return !q || pkg.toLowerCase().indexOf(q) >= 0 || String(label || '').toLowerCase().indexOf(q) >= 0;
+}
+function openAppPicker() {
+  if (DEMO) { toast('预览模式：未写入模块'); return; }
   var wrap = el('div');
   var search = el('input');
   search.type = 'search';
   search.placeholder = '搜索应用或包名';
+  search.setAttribute('aria-label', '搜索应用或包名');
   search.style.cssText = 'width:100%;height:40px;padding:0 12px;border-radius:12px;border:1px solid var(--line);background:var(--surface-2);margin-bottom:10px';
-  var list = el('div');
-  list.style.cssText = 'max-height:52vh;overflow:auto';
+  var list = el('div', null, '正在读取已安装应用…');
+  list.style.cssText = 'max-height:' + Math.round(vpHeight() * 0.46) + 'px;overflow:auto';
   wrap.appendChild(search);
   wrap.appendChild(list);
-  openSheet(mode === 'games' ? '添加游戏' : '添加档位', wrap, [{ label: '关闭' }]);
+  openSheet('添加深睡白名单', wrap, [{ label: '关闭' }]);
 
-  var all = [];
-  api('apps_list').then(function (t) {
-    all = String(t || '').split('\n').map(function (x) { return x.trim(); }).filter(Boolean).sort();
-    paint('');
-  }).catch(function (e) {
-    list.appendChild(el('p', null, humanize(e)));
-  });
+  var all = [], limit = 80, ready = false, writing = false;
+  loadAllApps().then(function () {
+    all = appData.all.filter(function (x) { return (appData.doze.whitelist || []).indexOf(x.pkg) < 0; });
+    ready = true;
+    paint();
+    return loadLabels(all.map(function (x) { return x.pkg; })).then(function () { if (wrap.isConnected) paint(); });
+  }).catch(function (e) { list.textContent = humanize(e); });
 
-  function paint(kw) {
+  function paint() {
+    if (!ready) return;
     list.innerHTML = '';
-    var rows = all.filter(function (p) { return !kw || p.indexOf(kw) >= 0; }).slice(0, 120);
-    rows.forEach(function (pkg) {
+    var rows = all.filter(function (x) { return matchesApp(x.pkg, x.label || store.labels[x.pkg], search.value); });
+    rows.slice(0, limit).forEach(function (item) {
       var row = el('button', 'row tap');
       row.type = 'button';
       var l = el('div', 'lbl');
-      l.appendChild(el('b', null, appName(pkg)));
-      l.appendChild(el('span', null, pkg));
+      l.appendChild(el('b', null, item.label || appName(item.pkg)));
+      l.appendChild(el('span', null, item.pkg));
       row.appendChild(l);
       row.onclick = function () {
-        if (mode === 'doze') {
-          api('ds_white_add', pkg).then(function () {
-            toast('已加入白名单');
-            closeSheet();
-            return loadDoze().then(renderApps);
-          }).catch(function (e) { toast(humanize(e), { bad: true }); });
-        } else {
+        if (writing) return;
+        writing = row.disabled = true;
+        api('ds_white_add', item.pkg).then(function () {
+          toast('已加入白名单');
           closeSheet();
-          pickAppMode({ pkg: pkg, mode: '', from: '' });
-        }
+          return loadDoze().then(renderApps);
+        }).catch(function (e) { toast(humanize(e), { bad: true }); })
+          .then(function () { writing = row.disabled = false; });
       };
       list.appendChild(row);
     });
     if (!rows.length) list.appendChild(el('p', null, '没有匹配的应用'));
+    if (rows.length > limit) {
+      var more = el('button', 'btn ghost sm', '加载更多（' + limit + '/' + rows.length + '）');
+      more.type = 'button';
+      more.onclick = function () { var pos = list.scrollTop; limit += 80; paint(); list.scrollTop = pos; };
+      list.appendChild(more);
+    }
   }
-  search.addEventListener('input', function () { paint(search.value.trim()); });
+  search.addEventListener('input', function () { limit = 80; paint(); });
 }
 
 /* ── 我的页 ─────────────────────────────────────────────── */
@@ -2948,78 +2696,6 @@ function renderDevice() {
   $('#aboutVer').textContent = 'V' + (s.ver || '—') + ' · miuix 界面';
 }
 
-/* ── 高级页 ─────────────────────────────────────────────── */
-function advDef(k, label, hint, type, opt, def) {
-  return { k: k, label: label, hint: hint || '', type: type || 'num', opt: opt || {}, def: def };
-}
-
-var ADV_GROUPS = {
-  cap: [
-    advDef('CPU_PCT_BIG', '超大核上限', '硬件最高频的百分比', 'range', { min: 1, max: 100 }),
-    advDef('CPU_PCT_MID2', '大核上限', '此档部分机型没有', 'range', { min: 1, max: 100 }),
-    advDef('CPU_PCT_MID', '中核上限', '此档部分机型没有', 'range', { min: 1, max: 100 }),
-    advDef('CPU_PCT_LITTLE', '小核上限', '硬件最高频的百分比', 'range', { min: 1, max: 100 }),
-    advDef('GPU_PCT', 'GPU 上限', '按百分比向下吸附频点', 'range', { min: 1, max: 100 }),
-    advDef('CPU_MIN_PCT_BIG', '超大核最低频', '0 = 跟随系统', 'num', { min: 0, max: 100 }),
-    advDef('CPU_MIN_PCT_MID2', '大核最低频', '0 = 跟随系统', 'num', { min: 0, max: 100 }),
-    advDef('CPU_MIN_PCT_MID', '中核最低频', '0 = 跟随系统', 'num', { min: 0, max: 100 }),
-    advDef('CPU_MIN_PCT_LITTLE', '小核最低频', '0 = 跟随系统', 'num', { min: 0, max: 100 }),
-    advDef('CAP_BACKEND', '封顶后端', 'auto 自动选择', 'seg', { options: [['auto', '自动'], ['sysfs', 'sysfs'], ['ppm', 'PPM'], ['msm', 'MSM']] }),
-    advDef('CAP_MIN_FOLLOW', '跟随下限', '下限随负载移动', 'switch'),
-    advDef('CPU_FLOOR_M', '电流地板', '毫安，0 = 关闭', 'num', { min: 0, max: 3000 }),
-    advDef('MIN_WINDOW_STEPS', '最小窗口步数', '压频窗口的最小步进', 'num', { min: 1, max: 100 })
-  ],
-  smart: [
-    advDef('STRATEGY', '自动模式', '智能 / 固定封顶', 'seg', { options: [['smart', '智能'], ['cap', '固定']] }, 'cap'),
-    advDef('FSM_LEARN_RATE', '学习强度', '千分比，100 = 10%', 'num', { min: 10, max: 1000 }, 100),
-    advDef('FSM_ALPHA', '电池偏置', '往省电推的力度', 'num', { min: 0, max: 1000 }, 0),
-    advDef('QUIET_NIGHT', '夜间安静', '夜间拉长巡检', 'switch', {}, 1),
-    advDef('QUIET_NIGHT_S', '夜间巡检间隔', '秒', 'num', { min: 60, max: 1800 }, 300),
-    advDef('BATT_LOW', '低电阈值', '%', 'num', { min: 1, max: 100 }, 15),
-    advDef('BATT_LOW_CUT', '低电降档', '%', 'num', { min: 0, max: 100 }, 30)
-  ],
-  fsm: [
-    advDef('FSM_BOUNDS', '主动调频', '开启六态实时调频', 'switch', {}, 1),
-    advDef('FSM_TEMP_IN', '压频起始温度', '℃', 'num', { min: 40, max: 95 }, 54),
-    advDef('FSM_TEMP_OUT', '松手温度', '℃', 'num', { min: 35, max: 94 }, 48),
-    advDef('FSM_PSI_MOD', '卡顿补救阈值', 'PSI 达到该值提前抬频', 'num', { min: 0, max: 100 }, 30)
-  ],
-  power: [
-    advDef('TH_CAP', '主动温控', '到温额外降频', 'switch'),
-    advDef('TH_HIGH', '压频温度', '℃', 'num', { min: 30, max: 100 }),
-    advDef('TH_LOW', '松手温度', '℃', 'num', { min: 30, max: 100 }),
-    advDef('TH_STEP', '每步降幅', '%', 'num', { min: 1, max: 50 }),
-    advDef('PSI_ADAPT', 'PSI 自适应', '排队高时主动降频', 'switch'),
-    advDef('SUPPRESS', '动态封顶', '静置时压到低功耗', 'switch'),
-    advDef('CHG_UNCAP', '充电不限频', '插电抬到满速', 'switch'),
-    advDef('CHG_PCT', '充电上限', '%', 'num', { min: 1, max: 100 }),
-    advDef('BATT_LOW', '低电量阈值', '%', 'num', { min: 1, max: 100 }),
-    advDef('BATT_LOW_CUT', '低电量降档', '%', 'num', { min: 0, max: 100 }),
-    advDef('LIMITER', '辅助调速器', '按需求频率 + 余量接管', 'switch'),
-    advDef('LIMITER_APPS', '调速器·APP', '亮屏常态生效', 'switch'),
-    advDef('LIMITER_GAMES', '调速器·游戏', '游戏内交还系统', 'switch'),
-    advDef('LIMITER_SAMPLE', '采样方式', '1 stat / 2 schedstat / 3 perf', 'num', { min: 1, max: 3 }),
-    advDef('BIG_MIN', '超大核最低频', '不关核，只压到最低', 'switch'),
-    advDef('BIG_OFFLINE', '超大核离线', '常态关闭最高簇', 'switch'),
-    advDef('CPU_MIN_LOCK', '下限锁到底', '各簇最低频', 'switch'),
-    advDef('GPU_BOOST_OFF', 'GPU 省电', '收窄 idle 计时', 'switch'),
-    advDef('WIFI_PS', 'WiFi 省电', '自动 / 开 / 关', 'seg', { options: [['auto', '自动'], ['on', '开'], ['off', '关']] })
-  ],
-  sleep: [
-    advDef('SCREEN_POLICY', '熄屏策略', '保持封顶 / 交还系统', 'seg', { options: [['cap', '保持封顶'], ['uncap', '交还系统']] }),
-    advDef('SOFF_INTERVAL', '熄屏巡检', '秒', 'num', { min: 2, max: 600 }),
-    advDef('IDLE_INTERVAL', '静置巡检', '秒', 'num', { min: 2, max: 600 }),
-    advDef('QUIET_NIGHT', '夜间静默', '夜间拉长巡检', 'switch'),
-    advDef('QUIET_NIGHT_S', '夜间巡检', '秒', 'num', { min: 60, max: 1800 }, 300),
-    advDef('GAME_DND', '游戏免打扰', '进入游戏切仅优先', 'switch'),
-    advDef('GAME_CPUSET_FIX', '游戏 cpuset 修正', '修正游戏进程分组', 'switch')
-  ],
-  diag: [
-    advDef('LOG_VERBOSE', '详细日志', '每拍记录档位与封顶', 'switch'),
-    advDef('PROBE_CADENCE', '探测节流', '1 = 300ms 缓存', 'switch')
-  ]
-};
-
 function renderAdvGroup(id) {
   var body = $('#advBody');
   body.innerHTML = '';
@@ -3036,90 +2712,23 @@ function renderAdvGroup(id) {
   if (id === 'capstrategy') { renderCapStrategy(body); return; }
   if (id === 'suppress') { renderSuppress(body); return; }
 
-  var swKeys = id === 'sleep' ? ['bg'] : [];
-  if (swKeys.length) {
-    var swCard = el('div', 'card list');
-    swKeys.forEach(function (k) {
-      var sw = switchByKey(k);
-      if (!sw) return;
-      swCard.appendChild(makeRow(
-        sw.label, sw.hint,
-        makeSwitch(sw.get(store.conf), function (v) { commit(sw.patch(v)); })
-      ));
-    });
-    body.appendChild(swCard);
+  if (id === 'sleep') {
+    var sleepCard = cfgCard(body);
+    sleepCard.appendChild(makeRow('后台压制', '核心固定启用，不提供单独开关', el('span', 'tag', '已启用')));
+    cfgSlider(sleepCard, '熄屏巡检', 'SOFF_INTERVAL', 5, 300, 15, ' s', '息屏状态下的检查间隔', true);
+    cfgSlider(sleepCard, '静置巡检', 'IDLE_INTERVAL', 10, 300, 30, ' s', '深度空闲时的检查间隔', true);
+    cfgSwitch(sleepCard, '游戏免打扰', 'GAME_DND', 0, '游戏前台时使用优先通知', true);
+    cfgSwitch(sleepCard, '游戏 cpuset 修正', 'GAME_CPUSET_FIX', 1, '修正游戏进程分组', true);
+    var ds = el('button', 'btn ghost sm', '管理深度睡眠与白名单');
+    ds.type = 'button';
+    ds.onclick = function () { appTab = 'doze'; go('apps'); };
+    body.appendChild(ds);
   }
 
-  var list = ADV_GROUPS[id] || [];
-  var card = el('div', 'card list');
-  list.forEach(function (d) {
-    var v = store.conf[d.k];
-    if (v === undefined || v === '') v = (d.def !== undefined ? String(d.def) : '');
-    var ctl;
-    if (d.type === 'switch') {
-      ctl = makeSwitch(v === '1', function (on) { commitOne(d.k, on ? 1 : 0); });
-    } else if (d.type === 'seg') {
-      ctl = el('div', 'seg mini');
-      d.opt.options.forEach(function (o) {
-        var b = el('button', v === o[0] ? 'on' : '', o[1]);
-        b.type = 'button';
-        b.onclick = function () {
-          $$('button', ctl).forEach(function (x) { x.classList.remove('on'); });
-          b.classList.add('on');
-          commitOne(d.k, o[0]);
-        };
-        ctl.appendChild(b);
-      });
-    } else if (d.type === 'range') {
-      ctl = el('input');
-      ctl.type = 'range';
-      ctl.className = 'slider';
-      ctl.min = d.opt.min; ctl.max = d.opt.max;
-      ctl.value = num(v, d.opt.min);
-      ctl.style.width = '120px';
-      var val = el('span');
-      val.style.cssText = 'font-size:12px;color:var(--text-3);width:34px;text-align:right';
-      val.textContent = ctl.value;
-      ctl.oninput = function () { val.textContent = ctl.value; };
-      ctl.onchange = function () { commitOne(d.k, ctl.value); };
-      ctl = (function () {
-        var w = el('div');
-        w.style.cssText = 'display:flex;align-items:center;gap:8px';
-        w.appendChild(ctl); w.appendChild(val);
-        return w;
-      })();
-    } else {
-      var lo = d.opt.min || 0, hi = d.opt.max || 100;
-      ctl = el('div');
-      ctl.style.cssText = 'display:flex;align-items:center;gap:8px;flex:0 0 186px';
-      var rg = el('input');
-      rg.type = 'range';
-      rg.className = 'slider';
-      rg.min = lo; rg.max = hi; rg.step = d.opt.step || 1;
-      rg.value = clamp(num(v, lo), lo, hi);
-      rg.style.flex = '1';
-      var lab = el('b', null, rg.value);
-      lab.style.cssText = 'font-size:12px;min-width:38px;text-align:right;font-variant-numeric:tabular-nums';
-      rg.style.setProperty('--p', ((rg.value - lo) / (hi - lo) * 100) + '%');
-      rg.oninput = function () {
-        rg.style.setProperty('--p', ((rg.value - lo) / (hi - lo) * 100) + '%');
-        lab.textContent = rg.value;
-      };
-      rg.onchange = function () {
-        var nv = clamp(num(rg.value, lo), lo, hi);
-        rg.value = nv;
-        lab.textContent = nv;
-        commitOne(d.k, nv);
-      };
-      ctl.appendChild(rg);
-      ctl.appendChild(lab);
-    }
-    card.appendChild(makeRow(d.label, d.hint, ctl));
-  });
-  body.appendChild(card);
-
   if (id === 'diag') {
-    var c2 = el('div', 'card list');
+    var c2 = cfgCard(body);
+    cfgSwitch(c2, '详细日志', 'LOG_VERBOSE', 0, '每拍记录档位与封顶', true);
+    cfgSwitch(c2, '探测节流', 'PROBE_CADENCE', 1, '开启后复用短时探测缓存', true);
     var b1 = el('button', 'row tap');
     b1.type = 'button';
     b1.appendChild((function () {
@@ -3131,7 +2740,6 @@ function renderAdvGroup(id) {
     b1.appendChild(el('i', 'chev', '›'));
     b1.onclick = showLogs;
     c2.appendChild(b1);
-    body.appendChild(c2);
   }
 
   var tip = el('p');
@@ -3140,25 +2748,19 @@ function renderAdvGroup(id) {
   body.appendChild(tip);
 }
 
-function commitOne(k, v) { setK(k, v); }
-
 /* ── 路由 ───────────────────────────────────────────────── */
-var route = { tab: 'home', adv: null };
+var route = { tab: 'home', adv: null, advParent: null };
+var subParents = { monitor: 'tune', misc: 'tune', perf: 'tune' };
+function reportTab(tab) {
+  if (nativeBridge && typeof nativeBridge.setTab === 'function') nativeBridge.setTab(tab);
+}
 
-/* 给原生返回键用：有弹层先关弹层；在二级页就回一级；否则返回 false（交给系统退 App）。 */
 window.sfBack = function () {
-  try {
-    if (sheetWrap && !sheetWrap.hidden) { closeSheet(); return true; }
-    /* 用 DOM 判断更稳：二级页都带 .sub 类（#p-adv），
-       光看 route.tab 会漏掉从卡片进入后再切分组的情况。 */
-    var on = document.querySelector('.page.on');
-    if (on && on.classList && on.classList.contains('sub')) {
-      go(route.advParent || 'tune', { replace: true });
-      return true;
-    }
-    if (route && route.tab === 'adv') { go(route.advParent || 'tune', { replace: true }); return true; }
-  } catch (e) {}
-  return false;
+  if (g_sheet || (sheetWrap && !sheetWrap.hidden)) { closeSheet(); return true; }
+  var parent = route.adv ? route.advParent : subParents[route.tab];
+  if (!parent) return false;
+  go(parent, { replace: true });
+  return true;
 };
 
 function go(tab, opts) {
@@ -3168,13 +2770,17 @@ function go(tab, opts) {
   if (!opts.replace) {
     try { history.pushState({ tab: tab }, '', '#' + tab); } catch (e) {}
   }
+  else if (!opts.fromHistory) {
+    try { history.replaceState({ tab: tab }, '', '#' + tab); } catch (e) {}
+  }
   var back = $('#backBtn');
-  if (back) back.hidden = tab !== 'adv';
+  if (back) back.hidden = !subParents[tab];
   $$('.page').forEach(function (p) { p.classList.remove('on'); });
   var pid = tab === 'adv' ? 'p-adv' : 'p-' + tab;
   var sec = document.getElementById(pid);
   if (!sec) return;
   sec.classList.add('on');
+  reportTab(subParents[tab] || tab);
 
   $$('#tabbar button').forEach(function (b) {
     b.classList.toggle('on', b.getAttribute('data-p') === tab);
@@ -3182,20 +2788,17 @@ function go(tab, opts) {
     else b.removeAttribute('aria-current');
   });
   if (tab === 'tune') renderFuncGrid();
+  if (tab === 'monitor') renderMonitor();
+  if (tab === 'misc') renderMisc();
   if (tab === 'apps') {
-    if (DEMO) renderApps();
-    else if (!appData.all || !appData.all.length) {
-      Promise.all([loadApps(), loadAllApps(), loadCat()]).then(renderApps).catch(function () {});
-    } else if (!Object.keys(catByPkg).length) {
-      /* 分类还没拉到：先渲染再补一次，标签不会停在"默认" */
-      renderApps();
-      loadCat().then(renderApps).catch(function () {});
-    } else renderApps();
+    renderApps();
+    if (!DEMO && store.ready) refreshApps();
   }
   window.scrollTo(0, 0);
 }
 
 function openAdv(id, replace, parent) {
+  route.tab = 'adv';
   route.adv = id;
   route.advParent = parent || 'tune';
   renderAdvGroup(id);
@@ -3210,22 +2813,18 @@ function openAdv(id, replace, parent) {
   if (back) back.hidden = false;
 
   $$('#tabbar button').forEach(function (b) { b.classList.remove('on'); });
+  reportTab(route.advParent);
   if (!replace) {
-    try { history.pushState({ tab: 'adv', adv: id }, '', '#adv/' + id); } catch (e) {}
+    try { history.pushState({ tab: 'adv', adv: id, parent: route.advParent }, '', '#adv/' + id); } catch (e) {}
   }
   window.scrollTo(0, 0);
 }
 
 window.addEventListener('popstate', function (e) {
   var st = e.state || {};
-  if (st.tab === 'adv' && st.adv) { openAdv(st.adv, true); return; }
-  go(st.tab || 'home', { replace: true });
+  if (st.tab === 'adv' && st.adv) { openAdv(st.adv, true, st.parent); return; }
+  go(st.tab || 'home', { replace: true, fromHistory: true });
 });
-
-window.__sfBack = function () {
-  if (history.length > 1) { history.back(); return true; }
-  return false;
-};
 
 /* ── 日志 / 导出 / 导入 / 维护 ──────────────────────────── */
 function showLogs() {
@@ -3244,7 +2843,7 @@ function showLogs() {
 /* 独立的全屏文本面板：不依赖 .sheet 那套布局（它的高度会塌成一条，
    导出配置只看到"复制/关闭"就是这个原因）。自己铺满、自己滚动。 */
 function exportConf() {
-  api('conf_get').then(function (t) {
+  api('conf_export').then(function (t) {
     showTextPanel('导出配置', t, [
       { label: '复制', cls: 'primary', keep: true, run: function () { copyText(t); } },
       { label: '关闭' }
@@ -3262,13 +2861,12 @@ function importConf() {
     {
       label: '导入', cls: 'primary', keep: true, run: function () {
         var lines = String(ta.value || '').split('\n').map(function (x) { return x.trim(); })
-          .filter(function (x) { return x && x.indexOf('=') > 0 && x.charAt(0) !== '#'; });
+          .filter(function (x) {
+            return x && x.indexOf('=') > 0 && x.charAt(0) !== '#' && !/^gov_locked=/.test(x) &&
+              (!/=$/.test(x) || /^(CPU_GOVERNOR|SCREEN_STATE_PATH|BATT_CURRENT_PATH|CAMERA_HOLD_PKGS)=$/.test(x));
+          });
         if (!lines.length) return toast('没有可导入的行', { bad: true });
-        api.apply(null, ['conf_import_many'].concat(lines)).then(function () {
-          toast('已导入 ' + lines.length + ' 项');
-          closeSheet();
-          return refreshConf().then(renderAll);
-        }).catch(function (e) { toast(humanize(e), { bad: true }); });
+        return runConfigAction(['conf_import_many'].concat(lines), '已导入 ' + lines.length + ' 项', closeSheet);
       }
     },
     { label: '取消' }
@@ -3302,34 +2900,6 @@ function openSponsor() {
   openSheet('赞助作者', wrap, [{ label: '关闭' }]);
 }
 
-function bindMeRows() {
-  /* 直接扫全站 .row 按文字挂事件：不依赖容器 id，也不依赖渲染顺序。 */
-  var map = [
-    ['赞助作者', function () { openSponsor(); }],
-    ['导出配置', function () { exportConf(); }],
-    ['导入配置', function () { importConf(); }],
-    ['恢复默认', function () { resetAll(); }],
-    ['诊断日志', function () { showLogs(); }],
-    ['卸载模块', function () { uninstallModule(); }],
-    ['重启守护', function () {
-      api('restart').then(function () { toast('守护已重启'); })
-        .catch(function (err) { toast(humanize(err), { bad: true }); });
-    }]
-  ];
-  Array.prototype.forEach.call(document.querySelectorAll('.row'), function (row) {
-    if (row.__sfBound) return;
-    var t = (row.textContent || '').trim();
-    for (var i = 0; i < map.length; i++) {
-      if (t.indexOf(map[i][0]) === 0) {
-        row.__sfBound = 1;
-        row.style.cursor = 'pointer';
-        row.addEventListener('click', map[i][1]);
-        return;
-      }
-    }
-  });
-}
-
 function copyText(t) {
   try {
     var ta = document.createElement('textarea');
@@ -3337,8 +2907,9 @@ function copyText(t) {
     ta.style.cssText = 'position:fixed;left:-9999px';
     document.body.appendChild(ta);
     ta.select();
-    document.execCommand('copy');
+    var copied = document.execCommand('copy');
     document.body.removeChild(ta);
+    if (!copied) throw new Error('copy');
     toast('已复制');
   } catch (e) { toast('复制失败，请手动选择', { bad: true }); }
 }
@@ -3350,10 +2921,10 @@ function resetAll() {
     { label: '取消' },
     {
       label: '恢复', cls: 'danger', run: function () {
-        api('reset_all').then(function () {
-          toast('已恢复默认');
-          return Promise.all([refreshConf(), refreshStatus()]).then(renderAll);
-        }).catch(function (e) { toast(humanize(e), { bad: true }); });
+        return runConfigAction(['reset_all'], '已恢复默认', function () {
+          pollStatus();
+          if (route.tab === 'apps') refreshApps(true);
+        });
       }
     }
   ]);
@@ -3421,9 +2992,59 @@ function applyTrans(on) {
 }
 
 /* ── 轮询 ───────────────────────────────────────────────── */
-var pollBusy = false;
+var pollBusy = false, lifecycleBusy = false, appsRefresh = null, dozeBusy = false, dsWriting = false;
+function refreshDozeState() {
+  if (DEMO || document.hidden || dozeBusy || dsWriting || route.tab !== 'apps' ||
+      appTab !== 'doze' || appData.doze.enable == null) return;
+  dozeBusy = true;
+  api('ds_state').then(function (t) {
+    var d = parseKV(t);
+    if (route.tab !== 'apps' || appTab !== 'doze' || dsWriting) return;
+    var changed = ['enable','alive','paused','noactive','dsactive'].some(function (k) {
+      return d[k] !== appData.doze[k];
+    });
+    if (changed) {
+      Object.assign(appData.doze, d);
+      renderApps();
+    }
+  }).catch(function () {}).then(function () { dozeBusy = false; });
+}
+function refreshApps(force) {
+  if (DEMO) return Promise.resolve();
+  if (appsRefresh) return force ? appsRefresh.then(function () { return refreshApps(); }) : appsRefresh;
+  appsRefresh = Promise.all([loadApps(), loadAllApps(), loadCat(), loadDoze()]).then(function () {
+    if (route.tab === 'apps') renderApps();
+    // 模块管理器没有 PackageManager 名称桥，也要支持按名称搜索普通应用。
+    loadLabels(appData.all.map(function (a) { return a.pkg; }), function () {
+      if (route.tab === 'apps' && appTab === 'apps') renderApps();
+    });
+  }).catch(function (e) {
+    if (route.tab === 'apps') toast(humanize(e), { bad: true });
+  }).then(function () { appsRefresh = null; });
+  return appsRefresh;
+}
+function runLifecycle(command, message) {
+  if (lifecycleBusy || !store.ready) return Promise.resolve();
+  if (DEMO) { toast('未检测到已安装的模块', { bad: true }); return Promise.resolve(); }
+  lifecycleBusy = true;
+  statusGen++;
+  renderStatus();
+  return api(command).then(function () {
+    toast(message);
+  }).catch(function (e) { toast(humanize(e), { bad: true }); }).then(function () {
+    refreshDozeState();
+    return refreshStatus().catch(function () {});
+  }).then(function () {
+    lifecycleBusy = false;
+    renderStatus();
+    renderMeter();
+    renderDevice();
+  });
+}
+function restartDaemon() { return runLifecycle('restart', '守护已重启'); }
+
 function pollStatus() {
-  if (document.hidden || pollBusy) return;   /* 单飞：上一轮没回来就跳过这一拍 */
+  if (DEMO || !store.ready || lifecycleBusy || document.hidden || pollBusy) return;   /* 单飞：上一轮没回来就跳过这一拍 */
   pollBusy = true;
   refreshStatus().then(function () {
     renderStatus();
@@ -3436,7 +3057,7 @@ function pollStatus() {
 
 var coresBusy = false, lastCores = '';
 function pollLive() {
-  if (document.hidden || coresBusy) return;
+  if (DEMO || !store.ready || document.hidden || coresBusy) return;
   /* 只有用到实时频率的页面才发这条命令（每条都要过一次 root） */
   if (route.tab !== 'home' && route.tab !== 'monitor') return;
   coresBusy = true;
@@ -3472,7 +3093,7 @@ function renderAll() {
 /* ── 事件绑定 ───────────────────────────────────────────── */
 function bindEvents() {
   var back = $('#backBtn');
-  if (back) back.addEventListener('click', function () { go('tune'); });
+  if (back) back.addEventListener('click', window.sfBack);
 
   var tb = $('#themeBtn');
   if (tb) tb.addEventListener('click', function () {
@@ -3538,12 +3159,9 @@ function bindEvents() {
   sl.addEventListener('change', function () { applyStrength(num(sl.value, 60)); });
 
   $('#pauseBtn').addEventListener('click', function () {
-    var paused = store.status && store.status.paused === '1';
-    api(paused ? 'resume' : 'pause').then(function () {
-      toast(paused ? '已恢复' : '已暂停并还原');
-      return refreshStatus();
-    }).then(function () { renderStatus(); renderMeter(); })
-      .catch(function (e) { toast(humanize(e), { bad: true }); });
+    if (store.status.safemode === '1') runLifecycle('safemode_off', '已退出安全模式');
+    else if (store.status.paused === '1') runLifecycle('resume', '已恢复');
+    else runLifecycle('pause', '已暂停并还原');
   });
 
   $$('#appSeg button').forEach(function (b) {
@@ -3551,10 +3169,7 @@ function bindEvents() {
       appTab = b.getAttribute('data-tab');
       renderApps();
       if (DEMO) return;
-      var loader = appTab === 'games' ? loadGames()
-        : appTab === 'modes' ? loadModes()
-        : appTab === 'cat' ? loadCat()
-        : loadDoze();
+      var loader = appTab === 'apps' ? refreshApps() : loadDoze();
       loader.then(renderApps).catch(function (e) { toast(humanize(e), { bad: true }); });
     });
   });
@@ -3566,8 +3181,7 @@ function bindEvents() {
   });
 
   $('#appAddBtn').addEventListener('click', function () {
-    if (appTab === 'doze') return openAppPicker('doze');
-    openAppPicker('apps');
+    if (appTab === 'doze') openAppPicker();
   });
 
   $$('#themeSeg button').forEach(function (b) {
@@ -3581,13 +3195,8 @@ function bindEvents() {
   $('#resetBtn').addEventListener('click', resetAll);
   $('#uninstallBtn').addEventListener('click', uninstallModule);
   $('#logsBtn').addEventListener('click', showLogs);
-  $('#restartBtn').addEventListener('click', function () {
-    api('restart').then(function () {
-      toast('守护已重启');
-      return refreshStatus();
-    }).then(function () { renderStatus(); renderDevice(); })
-      .catch(function (e) { toast(humanize(e), { bad: true }); });
-  });
+  $('#restartBtn').addEventListener('click', restartDaemon);
+  $('#sponsorBtn').addEventListener('click', openSponsor);
   $('#sourceBtn').addEventListener('click', function () {
     openSheet('源代码', el('div', null, 'https://github.com/Mess1on/Soc-Freqcap'), [
       { label: '复制', cls: 'primary', run: function () { copyText('https://github.com/Mess1on/Soc-Freqcap'); } },
@@ -3596,8 +3205,11 @@ function bindEvents() {
   });
 
   document.addEventListener('visibilitychange', function () {
-  if (!document.hidden && uncertain) reconcileUncertain();
-    if (!document.hidden) { pollStatus(); pollLive(); }
+    if (document.hidden || DEMO) return;
+    if (uncertain) reconcileUncertain();
+    else if (store.ready && !saving && !configAction) refreshConf().then(renderAll).catch(function () {});
+    if (store.ready && route.tab === 'apps') refreshApps();
+    pollStatus(); pollLive();
   });
   if (window.matchMedia) {
     window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', function () {
@@ -3644,7 +3256,8 @@ function paintStrengthPreview() {
 
 /* ── 预览模式（无 root 桥时填充示例数据） ──────────────── */
 function hasBridge() {
-  return (typeof kernelsu !== 'undefined' && kernelsu && kernelsu.exec) ||
+  return (nativeBridge && typeof nativeBridge.execAsync === 'function') ||
+    (typeof kernelsu !== 'undefined' && kernelsu && kernelsu.exec) ||
     (typeof ksu !== 'undefined' && ksu && ksu.exec) ||
     (typeof mm !== 'undefined' && mm && mm.exec) ||
     (typeof magisk !== 'undefined' && magisk && magisk.exec);
@@ -3697,7 +3310,6 @@ function seedDemo() {
     { pkg: 'com.tencent.mobileqq', label: 'QQ' }
   ];
   appData.games = ['com.tencent.tmgp.sgame', 'com.miHoYo.Yuanshen', 'com.netease.party'];
-  try { setMode('com.ss.android.ugc.aweme', 'video'); } catch (e) {}
   store.labels = {
     'com.tencent.tmgp.sgame': '王者荣耀',
     'com.miHoYo.Yuanshen': '原神',
@@ -3714,35 +3326,7 @@ function seedDemo() {
 }
 
 /* ── 启动 ───────────────────────────────────────────────── */
-function bootWatchdog() {
-  setTimeout(function () {
-    if (store.ready) return;
-    var el = $('#statusText');
-    if (!el) return;
-    var why = window.__lastErr || '没有任何返回（exec 未接通）';
-    var env = 'APP=' + (typeof SOC_APP_NATIVE) + ' APP2=' + (typeof SOC_APP) +
-              ' ksu=' + (typeof kernelsu) + ' IS_APP=' + IS_APP;
-    el.textContent = '连接失败：' + env + ' · ' + why;
-    console.log('[boot] 4s 未就绪 bridge=' + bridgeName + ' err=' + why + ' | ' + env);
-  }, 4000);
-}
-
 function boot() {
-  if (typeof SOC_APP_NATIVE !== 'undefined' && SOC_APP_NATIVE &&
-      typeof SOC_APP_NATIVE.isDemo === 'function') {
-    var demo = false;
-    try { demo = !!SOC_APP_NATIVE.isDemo(); } catch (e) { demo = false; }
-    if (demo) {
-      DEMO = true;
-      document.documentElement.setAttribute('data-embed', 'app');
-      seedDemo();
-      store.ready = true;
-      var sub0 = $('#pageSub');
-      if (sub0) sub0.textContent = '演示模式 · 未安装模块';
-      renderAll();
-      return;
-    }
-  }
   if (IS_APP) {
     document.documentElement.setAttribute('data-embed', 'app');
     if ($('#uninstallBtn')) $('#uninstallBtn').hidden = true;
@@ -3757,12 +3341,14 @@ function boot() {
   applyMotion(savedMotion !== '0');
   applyTrans(savedTrans !== '0');
   bindEvents();
+  reportTab('home');
 
-  if (!hasBridge()) {
+  var noModule = IS_APP && nativeBridge.isDemo && nativeBridge.isDemo();
+  if (noModule || !hasBridge()) {
     DEMO = true;
     seedDemo();
     store.ready = true;
-    $('#pageSub').textContent = '预览模式 · 无 root 桥';
+    $('#pageSub').textContent = noModule ? '演示模式 · 未安装模块' : '预览模式 · 无 root 桥';
     renderAll();
     return;
   }
@@ -3771,43 +3357,33 @@ function boot() {
     .then(function () {
       store.ready = true;
       renderAll();
-      Promise.all([loadApps(), loadAllApps()]).then(loadCat).then(loadDoze).then(function () {
-        if (route.tab === 'apps') renderApps();
-      }).catch(function () {});
+      if (route.tab === 'apps') refreshApps();
+      setInterval(pollStatus, 2000);
+      setInterval(pollLive, 5000);
+      setInterval(function () {
+        if (document.hidden) return;
+        if (uncertain) reconcileUncertain();
+        refreshDozeState();
+      }, 5000);
+      pollLive();
     })
     .catch(function (e) {
-      if (IS_APP) {
-        // App 内且模块未就绪：用演示数据把界面完整跑起来
-        DEMO = true;
-        seedDemo();
-        store.ready = true;
-        renderAll();
-        var sub = $('#pageSub');
-        if (sub) sub.textContent = '演示模式 · 未安装模块';
-        toast('演示模式：未检测到模块，界面可预览');
-        return;
-      }
-      toast(humanize(e), { bad: true });
+      var info = '连接失败 · ' + humanize(e);
       $('#pageSub').textContent = '未连接模块';
+      $('#statusText').textContent = info;
+      if (nativeBridge && nativeBridge.setStatus) nativeBridge.setStatus(info, 'bad');
+      toast(humanize(e), { bad: true });
     });
-
-  setInterval(pollStatus, 2000);
-  setInterval(pollLive, 5000);
-  pollLive();
 }
 
-window.__sfTab = function (tab) { go(tab); setTimeout(bindMeRows, 0); };
-/* 这些行是 boot() 渲染出来的，同步调用时 DOM 里还没有它们，绑不到。
-   用 MutationObserver 盯着，渲染完一轮就补绑（自带 __sfBound 去重）。 */
-setTimeout(bindMeRows, 300);
-try {
-  new MutationObserver(function () { bindMeRows(); })
-    .observe(document.body, { childList: true, subtree: true });
-} catch (e) {}
+window.__sfTab = function (tab) { if (['home','tune','apps','me'].indexOf(tab) >= 0) go(tab); };
+window.__sfAction = function (action) {
+  if (action === 'restart') restartDaemon();
+  else if (action === 'logs') showLogs();
+};
 
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
 else boot();
-bootWatchdog();
 
 })();
 
