@@ -85,3 +85,21 @@ python3 src/test_apk_parity.py app/app/build/outputs/apk/release/app-release.apk
 
 顶部与底部功能区保留玻璃；内容卡片用标准材质。Apple 的 Liquid Glass 不是硬性要求，
 不支持 `backdrop-filter` 或 `corner-shape` 时页面仍保持可读与可用。
+
+## 六、Dynamic Island 胶囊
+
+胶囊（`border-radius: 999px`）的端部是半径 `R=H/2` 的半圆，内容不能只按几何中心留白：
+
+```
+textHalf = fontSize * 0.52
+endInset = R - sqrt(R² - textHalf²)
+padding  = R + endInset + max(2, H * 0.06)
+```
+
+- `R + endInset` 是文字行高不进入端部圆弧的物理内边距。
+- `max(2, H*0.06)` 是大圆角下额外补的视觉余量，抵消端部留白收缩。
+- 图标尺寸 `clamp(12, round(H*0.46), 22)`；SVG 用 `getBBox()` 的视觉中心相对 `viewBox` 中心求 `dx/dy`，只平移图标盒，不移动文字。
+- 文字与图标作为一组居中；标签类胶囊按 22px、版本标签按 20px 单独计算。
+- `fitCapsules()` 在渲染、状态切换、弹层打开和窗口尺寸变化后重新计算，写入 CSS 变量，不改变 DOM 结构。
+
+实现位置：`webroot/index.html` 的 `.capsule` / `.cap-ico` 与 `fitCapsules()`。

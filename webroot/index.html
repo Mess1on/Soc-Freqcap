@@ -685,7 +685,7 @@ body{
 [data-theme="dark"] .seg.scene button.on{ background:#636366; color:#fff; }
 
 #pauseBtn:disabled{ opacity:.45; }
-#pauseBtn{ height:44px; border-radius:999px; padding:0 18px;
+#pauseBtn{ height:44px; border-radius:999px; padding:0 var(--cap-pad,26px);
   background:var(--accent-soft); color:var(--accent); border:0;
   box-shadow:none; -webkit-backdrop-filter:none; backdrop-filter:none; }
 .appbar-logo{ border-radius:10px; }
@@ -724,6 +724,29 @@ html{ color-scheme:light; }
   [data-theme="dark"]{ --line:rgba(255,255,255,.26); --line-strong:rgba(255,255,255,.34);
          --text-2:rgba(255,255,255,.80); --text-3:rgba(255,255,255,.68); }
 }
+
+/* ── Dynamic Island 胶囊：物理内边距 + 图标光学居中 ───────── */
+.capsule{
+  --cap-h:44px; --cap-r:calc(var(--cap-h) / 2); --cap-pad:26px;
+  --cap-gap:6px; --cap-icon:20px;
+  height:var(--cap-h); padding:0 var(--cap-pad); border-radius:999px;
+  display:inline-flex; align-items:center; justify-content:center;
+  gap:var(--cap-gap); box-sizing:border-box; white-space:nowrap; flex:none;
+}
+.capsule .cap-ico{
+  width:var(--cap-icon); height:var(--cap-icon); flex:none;
+  display:grid; place-items:center;
+  transform:translate(var(--ico-dx,0),var(--ico-dy,0));
+}
+.capsule .cap-ico svg{ width:100%; height:100%; display:block; }
+.capsule .cap-label{ display:block; line-height:1; }
+.pill.capsule{ flex:1; height:44px; padding:0 var(--cap-pad); }
+.pill .cap-ico{ --cap-icon:8px !important; }
+.tag.capsule{ height:22px; padding:0 var(--cap-pad); font-size:11px; }
+.verpill.capsule{ height:20px; padding:0 var(--cap-pad); font-size:10px; line-height:20px; }
+#pauseBtn.capsule{ height:44px; padding:0 var(--cap-pad); }
+#pauseBtn .cap-ico{ color:currentColor; }
+
 </style>
 <script>
 window.addEventListener('error', function (e) {
@@ -758,7 +781,7 @@ window.addEventListener('error', function (e) {
     <h1 id="pageTitle">Soc智能限频</h1>
     <div class="appbar-s" id="pageSub">
       <span>梦笙Mess1on &amp; Ktwo ·</span>
-      <span class="verpill" id="verPill">V2.5 Beta7</span>
+      <span class="verpill capsule" id="verPill">V2.5 Beta7</span>
     </div>
   </div>
   <button class="iconbtn" id="themeBtn" type="button" aria-label="切换主题">
@@ -771,12 +794,15 @@ window.addEventListener('error', function (e) {
   <!-- ══════════ 概览 ══════════ -->
   <section class="page on" id="p-home" data-title="概览" data-sub="Soc 智能限频">
     <div class="pillrow">
-      <div class="pill" id="statusPill">
-        <i class="dot" aria-hidden="true"></i>
+      <div class="pill capsule" id="statusPill">
+        <i class="dot cap-ico" data-icon-size="8" aria-hidden="true"></i>
         <span id="statusText">连接中</span>
         <span class="pill-sub" id="statusPid"></span>
       </div>
-      <button class="btn ghost sm" id="pauseBtn" type="button">暂停</button>
+      <button class="btn ghost sm capsule" id="pauseBtn" type="button">
+        <span class="cap-ico" id="pauseIco" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M9 6v12M15 6v12"/></svg></span>
+        <span class="cap-label" id="pauseLbl">暂停</span>
+      </button>
     </div>
 
     <div class="card meter" id="meterCard">
@@ -1398,6 +1424,7 @@ function openSheet(title, bodyNode, actions) {
   mask.addEventListener('click', function (e) { if (e.target === mask) closeSheet(); });
   document.body.appendChild(mask);
   g_sheet = mask;
+  scheduleCapsules();
   return { body: body, height: H };
 }
 
@@ -1526,12 +1553,16 @@ function renderStatus() {
   var s = store.status || {};
   var info = stateInfo(s);
   var pill = $('#statusPill');
-  pill.className = 'pill ' + info.cls;
+  pill.className = 'pill capsule ' + info.cls;
   $('#statusText').textContent = info.t;
   $('#statusPid').textContent = s.pid ? 'PID ' + s.pid : (s.npkg ? s.npkg + ' 个游戏' : '');
   var pb = $('#pauseBtn');
-  pb.textContent = s.safemode === '1' ? '退出安全模式' : (s.paused === '1' ? '恢复' : '暂停');
+  var pl = $('#pauseLbl'), pi = $('#pauseIco');
+  var label = s.safemode === '1' ? '退出安全模式' : (s.paused === '1' ? '恢复' : '暂停');
+  if (pl) pl.textContent = label; else pb.textContent = label;
+  if (pi) pi.innerHTML = (s.safemode === '1' || s.paused === '1') ? CAP_PLAY_ICON : CAP_PAUSE_ICON;
   pb.disabled = !store.ready || DEMO || s.disabled === '1' || lifecycleBusy || (s.paused === '1' && s.alive === '1');
+  scheduleCapsules();
   if (nativeBridge && typeof nativeBridge.setStatus === 'function' && !DEMO) nativeBridge.setStatus(info.t, info.cls);
 }
 
@@ -2102,7 +2133,7 @@ function renderCapStrategy(body) {
 
   cfgSection(body, '场景');
   var c2 = cfgCard(body);
-  c2.appendChild(makeRow('游戏', '命中名单交还系统，不限制', el('span', 'tag', '不限制')));
+  c2.appendChild(makeRow('游戏', '命中名单交还系统，不限制', el('span', 'tag capsule', '不限制')));
   var screenOn = store.conf.SCREEN_POLICY !== 'uncap';
   var screenRow = makeRow('熄屏保持封顶', '关掉则熄屏交还系统',
     makeSwitch(screenOn, function (v) {
@@ -2227,7 +2258,7 @@ function renderPolicy() {
   var c = store.conf || {}, s = store.status || {};
   box.innerHTML = '';
   function item(label, value, cls) {
-    var t = el('span', 'tag' + (cls ? ' ' + cls : ''), value);
+    var t = el('span', 'tag capsule' + (cls ? ' ' + cls : ''), value);
     box.appendChild(makeRow(label, null, t));
   }
   item('调度策略', c.STRATEGY === 'smart' ? '智能' : '固定封顶');
@@ -2422,7 +2453,7 @@ function appIcon(pkg) {
   return d;
 }
 
-function tag(text, cls) { return el('span', 'tag' + (cls ? ' ' + cls : ''), text); }
+function tag(text, cls) { return el('span', 'tag capsule' + (cls ? ' ' + cls : ''), text); }
 
 var SCENE_NAMES = { game: '游戏', video: '视频', social: '社交', reading: '阅读', custom: '自定义档位' };
 function appScene(pkg, setting) {
@@ -2431,6 +2462,7 @@ function appScene(pkg, setting) {
 }
 
 function renderApps() {
+  scheduleCapsules();
   $$('#appSeg button').forEach(function (b) {
     var on = b.getAttribute('data-tab') === appTab;
     b.classList.toggle('on', on);
@@ -3181,6 +3213,7 @@ function renderAll() {
   renderDevice();
   if (route.tab === 'apps') renderApps();
   if (route.tab === 'adv' && route.adv) renderAdvGroup(route.adv);
+  scheduleCapsules();
 }
 
 /* ── 事件绑定 ───────────────────────────────────────────── */
@@ -3417,6 +3450,56 @@ function seedDemo() {
   liveHz = 1420000;
   strVal = 60;
 }
+
+
+/* ── 胶囊光学补偿 ─────────────────────────────────────────
+   胶囊端部是半径 R 的半圆。文字行高的一半为 h 时，端部在
+   文字基线处向内收进 R - sqrt(R² - h²)。除了这段物理收进，
+   再给 max(2, H*0.06) 的视觉余量，避免大字/大圆角时贴边。
+   图标单独按 SVG bbox 的视觉中心做 dx/dy 校正。 */
+var CAP_PAUSE_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6v12M15 6v12"/></svg>';
+var CAP_PLAY_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6.5v11l8-5.5z" fill="currentColor" stroke="none"/></svg>';
+var capTimer = null;
+function fitCapsules(root) {
+  var scope = root || document;
+  if (!scope.querySelectorAll) return;
+  var list = scope.querySelectorAll('.capsule');
+  for (var i = 0; i < list.length; i++) {
+    var el = list[i];
+    var h = el.getBoundingClientRect ? el.getBoundingClientRect().height : el.offsetHeight;
+    if (!h) continue;
+    var cs = window.getComputedStyle ? window.getComputedStyle(el) : null;
+    var fs = cs ? parseFloat(cs.fontSize) || 14 : 14;
+    var r = h / 2;
+    var half = fs * 0.52;
+    var inset = r - Math.sqrt(Math.max(0, r * r - half * half));
+    var pad = Math.round(r + inset + Math.max(2, h * 0.06));
+    el.style.setProperty('--cap-h', h + 'px');
+    el.style.setProperty('--cap-r', r + 'px');
+    el.style.setProperty('--cap-pad', pad + 'px');
+    var ico = el.querySelector('.cap-ico');
+    if (!ico) continue;
+    var fixed = parseFloat(ico.getAttribute('data-icon-size') || '0');
+    var size = fixed || Math.max(12, Math.round(h * 0.46));
+    ico.style.setProperty('--cap-icon', size + 'px');
+    var svg = ico.querySelector('svg');
+    if (!svg || !svg.getBBox || !svg.viewBox || !svg.viewBox.baseVal) continue;
+    try {
+      var vb = svg.viewBox.baseVal;
+      var b = svg.getBBox();
+      if (!vb.width || !vb.height || !b.width || !b.height) continue;
+      var dx = ((b.x + b.width / 2) - (vb.x + vb.width / 2)) * (size / vb.width);
+      var dy = ((b.y + b.height / 2) - (vb.y + vb.height / 2)) * (size / vb.height);
+      ico.style.setProperty('--ico-dx', (-dx).toFixed(2) + 'px');
+      ico.style.setProperty('--ico-dy', (-dy).toFixed(2) + 'px');
+    } catch (e) {}
+  }
+}
+function scheduleCapsules() {
+  clearTimeout(capTimer);
+  capTimer = setTimeout(function () { fitCapsules(document); }, 30);
+}
+window.addEventListener('resize', scheduleCapsules);
 
 /* ── 启动 ───────────────────────────────────────────────── */
 function boot() {
