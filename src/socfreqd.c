@@ -8126,6 +8126,7 @@ void limiter_tick(void) {
    离线等），任何一个都会让 min==max 永远解不开，表现就是"整簇锁死、
    厂商压更低也压不动"。 */
 static void min_window_guard(void) {
+  return;   /* V2.0 不写下限，这条兜底一并关闭 */
   for (int i = 0; i < g_npol; i++) {
     char mp[256], xp[256];
     snprintf(mp, sizeof mp, "%s/scaling_min_freq", g_pol[i].dir);
@@ -8579,6 +8580,8 @@ static void unlock_game(void) {
 
 /* 熄屏专属：把每簇的 scaling_min_freq 压到下限目标（用户最低或硬件最低）。 */
 static void cpu_min_to_floor(void) {
+  /* V2.0 不碰下限；熄屏只降封顶，下限留给系统 */
+  return;
   int n = 0;
   for (int i = 0; i < g_npol; i++) {
     if (g_pol[i].hw_min <= 0) continue;
@@ -8628,6 +8631,31 @@ static void floor_commit(int i, long target, int soft, long now) {
 }
 
 static void cpu_min_patrol(void) {
+  /* ── V2.0 语义 ──
+     V2.0 从头到尾不写 scaling_min_freq（只 chmod 放权限），下限完全交给
+     内核/厂商。后续版本加的下限管理（锁到底、跟随、状态包络、熄屏压下限）
+     会和厂商的下限、封顶互相打架：模块把 min 抬到 1152/1785，内核要求
+     max >= min，厂商想压封顶就压不动——用户看到的就是"厂商压了没反应"。
+     这里按 V2.0 关掉整层，只把模块以前写过的 min 还原一次。 */
+  {
+    static int done[MAX_POLICY];
+    for (int i = 0; i < g_npol; i++) {
+      if (done[i]) continue;
+      char path[256];
+      snprintf(path, sizeof path, "%s/scaling_min_freq", g_pol[i].dir);
+      long cur = read_num(path);
+      if (cur > 0 && g_pol[i].hw_min > 0 && cur > g_pol[i].hw_min &&
+          journal_has(NODES_JOURNAL, path)) {
+        if (!write_journaled(NODES_JOURNAL, path, g_pol[i].hw_min))
+          done[i] = 1;
+      } else {
+        done[i] = 1;
+      }
+    }
+  }
+  return;
+}
+static void cpu_min_patrol_legacy(void) {
   int user_any = 0, fsm_any = 0;
   for (int i = 0; i < g_npol; i++)
     if (cfg.min_pct[g_pol[i].tier & 3] > 0) { user_any = 1; break; }
@@ -9956,7 +9984,20 @@ int main(int argc, char **argv) {
     }
     assign_pct(p, n); /* 让 WebUI 显示的是当前百分比算出的封顶值 */
     /* 不加载的话 npkg 恒为 0，WebUI 的"游戏名单"计数就是错的 */
-    load_game_pkgs();
+    /* V2.0 语义：模块不管理下限。启动时把以前版本写过的 min 还原到硬件最低，
+     否则会残留 1152/1785 这类值，内核要求 max >= min，厂商压封顶就压不动。 */
+  for (int i = 0; i < g_npol; i++) {
+    char mpath[256];
+    snprintf(mpath, sizeof mpath, "%s/scaling_min_freq", g_pol[i].dir);
+    long cur = read_num(mpath);
+    if (cur > 0 && g_pol[i].hw_min > 0 && cur > g_pol[i].hw_min &&
+        journal_has(NODES_JOURNAL, mpath)) {
+      if (!write_journaled(NODES_JOURNAL, mpath, g_pol[i].hw_min))
+        log("下限还原：%s -> %ld（V2.0 不管理 min）", g_pol[i].name, g_pol[i].hw_min);
+    }
+  }
+
+  load_game_pkgs();
     load_app_modes();
     printf("ver=%s\n", SF_VERSION);
     printf("nmode=%d\n", g_nmode);
