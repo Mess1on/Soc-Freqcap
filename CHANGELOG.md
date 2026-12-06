@@ -1,3 +1,11 @@
+## 未发布 · 限频与 KTU 对齐
+
+- 限频只写 `scaling_max_freq`（及 GPU 上限）：不再写最低频、调速器、uclamp、cpuset，
+  也不再 chmod 频率节点或把写权限交给厂商；写不进去按失败上报。
+- 移除动态封顶入口与预设联动；旧 `SUPPRESS` / `SUP_STYLE` 配置仍可解析但固定关闭。
+- 新增 GPU Boost 开关（默认开）：关闭时压制 boost 源并把 GPU 下限压回最低档。
+- 后台分组收口与游戏 cpuset 修正默认关闭；默认路径只保留上限与数值还原。
+
 ## 未发布 · 视觉：G2 连续圆角与苹果式层次
 
 - WebUI 的卡片、瓦片、弹层、底栏、Toast 改用超椭圆连续圆角（`corner-shape: squircle`），

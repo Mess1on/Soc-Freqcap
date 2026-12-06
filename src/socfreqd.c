@@ -729,24 +729,14 @@ static void bg_trim_tick(long now) {
   write_str("/proc/sys/vm/drop_caches", "1");
 }
 
+/* KTU 对齐：不修改频率节点权限。root 写不进去就按失败上报，
+   不再 chmod 0644 强写，也不把节点权限留在模块手里。 */
 static int write_str_perm(const char *path, const char *val) {
-  if (!write_str(path, val)) return 0;
-  if (errno != EACCES && errno != EPERM) return -1;
-  int mode = read_mode(path);
-  if (chmod(path, 0644)) return -1;
-  int rc = write_str(path, val);
-  if (rc) chmod(path, (mode_t)mode);
-  return rc;
+  return write_str(path, val);
 }
 
 static int write_num_perm(const char *path, long val) {
-  if (!write_num(path, val)) return 0;
-  if (errno != EACCES && errno != EPERM) return -1;
-  int mode = read_mode(path);
-  if (chmod(path, 0644)) return -1;
-  int rc = write_num(path, val);
-  if (rc) chmod(path, (mode_t)mode);
-  return rc;
+  return write_num(path, val);
 }
 
 static void trim(char *s) {
@@ -931,7 +921,6 @@ static int journal_restore(const char *file) {
       int is_min = strstr(node, "/scaling_min_freq") ||
                    strstr(node, "/min_freq");
       if ((pass == 1) != !!is_min) continue;
-      chmod(node, 0644);
       if (write_num(node, val)) {
         /* 没确认恢复就不能删账本：拒写/瞬时 IO 失败/节点暂不存在，
            都可能是以后还能恢复的情况。 */
@@ -946,7 +935,6 @@ static int journal_restore(const char *file) {
           clamped++;
         }
       }
-      if (chmod(node, mode)) failed = 1;
       count++;
     }
   }
@@ -3763,8 +3751,6 @@ static void boost_restore_path(const char *p) {
   if (!journal_value(NODES_JOURNAL, p, &orig)) return;
   if (read_num(p) == orig) return;
   write_num(p, orig);
-  int m = journal_mode(NODES_JOURNAL, p);
-  if (m >= 0) chmod(p, (mode_t)m);
 }
 
 static void boost_off_apply(void) {
@@ -3792,24 +3778,6 @@ static void boost_off_apply(void) {
 
 /* 只还原模块真正改过的节点（账本里有才动），常态/交权都会调。 */
 /* 崩溃残留的 boost 节点可能仍是 0，账本没了就没人还原。 */
-static void touch_boost_guard(void) {
-  static const struct { const char *path; long want; } n[] = {
-      {"/sys/class/kgsl/kgsl-3d0/touch_wake", 1},
-      {"/sys/class/kgsl/kgsl-3d0/dcvs_boost", 1},
-      {"/proc/sys/walt/input_boost/input_boost_ms", 100},
-      {"/proc/sys/walt/input_boost_ms", 100},
-  };
-  int fixed = 0;
-  for (size_t i = 0; i < sizeof n / sizeof *n; i++) {
-    const char *p = n[i].path;
-    if (access(p, F_OK) || read_num(p) != 0) continue;
-    long orig;
-    if (journal_value(NODES_JOURNAL, p, &orig) && orig == 0) continue;
-    if (write_num(p, n[i].want) == 0) fixed++;
-  }
-  if (fixed) log("游戏前恢复触摸 boost（%d 个节点）", fixed);
-}
-
 static void boost_off_restore(void) {
   for (size_t i = 0; i < sizeof g_boost_nodes / sizeof *g_boost_nodes; i++)
     boost_restore_path(g_boost_nodes[i]);
@@ -3943,11 +3911,9 @@ static void str_restore_all(const char *file, const char *tag) {
   while (fgets(ln, sizeof ln, f)) {
     if (sscanf(ln, "%511s %63s %o", path, val, &mode) != 3) continue;
     if (access(path, F_OK)) { failed = 1; continue; }
-    chmod(path, 0644);
     char now[64] = {0};
     /* 已经是目标值就别再写（原来每拍都写一遍，还打一行"已还原"） */
     if (!read_file(path, now, sizeof now) && !strcmp(now, val)) {
-      chmod(path, (mode_t)mode);
       count++;
       continue;
     }
@@ -3958,7 +3924,6 @@ static void str_restore_all(const char *file, const char *tag) {
     } else {
       wrote++;
     }
-    chmod(path, (mode_t)mode);
     count++;
   }
   fclose(f);
@@ -4021,7 +3986,6 @@ static int uclamp_max_write(const char *path, const char *val) {
   }
   char now[64] = {0};
   if (!read_file(path, now, sizeof now) && uclamp_val_eq(now, val)) return 0;
-  chmod(path, 0644);
   return write_str(path, val);
 }
 
@@ -5720,22 +5684,15 @@ static int restore_governors_core(int keep) {
   while (fgets(line, sizeof line, f)) {
     /* govs.saved 里同一个节点有两行 */
     if (sscanf(line, "%511s %63s %o", node, gov, &mode) == 3) {
-      /* 权限那一行：名字位置是占位的 0，不许写 */
-      if (access(node, F_OK)) continue;
-      if (chmod(node, (mode_t)mode)) skipped++;
-      else count++;
+      /* 旧版权限行：只跳过，不再改节点权限 */
       continue;
     }
     if (sscanf(line, "%511s %63s", node, gov) != 2) continue;
     if (!gov[0] || strspn(gov, "01234567") == strlen(gov)) continue; /* 纯八进制数不是名字 */
     if (access(node, F_OK)) continue;
-    /* 权限先记下来，写完再还回去。 */
-    int before = read_mode(node);
-    chmod(node, 0644);
     /* 写不进去（该调速器本机不可用 / 只读）：跳过，不能因为它让整本账永远删不掉 */
     if (write_str(node, gov)) { skipped++; failed = 1; }
     else count++;
-    if (chmod(node, before)) skipped++;
   }
   fclose(f);
   if (failed) {
@@ -7366,12 +7323,10 @@ static int big_offline_restore_online(const char *tag) {
   if (n > 1) qsort(e, n, sizeof e[0], bo_saved_cmp);
   for (int i = 0; i < n; i++) {
     if (access(e[i].path, F_OK)) { failed = 1; continue; }
-    chmod(e[i].path, 0644);
     char cur[16] = {0};
     if (write_str(e[i].path, e[i].val) ||
         read_file(e[i].path, cur, sizeof cur) || strcmp(cur, e[i].val))
       failed = 1;
-    chmod(e[i].path, (mode_t)e[i].mode);
     usleep(100000);
   }
   if (failed) {
@@ -8433,15 +8388,7 @@ static int reload_if_changed(uint64_t seen) {
   return 1;
 }
 
-/* 交还系统的公共动作：值放到硬件最高 + 写权限交给厂商框架。 */
-/* 交还写权限：优先还原 NODES journal 里记的出厂权限，没有才用 0666。 */
-static void hand_back_mode(const char *path) {
-  if (access(path, F_OK)) return;
-  int orig = journal_mode(NODES_JOURNAL, path);
-  if (!journal_has(PERM_JOURNAL, path))
-    journal_add(PERM_JOURNAL, path, 0, orig >= 0 ? orig : read_mode(path));
-  chmod(path, orig >= 0 ? (mode_t)orig : 0666);
-}
+/* 交还系统的公共动作：只把自己的上限还原，不改节点权限。 */
 
 static void hand_back_full(const char *why) {
   dnd_release();
@@ -8485,18 +8432,6 @@ static void hand_back_full(const char *why) {
   }
 
   
-  for (int i = 0; i < g_npol; i++) {
-    char path[256];
-    snprintf(path, sizeof path, "%s/scaling_max_freq", g_pol[i].dir);
-    hand_back_mode(path);
-    snprintf(path, sizeof path, "%s/scaling_min_freq", g_pol[i].dir);
-    hand_back_mode(path);
-  }
-  const char *nodes[] = {g_gpu.max_node, g_gpu.min_node, g_gpu.pwr_node};
-  for (size_t i = 0; i < 3; i++) {
-    if (!nodes[i][0]) continue;
-    hand_back_mode(nodes[i]);
-  }
   /* 调速器也属于"官方调度"：模块改过就还原成接管前的名字，没改过则不动。 */
   restore_governors_core(1);
   /* 超大核离线是常态省电项，进游戏必须放开：交权=官方调度，
@@ -8505,7 +8440,6 @@ static void hand_back_full(const char *why) {
   /* GPU Boost 开关是常态省电项，交权态一律放回去。 */
   boost_off_restore();
   if (g_gpu.min_node[0]) boost_restore_path(g_gpu.min_node);
-  touch_boost_guard();
   /* 后台分组常驻收口也属于常态省电项，交权态还干净原值。 */
   bg_light_restore();
   /* 动态封顶带的 walt 拉频源中和与升频限速：交权给厂商干净的原值。 */
@@ -8520,7 +8454,7 @@ static void hand_back_full(const char *why) {
   sup_cancel();
   /* CPU 下限是常态省电项：交权（游戏/满血/熄屏解除）时还给系统原值。 */
   cpu_min_restore();
-  log("  CPU/GPU 节点写权限已交由系统接管");
+  log("  只撤模块自己的上限，未改动节点权限");
   /* state 由调用方决定：游戏/满血应用是 game，熄屏交还是 full。 */
 }
 
@@ -8731,8 +8665,6 @@ static void cpu_min_restore(void) {
     }
     if (read_num(path) == target) continue;
     write_num(path, target);
-    int m = journal_mode(NODES_JOURNAL, path);
-    if (m >= 0) chmod(path, (mode_t)m);
   }
 }
 
@@ -8897,9 +8829,9 @@ static void load_cfg(void) {
   cfg.interval = 5;
   cfg.grace = 30;
   cfg.gpu_pct = 45;
-  cfg.gpu_min_lock = 1;
-  cfg.gpu_boost_off = 1;
-  cfg.bg_light = 1;
+  cfg.gpu_min_lock = 0;
+  cfg.gpu_boost_off = 0;   /* KTU 对齐：默认允许 GPU Boost */
+  cfg.bg_light = 0;        /* KTU 对齐：默认不收后台分组 */
   cfg.big_min = 0;
   cfg.big_offline = 0;
   cfg.cpu_min_lock = 0;
@@ -8926,7 +8858,7 @@ static void load_cfg(void) {
   cfg.fsm_alpha = 0;
   cfg.fsm_cur_heavy = 150;
   cfg.fsm_cur_mod = 120;
-  cfg.cap_min_follow = 1;
+  cfg.cap_min_follow = 0;
   cfg.cap_min_lo = 30;
   cfg.cap_min_hi = 70;
   cfg.cap_min_pct_lo = 45;
@@ -8938,13 +8870,13 @@ static void load_cfg(void) {
   cfg.night_start = 0; cfg.night_end = 7;
   cfg.auto_batt = 1; cfg.th_protect = 0;
   cfg.charge_saver = 0; cfg.cool_perf = 1;
-  cfg.sys_tune = 1; cfg.boot_trim = 0; cfg.bg_trim = 0; cfg.bg_trim_interval = 90;
+  cfg.sys_tune = 0; cfg.boot_trim = 0; cfg.bg_trim = 0; cfg.bg_trim_interval = 90;
   cfg.drain_high = 14; cfg.tick_s = 2;
   cfg.idle_uclamp = 18;
   cfg.app_profile = 1;
   cfg.camera_hold = 1; cfg.camera_hold_pct = 80; cfg.camera_pkgs[0] = 0;
   cfg.fsm_joint = 1;
-  cfg.game_cpuset_fix = 1;
+  cfg.game_cpuset_fix = 0;
   cfg.game_dnd = 0;
   cfg.wifi_ps = 0;
   cfg.cap_backend = CAP_BE_AUTO;
@@ -9304,7 +9236,8 @@ static void load_cfg(void) {
   cfg.fsm_hr_soft = 70;
   cfg.fsm_hr_hard = 45;
   cfg.fsm_game_hint = 1;   /* 游戏放开固定开 */
-  cfg.bg_light = 1;        /* 后台压制固定开 */
+  cfg.bg_light = 0;        /* KTU 对齐：后台分组不常驻改写 */
+  cfg.suppress = 0;        /* 动态封顶已移除，旧 conf 不再生效 */
 
   /* 实时偏移。区间故意收窄：这些数直接决定"最坏能比设定值宽/严多少" */
   if (cfg_get("PSI_ADAPT", v) == 0)
@@ -9805,10 +9738,7 @@ int main(int argc, char **argv) {
       while ((e = readdir(d))) {
         char path[256];
         if (strncmp(e->d_name, "policy", 6)) continue;
-        snprintf(path, sizeof path, "%s/%s/scaling_max_freq", CPUFREQ, e->d_name);
-        if ((read_mode(path) & 0222) == 0) chmod(path, 0644);
-        snprintf(path, sizeof path, "%s/%s/scaling_governor", CPUFREQ, e->d_name);
-        if ((read_mode(path) & 0222) == 0) chmod(path, 0644);
+        /* 卸载只恢复数值；节点权限由系统/管理器维护。 */
       }
       closedir(d);
     }

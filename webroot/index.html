@@ -1594,7 +1594,7 @@ function applyScene(scene) {
   function applied() { store.sceneDirty = false; strVal = scene === 'sav' ? 30 : 60; }
   if (store.preset.none !== '1') return runConfigAction(['preset_apply', scene], message, applied);
   if (scene === 'bal') { toast('本机没有均衡预设', { bad: true }); return; }
-  var args = ['conf_set_many', 'STRATEGY=cap', 'SUP_STYLE=sav'];
+  var args = ['conf_set_many', 'STRATEGY=cap'];
   SCENE_KEYS.forEach(function (p) {
     var k = 'CPU_PCT_' + p[0];
     args.push(k + '=' + Math.max(1, Math.round(num(store.conf[k], 60) * 0.78)));
@@ -1739,8 +1739,7 @@ function renderFuncGrid() {
       ['smart', 'tune2', '智能设置', '开关、学习、温度控制']
     ]},
     { title: '限频模式', items: [
-      ['capstrategy', 'wrench', '限频策略', '强度、游戏、熄屏、核心控制'],
-      ['suppress', 'speed', '动态封顶', '按负载自动压低天花板']
+      ['capstrategy', 'wrench', '限频策略', '强度、GPU Boost、熄屏、核心控制']
     ]},
     { title: '其他', items: [
       ['apps', 'apps', '应用策略', '场景、名单'],
@@ -1788,7 +1787,6 @@ var FUNC_ICONS = {
 
 var ADV_ENTRIES = [
   { id: 'capstrategy', label: '限频策略', hint: '强度、游戏、熄屏、核心控制' },
-  { id: 'suppress', label: '动态封顶', hint: '按负载自动压低天花板' },
   { id: 'global', label: '全局配置', hint: '游戏/后台、低电、夜间、温度、系统优化' },
   { id: 'smart', label: '智能设置', hint: '自动模式、学习、温度、低电' },
   { id: 'fsm', label: '智能策略', hint: '门限、驻留、切换' },
@@ -2074,52 +2072,6 @@ function renderSmartSettings(body) {
   cfgSlider(c1, '决策周期', 'FSM_TICK_S', 1, 60, 2, ' s', '智能模式多久重新决策一次', smart);
 }
 
-function renderSuppress(body) {
-  var c = store.conf || {};
-  var smart = c.STRATEGY === 'smart';
-  var limiter = c.LIMITER === '1';
-
-  cfgSection(body, '动态封顶');
-  var c1 = cfgCard(body);
-  cfgSwitch(c1, '动态封顶', 'SUPPRESS', 0,
-            smart ? '智能模式已接管封顶，切到限频模式后可调整' : '负载恢复时放开，持续低载时收紧', !smart);
-  c1.appendChild(makeRow('与辅助调速器互斥',
-    limiter ? '辅助调速器已开启，动态封顶不会运行' : '两者同时开启时，动态封顶让位',
-    el('span', 'tag' + (limiter ? ' bad' : ''), limiter ? '当前互斥' : '互斥')));
-
-  /* 两档压制风格：省电档 mid 收到 85%，均衡档留 90%，核心按 SUP_STYLE 取 */
-  cfgSection(body, '压制档位');
-  var cSeg = cfgCard(body);
-  var seg = el('div', 'seg');
-  [['bal', '均衡 · 90%'], ['sav', '省电 · 85%']].forEach(function (o) {
-    var b = el('button', null, o[1]);
-    b.type = 'button';
-    b.className = c.SUP_STYLE === o[0] ? 'on' : '';
-    b.disabled = smart;
-    b.onclick = function () {
-      if (store.conf.SUPPRESS !== '1') { toast('先打开动态封顶'); return; }
-      return runConfigAction(['conf_set_many', 'SUP_STYLE=' + o[0]], '已保存压制风格');
-    };
-    seg.appendChild(b);
-  });
-  cSeg.appendChild(seg);
-  cSeg.appendChild(el('p', 'seghint',
-    '省电风格的中间档为 85%，均衡风格为 90%；这里显示的是相对固定上限的比例。'));
-
-  cfgSection(body, '它会做什么');
-  var c2 = cfgCard(body);
-  [['活动恢复', '放回当前固定上限'],
-   ['持续低载', '收紧天花板；具体档位和生效值见状态页']].forEach(function (r) {
-    c2.appendChild(makeRow(r[0], r[1], el('span', 'tag', '自动')));
-  });
-
-  cfgSection(body, '说明');
-  var c3 = cfgCard(body);
-  c3.appendChild(el('p', 'seghint',
-    '动态封顶只压上限、不抬下限；它和「性能强度」里的固定百分比是两个层次：' +
-    '固定百分比是基准，动态封顶在此基础上按负载再乘系数。'));
-}
-
 
 /* ── 工具页：导出 / 导入 / 恢复默认 / 日志 ──
    全部走 openAdv 的二级页，不再用底部弹层（那套在 WebView 里渲染不出来）。 */
@@ -2149,6 +2101,10 @@ function renderCapStrategy(body) {
 
   cfgSection(body, '核心控制');
   var c3 = cfgCard(body);
+  cfgSwitch(c3, 'GPU Boost', 'GPU_BOOST_OFF', {
+    get: function (c) { return c.GPU_BOOST_OFF !== '1'; },
+    patch: function (on) { return { GPU_BOOST_OFF: on ? 0 : 1 }; }
+  }, '允许厂商 GPU 抬频；关闭则压制 boost 源并锁最低档', !smart);
   cfgSwitch(c3, '超大核离线', 'BIG_OFFLINE', 0, '常态关闭最高频簇，游戏时自动拉回', !smart);
   cfgSwitch(c3, '超大核最低频', 'BIG_MIN', 0, '不关核，只压到最低频点', !smart);
   cfgSwitch(c3, 'CPU 下限锁', 'CPU_MIN_LOCK', 0, '各簇最低频压到硬件最低', !smart);
@@ -2175,7 +2131,7 @@ function renderGlobalSettings(body) {
 
   cfgSection(body, '系统优化（WiFi / 网络 / 内存）');
   var g4 = cfgCard(body);
-  cfgSwitch(g4, 'WiFi / 网络 / 内存调优', 'SYS_TUNE', 1, 'VM / 网络 / WiFi 低风险调优', true);
+  cfgSwitch(g4, 'WiFi / 网络 / 内存调优', 'SYS_TUNE', 0, 'VM / 网络 / WiFi 低风险调优；KTU 对齐默认关', true);
   cfgSwitch(g4, '开机精简', 'BOOT_TRIM', 0, '停调试/遥测服务，关 WiFi 后台扫描', true);
   cfgSwitch(g4, '后台内存回收', 'BG_TRIM', 0, '定期释放页缓存，不杀进程', true);
   cfgSlider(g4, '回收间隔', 'BG_TRIM_INTERVAL', 30, 600, 90, ' s', '多久回收一次', true);
@@ -2264,7 +2220,8 @@ function renderPolicy() {
   }
   item('调度策略', c.STRATEGY === 'smart' ? '智能' : '固定封顶');
   item('前台来源', s.fgsrc && s.fgsrc !== 'none' ? s.fgsrc : '未上报', 'off');
-  item('后台压制', '固定开');
+  item('GPU Boost', c.GPU_BOOST_OFF === '1' ? '已关闭' : '已开启',
+    c.GPU_BOOST_OFF === '1' ? 'off' : '');
   item('守护', s.ver ? 'V' + s.ver : '—', 'off');
 }
 
@@ -2836,11 +2793,9 @@ function renderAdvGroup(id) {
   if (id === 'smart') { renderSmartSettings(body); return; }
   if (id === 'global') { renderGlobalSettings(body); return; }
   if (id === 'capstrategy') { renderCapStrategy(body); return; }
-  if (id === 'suppress') { renderSuppress(body); return; }
 
   if (id === 'sleep') {
     var sleepCard = cfgCard(body);
-    sleepCard.appendChild(makeRow('后台压制', '核心固定启用，不提供单独开关', el('span', 'tag', '已启用')));
     cfgSlider(sleepCard, '熄屏巡检', 'SOFF_INTERVAL', 5, 300, 15, ' s', '息屏状态下的检查间隔', true);
     cfgSlider(sleepCard, '静置巡检', 'IDLE_INTERVAL', 10, 300, 30, ' s', '深度空闲时的检查间隔', true);
     cfgSwitch(sleepCard, '游戏免打扰', 'GAME_DND', 0, '游戏前台时使用优先通知', true);
@@ -3392,19 +3347,19 @@ function hasBridge() {
 function seedDemo() {
   store.conf = {
     STRATEGY: 'cap', FSM_GAME_HINT: '1', GAME_GRACE_SEC: '30', CHG_UNCAP: '1',
-    SCREEN_POLICY: 'cap', BG_LIGHT: '1', TH_CAP: '0',
+    SCREEN_POLICY: 'cap', BG_LIGHT: '0', TH_CAP: '0',
     CPU_PCT_BIG: '65', CPU_PCT_MID2: '64', CPU_PCT_MID: '66', CPU_PCT_LITTLE: '65',
     CPU_MIN_PCT_BIG: '0', CPU_MIN_PCT_MID2: '0', CPU_MIN_PCT_MID: '0', CPU_MIN_PCT_LITTLE: '0',
     GPU_PCT: '100', CAP_BACKEND: 'auto', CAP_MIN_FOLLOW: '1', CPU_FLOOR_M: '0',
     MIN_WINDOW_STEPS: '5', FSM_BOUNDS: '1', FSM_ALPHA: '0', FSM_TEMP_IN: '75',
     FSM_TEMP_OUT: '65', FSM_PSI_MOD: '20', FSM_PSI_HI: '60', FSM_UP_S: '2',
     FSM_DOWN_S: '6', FSM_DWELL_GAME_S: '8', FSM_LEARN: '1', TH_HIGH: '72',
-    TH_LOW: '60', TH_STEP: '5', PSI_ADAPT: '0', SUPPRESS: '0', SUP_STYLE: 'bal',
+    TH_LOW: '60', TH_STEP: '5', PSI_ADAPT: '0',
     CHG_PCT: '100', BATT_LOW: '15', BATT_LOW_CUT: '30', LIMITER: '0',
     LIMITER_APPS: '0', LIMITER_GAMES: '0', LIMITER_SAMPLE: '3', BIG_MIN: '0',
-    BIG_OFFLINE: '0', CPU_MIN_LOCK: '0', GPU_BOOST_OFF: '1', WIFI_PS: 'auto',
+    BIG_OFFLINE: '0', CPU_MIN_LOCK: '0', GPU_BOOST_OFF: '0', WIFI_PS: 'auto',
     SOFF_INTERVAL: '30', IDLE_INTERVAL: '60', QUIET_NIGHT: '1', QUIET_NIGHT_S: '60',
-    GAME_DND: '0', CAMERA_HOLD: '1', GAME_CPUSET_FIX: '1', APP_PROFILE: '1',
+    GAME_DND: '0', CAMERA_HOLD: '1', GAME_CPUSET_FIX: '0', APP_PROFILE: '1',
     CAMERA_HOLD_PCT: '85', LOG_VERBOSE: '0', PROBE_CADENCE: '1'
   };
   store.status = {

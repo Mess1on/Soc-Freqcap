@@ -736,9 +736,7 @@ preset_apply() {
   _add TH_LOW           "$(_preset_val default_th_low)"
   _add PSI_GAIN         "$(_preset_val default_psi_gain)"
   _add CPU_FLOOR_M      "$(_preset_val default_cpu_floor_m)"
-  # 预设是一个批次；不要由 UI 再分开改压制或已停用的主动温控。
-  _add SUPPRESS         1
-  _add SUP_STYLE        "$_mode"
+  # KTU 对齐：预设只写 CPU/GPU 上限与仍保留的策略键，不再打开动态封顶。
   _add TH_CAP           0
   _add PSI_ADAPT        0
   _add CHG_UNCAP        1

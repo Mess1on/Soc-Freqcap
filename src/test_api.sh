@@ -1445,7 +1445,7 @@ ok "$(P preset_get | sed -n 's/^none=//p')" "0" "命中 SoC 时 none=0"
 ok "$(P preset_get | sed -n 's/^big=//p')" "80" "preset_get 带出 BIG"
 ok "$(P preset_get | grep -c '^mid=67$')" "1" "preset_get 带出 MID"
 ok "$(P preset_get | sed -n 's/^title=//p')" "天玑 9400 测试预设" "preset_get 带出标题"
-ok "$(P preset_apply | head -1)" "OK 14" "preset_apply 写入 14 个键（7 个适配值 + 5 个策略键 + 动态封顶开关/风格，没有 MID2 就不传）"
+ok "$(P preset_apply | head -1)" "OK 12" "preset_apply 写入 12 个键（7 个适配值 + 5 个策略键，没有 MID2 就不传）"
 ok "$(grep '^CPU_PCT_BIG=' socfreq.conf)" "CPU_PCT_BIG=80" "预设 BIG 已落盘"
 ok "$(grep '^CPU_PCT_MID=' socfreq.conf)" "CPU_PCT_MID=67" "预设 MID 已落盘"
 ok "$(grep '^GPU_PCT=' socfreq.conf)" "GPU_PCT=35" "预设 GPU 已落盘"
@@ -1475,14 +1475,8 @@ ok "$(P preset_get | sed -n 's/^bal_big=//p')" "60" "preset_get 带出均衡 BIG
 ok "$(P preset_get | sed -n 's/^big=//p')" "60" "旧 big= 别名指向均衡档"
 ok "$(P preset_apply sav >/dev/null; grep '^CPU_PCT_BIG=' socfreq.conf)" \
    "CPU_PCT_BIG=46" "preset_apply sav 写省电档"
-ok "$(P preset_apply sav >/dev/null; grep '^SUPPRESS=' socfreq.conf)" \
-   "SUPPRESS=1" "省电预设打开动态封顶"
-ok "$(P preset_apply sav >/dev/null; grep '^SUP_STYLE=' socfreq.conf)" \
-   "SUP_STYLE=sav" "省电预设把风格设为省电（静置 960MHz）"
 ok "$(P preset_apply bal >/dev/null; grep '^CPU_PCT_BIG=' socfreq.conf)" \
    "CPU_PCT_BIG=60" "preset_apply bal 写均衡档"
-ok "$(P preset_apply bal >/dev/null; grep '^SUP_STYLE=' socfreq.conf)" \
-   "SUP_STYLE=bal" "均衡预设把风格设为均衡"
 reject preset_apply pwn
 rm -rf "$TMP/adapt" "$TMP/stub2"
 

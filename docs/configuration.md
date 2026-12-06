@@ -19,7 +19,7 @@
 | `CAMERA_HOLD` / `CAMERA_HOLD_PCT` | 1 / 80 | 相机前台时封顶软钳到本机峰值×N%（够 4K60 不冲满） |
 | `CAMERA_HOLD_PKGS` | 空 | 追加相机包名（逗号分隔），空 = 只用内置表 |
 | `FSM_JOINT` | 1 | zTT：热受限 GAMING 且 GPU≥90% 时削大核 8% |
-| `GAME_CPUSET_FIX` | 1 | 游戏态 top-app cpuset 被收窄时写回全核（1s 节流） |
+| `GAME_CPUSET_FIX` | 0 | 游戏态 top-app cpuset 被收窄时写回全核（1s 节流） |
 | `GAME_DND` | 0 | 游戏态自动免打扰：进 GAMING 切「仅优先」，离开还原（默认关，改系统行为） |
 | `WIFI_PS` | auto | WiFi 省电：`auto` 不动、`on`/`off` 写 `wlan_pm`（记账，停守护还原） |
 | `PROBE_CADENCE` | 1 | 多窗口扫描节流：重载/高负载 8s、中等 25s、安静 120s（省 fork） |
@@ -28,15 +28,15 @@
 | `APP_PROFILE` | 1 | 画像自动匹配：未显式配置的应用落到「其他」档（tool） |
 | `FSM_LEARN` | 1 | 智能模式会话学习：按 ASB 的方向信号漂移 alpha（热/掉电/重载/热否决↑，干净凉快↓） |
 | `FSM_LEARN_RATE` | 100 | 学习率（千分比）：100 = 每次会话只走信号的 10% |
-| `CAP_MIN_FOLLOW` | 1 | 限频模式跟随下限（Scene 式）：上限不变，下限随负载在硬件最低与封顶×N% 之间移动 |
+| `CAP_MIN_FOLLOW` | 0 | 限频模式跟随下限（Scene 式）：上限不变，下限随负载在硬件最低与封顶×N% 之间移动 |
 | `CAP_MIN_LO` / `CAP_MIN_HI` | 30 / 70 | 跟随下限的负载阈值（%，带回差） |
 | `CAP_MIN_PCT_LO` / `CAP_MIN_PCT_HI` | 45 / 75 | 中载/高载时下限占当前封顶的百分比 |
 | `FSM_BOUNDS` | 1 | 智能模式封顶模型：1 = ASB/Kin 频阶曲线（包络+级别+本机缩放），0 = 旧的百分比查表 |
 | `FSM_ALPHA` | 0 | 包络混合 0~1000：0 均衡、1000 省电 |
 | `FSM_CUR_HEAVY` / `FSM_CUR_MOD` | 150 / 120 | 放电电流闸门（mA），充电或读不到时旁路 |
 | `FSM_GAME_HINT` | 1 | 前台命中游戏名单时直接判 GAMING（Kin/ASB 的 `pkg_agrees`），不再等 GPU 连续 6 拍；分类命中的视频/社交/阅读优先，0 = 只看负载 |
-| `GPU_BOOST_OFF` | 1 | 1 = 禁止 GPU Boost：同时把下限压回最低档、关掉抬频源头（`dcvs_boost` / `touch_wake` / `force_no_nap` / `devfreq_boost` / 天玑 OPP boost 档），并把高通 KGSL `idle_timer` 从 80ms 收到 48ms（只降不升）；交权态自动还原。旧键 `GPU_MIN_LOCK` 已并入本开关 |
-| `BG_LIGHT` | 1 | 后台分组常驻轻压制（与动态封顶无关）：`background` / `system-background` 的 `uclamp.max` 收到 50/60，`background` cpuset 收窄到最低频簇（与现有掩码取交集，只收窄）；交权态自动还原。默认开，页面不提供开关 |
+| `GPU_BOOST_OFF` | 0 | 0 = 允许 GPU Boost；1 = 禁止：同时把下限压回最低档、关掉抬频源头（`dcvs_boost` / `touch_wake` / `force_no_nap` / `devfreq_boost` / 天玑 OPP boost 档），并把高通 KGSL `idle_timer` 从 80ms 收到 48ms（只降不升）；交权态自动还原。旧键 `GPU_MIN_LOCK` 已并入本开关 |
+| `BG_LIGHT` | 0 | 后台分组常驻轻压制（默认关；KTU 对齐不写 cpuset/uclamp）：`background` / `system-background` 的 `uclamp.max` 收到 50/60，`background` cpuset 收窄到最低频簇（与现有掩码取交集，只收窄）；交权态自动还原。默认关，页面不提供开关 |
 | `BIG_MIN` | 0 | 1 = 超大核压到最低可用频点（不关核）；游戏/满血/熄屏交还仍放开 |
 | `BIG_OFFLINE` | 0 | 1 = 常态把最高频簇写 `online=0` 真离线；游戏、满血应用、开机满血窗口会先拉回在线（最多等 2.5 秒）再交还，熄屏保持离线。开机完成且满血窗口结束后才执行 |
 | `CPU_MIN_LOCK` | 0 | 1 = 常态把各簇下限压到 `cpuinfo_min`；30s 节流；被平台下限（PPM / powerhint）夹回时按簇退避 60→180→300→600s 重探，插拔电/亮屏立刻重探 |
@@ -530,7 +530,9 @@ MediaProvider 的一套权限，root 写进去的文件应用侧未必读得到�
 **不交还系统**，继续按全局百分比做轻巡检（只读频率节点、被顶回就压回），适合 Termux
 编译、挂机下载。它只影响熄屏，亮屏时仍按全局分档。
 
-## 动态封顶（默认关，一个开关 = 完整压制）
+## 动态封顶（已移除）
+
+> KTU 对齐后核心固定关闭此功能：只写 `scaling_max_freq`，不写调速器、uclamp、cpuset、最低频或节点权限。以下内容仅作历史配置说明。
 
 仅 `STRATEGY=cap` 生效；智能模式由六态 FSM 独占，动态封顶整体让位。
 开关在「Boost 与压制」页。预设值就是最优解，压制不压低它，
@@ -643,7 +645,7 @@ MediaProvider 的一套权限，root 写进去的文件应用侧未必读得到�
 | `bal` 均衡 | 90% | 80% | 连续 3 拍 <20% 逐级降 | 连续高载（地板 60 / 中间 75）先到中间，仍高载回 100% |
 | `sav` 省电 | 85% | 960MHz（真实频点向上取，不低过硬件最低） | 连续 2 拍 <20% 逐级降 | 连续高载（地板 60 / 中间 75）先到中间，仍高载回 100% |
 
-「省电 / 均衡」两个预设按钮会一并打开动态封顶并把风格切到对应档；如果随后切到智能模式，动态封顶不生效，但开关仍可切换并保留选择，切回限频后按这个开关恢复；
+「省电 / 均衡」两个预设按钮只写各簇与 GPU 上限；动态封顶已移除，不再随预设打开。
 只想改封顶百分比、不想开压制的，手动把开关关掉即可。`sav` 的地板固定
 960MHz，不随芯片档位表变化；Find N5 的 `CPU_FLOOR_M=1785600` 仍优先，
 M 簇不会被压到 1.7856GHz 以下。
@@ -794,7 +796,7 @@ GPU 生效封顶 = 设定值（全局 GPU_PCT 或应用 GPU 档）− 温控压�
 所以按绝对阈值写，开机几秒就会被判成"卡了"，一路放宽到 100% 停在那儿，**模块把自己关掉**。
 判据因此改成"相对这台机自己的基线"，并且借出量有硬上限。
 
-### 禁止 GPU Boost（默认开）
+### 禁止 GPU Boost（默认关）
 
 `GPU_BOOST_OFF=1` 不是再压一道上限，而是把厂商抬频的源头关掉：
 
