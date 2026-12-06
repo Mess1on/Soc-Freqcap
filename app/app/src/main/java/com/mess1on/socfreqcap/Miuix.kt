@@ -51,7 +51,7 @@ object Miuix {
     val TextLight = Color(0xE0000000)
     val Text2Light = Color(0x94000000)
     val LineLight = Color(0x14000000)
-    val AccentLight = Color(0xFF007AFF)
+    val AccentLight = Color(0xFF0066CC)
     val DangerLight = Color(0xFFD32F2F)
     val OkLight = Color(0xFF00A64B)
     val WarnLight = Color(0xFFE08A00)

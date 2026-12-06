@@ -1,3 +1,9 @@
+## 未发布 · Apple Native Experience 无障碍修正
+
+- 浅色强调色改为 `#0066CC`（白字 5.57:1），三级文字提升到 4.5:1 以上。
+- 暂停/恢复与顶栏图标按钮改为 44px 命中目标；底部导航标签改用次级文字色。
+- 增加 `prefers-contrast:more` 回退与 `color-scheme`，禁用态补足透明度。
+
 ## 未发布 · 限频与 KTU 对齐
 
 - 限频只写 `scaling_max_freq`（及 GPU 上限）：不再写最低频、调速器、uclamp、cpuset，

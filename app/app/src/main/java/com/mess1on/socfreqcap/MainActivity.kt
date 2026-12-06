@@ -488,7 +488,7 @@ private fun TopBar(
                     .background(Color.White),
                 contentAlignment = Alignment.Center
             ) {
-                WaveMark(Color(0xFF007AFF), Modifier.size(22.dp))
+                WaveMark(Color(0xFF0066CC), Modifier.size(22.dp))
             }
             Spacer(Modifier.width(10.dp))
             Column(Modifier.weight(1f)) {
@@ -504,12 +504,12 @@ private fun TopBar(
                     Box(
                         Modifier
                             .clip(RoundedCornerShape(999.dp))
-                            .background(Color(0x1A007AFF))
+                            .background(Color(0x1A0066CC))
                             .padding(horizontal = 7.dp, vertical = 1.dp)
                     ) {
                         Text(
                             BuildConfig.VERSION_NAME,
-                            color = Color(0xFF007AFF),
+                            color = Color(0xFF0066CC),
                             fontSize = 10.sp,
                             fontWeight = FontWeight.SemiBold
                         )

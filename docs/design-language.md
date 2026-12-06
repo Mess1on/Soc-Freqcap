@@ -69,3 +69,19 @@ python3 src/test_apk_parity.py app/app/build/outputs/apk/release/app-release.apk
 2. 弹层贴底，顶部圆角连续；
 3. 列表滚动时无持续掉帧（`corner-shape` 不施加于长列表行）；
 4. 不支持 `corner-shape` 的内核退回圆弧后布局不塌。
+
+## 五、Apple Native Experience 对照
+
+`ui-ux-pro-max` 的 `apple-native-experience` 条目要求 4.5:1 文字对比、44px 触控目标、
+可见焦点、语义控件与 reduced-motion/transparency 回退。落地值：
+
+| 项 | 值 |
+|---|---|
+| 浅色强调色 | `#0066CC`（白字 5.57:1；`#007AFF` 只有 4.02:1，不用于小字号按钮） |
+| 深色强调色 | `#0A84FF`（深色底上的白字按钮改用深色前景） |
+| 三级文字 | 浅色 `rgba(0,0,0,.58)`、深色 `rgba(255,255,255,.46)` |
+| 状态按钮 / 图标按钮 | 44px；底部导航 52px；开关带 43px 命中区 |
+| 高对比模式 | `prefers-contrast:more` 加深分隔线与次级文字 |
+
+顶部与底部功能区保留玻璃；内容卡片用标准材质。Apple 的 Liquid Glass 不是硬性要求，
+不支持 `backdrop-filter` 或 `corner-shape` 时页面仍保持可读与可用。
