@@ -55,6 +55,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -556,6 +557,9 @@ private fun GlassTabBar(
             Modifier
                 .fillMaxWidth()
                 .height(64.dp)
+                /* 导航贴底、背景又是浅色玻璃，没有阴影就和页面糊在一起。
+                   elevation 会向四周扩散，上方能看出 8~10dp 的层次。 */
+                .shadow(elevation = 10.dp, shape = shape, clip = false)
                 .clip(shape)
                 .drawBackdrop(
                     backdrop = backdrop,
