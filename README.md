@@ -158,6 +158,7 @@ $D/socfreqd cores                     # 各簇当前频点与封顶
 | 文档 | 内容 |
 |---|---|
 | [设计与行为](docs/design.md) | 按簇分档、封顶吸附、与系统调度相处 |
+| [视觉语言](docs/design-language.md) | G2 连续圆角、材质分层、控件与验收 |
 | [安装、升级与卸载](docs/install.md) | 兼容性、KernelSU 热安装、卸载 |
 | [配置](docs/configuration.md) | 全部配置键、分应用档位、实时偏移、SoC 频率表 |
 | [深度睡眠](docs/deep-sleep.md) | Doze 时序、豁免、唤醒榜、待机耗电排查 |

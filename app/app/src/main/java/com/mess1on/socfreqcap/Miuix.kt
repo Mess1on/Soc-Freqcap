@@ -46,12 +46,12 @@ import com.kyant.backdrop.effects.vibrancy
 object Miuix {
 
     // 浅色
-    val BgLight = Color(0xFFF7F7F9)
+    val BgLight = Color(0xFFF2F2F7)
     val SurfaceLight = Color(0xFFFFFFFF)
     val TextLight = Color(0xE0000000)
     val Text2Light = Color(0x94000000)
     val LineLight = Color(0x14000000)
-    val AccentLight = Color(0xFF2563EB)
+    val AccentLight = Color(0xFF007AFF)
     val DangerLight = Color(0xFFD32F2F)
     val OkLight = Color(0xFF00A64B)
     val WarnLight = Color(0xFFE08A00)
@@ -62,7 +62,7 @@ object Miuix {
     val TextDark = Color(0xEBFFFFFF)
     val Text2Dark = Color(0x99FFFFFF)
     val LineDark = Color(0x1FFFFFFF)
-    val AccentDark = Color(0xFF4C91FF)
+    val AccentDark = Color(0xFF0A84FF)
     val DangerDark = Color(0xFFFF6B6F)
     val OkDark = Color(0xFF2FD07A)
     val WarnDark = Color(0xFFF0B23C)
@@ -89,7 +89,7 @@ fun GlassPanel(
     contentPadding: Int = 16,
     content: @Composable ColumnScope.() -> Unit
 ) {
-    val shape = RoundedCornerShape(radius.dp)
+    val shape = SquircleShape(radius.dp)
     val base = if (dark) Color(0xFF1C1C1E) else Color(0xFFFFFFFF)
     Column(
         modifier
@@ -157,7 +157,7 @@ fun MiuixButton(
     modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
-    val shape = RoundedCornerShape(12.dp)
+    val shape = SquircleShape(12.dp)
     val bgColor = when {
         danger -> Miuix.danger(dark)
         primary -> Miuix.accent(dark)
@@ -294,8 +294,8 @@ fun DecorativeBackground(dark: Boolean) {
         val c1 = Offset(size.width * 0.18f, size.height * 0.08f)
         drawCircle(
             brush = Brush.radialGradient(
-                0f to (if (dark) Color(0x552563EB) else Color(0x6693C5FD)),
-                0.55f to (if (dark) Color(0x332563EB) else Color(0x3393C5FD)),
+                0f to (if (dark) Color(0x55007AFF) else Color(0x6693C5FD)),
+                0.55f to (if (dark) Color(0x33007AFF) else Color(0x3393C5FD)),
                 1f to Color.Transparent,
                 center = c1,
                 radius = base * 0.9f

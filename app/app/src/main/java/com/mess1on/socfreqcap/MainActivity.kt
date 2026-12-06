@@ -446,8 +446,8 @@ private fun TopBar(
     onAction: (Action) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val barShape = androidx.compose.foundation.shape.RoundedCornerShape(
-        topStart = 0.dp, topEnd = 0.dp, bottomEnd = 20.dp, bottomStart = 20.dp
+    val barShape = SquircleShape(
+        20.dp, topLeft = false, topRight = false
     )
     val statusColor = when (state.level) {
         Level.OK -> Miuix.ok(dark)
@@ -484,11 +484,11 @@ private fun TopBar(
             Box(
                 Modifier
                     .size(38.dp)
-                    .clip(RoundedCornerShape(12.dp))
+                    .clip(SquircleShape(12.dp))
                     .background(Color.White),
                 contentAlignment = Alignment.Center
             ) {
-                WaveMark(Color(0xFF2F6BFF), Modifier.size(22.dp))
+                WaveMark(Color(0xFF007AFF), Modifier.size(22.dp))
             }
             Spacer(Modifier.width(10.dp))
             Column(Modifier.weight(1f)) {
@@ -504,12 +504,12 @@ private fun TopBar(
                     Box(
                         Modifier
                             .clip(RoundedCornerShape(999.dp))
-                            .background(Color(0x1A2F6BFF))
+                            .background(Color(0x1A007AFF))
                             .padding(horizontal = 7.dp, vertical = 1.dp)
                     ) {
                         Text(
                             BuildConfig.VERSION_NAME,
-                            color = Color(0xFF2F6BFF),
+                            color = Color(0xFF007AFF),
                             fontSize = 10.sp,
                             fontWeight = FontWeight.SemiBold
                         )
@@ -536,7 +536,7 @@ private fun GlassTabBar(
     onSelect: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val shape = RoundedCornerShape(28.dp)
+    val shape = SquircleShape(28.dp)
     val tabs = listOf(
         "home" to "概览",
         "tune" to "调控",
@@ -577,7 +577,7 @@ private fun GlassTabBar(
                         .weight(1f)
                         .fillMaxHeight()
                         .padding(horizontal = 4.dp, vertical = 6.dp)
-                        .clip(RoundedCornerShape(20.dp))
+                        .clip(SquircleShape(20.dp))
                         .background(
                             if (on) Miuix.accent(dark).copy(alpha = 0.14f)
                             else Color.Transparent
