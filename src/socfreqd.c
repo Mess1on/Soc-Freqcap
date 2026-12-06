@@ -7072,6 +7072,10 @@ static void suppress_tick(void) {
       long floor = read_num(mpath);
       if (floor > 0 && want > 0 && floor > want) {
         long wf = window_floor(&g_pol[i], want);
+      /* 封顶本来就贴着硬件最低时，频点表里凑不出 N 档，window_floor 返回 0：
+         这时直接落到硬件最低，否则 min 会一直顶在 max 上。 */
+      if (wf <= 0 && g_pol[i].hw_min > 0 && g_pol[i].hw_min < want)
+        wf = g_pol[i].hw_min;
         if (wf > 0 && wf < floor && !write_journaled(NODES_JOURNAL, mpath, wf)) {
           long got_min = read_num(mpath);
           if (got_min > 0 && got_min < floor) floor = got_min;
@@ -8115,6 +8119,31 @@ void limiter_tick(void) {
   }
 }
 
+/* 兜底：min 顶到 max 时主动让开。
+   这条不依赖封顶写入路径——那条路上有一堆 continue（值没变、平台帽、
+   离线等），任何一个都会让 min==max 永远解不开，表现就是"整簇锁死、
+   厂商压更低也压不动"。 */
+static void min_window_guard(void) {
+  for (int i = 0; i < g_npol; i++) {
+    char mp[256], xp[256];
+    snprintf(mp, sizeof mp, "%s/scaling_min_freq", g_pol[i].dir);
+    snprintf(xp, sizeof xp, "%s/scaling_max_freq", g_pol[i].dir);
+    long mn = read_num(mp), mx = read_num(xp);
+    if (mn <= 0 || mx <= 0 || mn < mx) continue;
+    long wf = window_floor(&g_pol[i], mx);
+    if (wf <= 0) wf = g_pol[i].hw_min;
+    if (wf <= 0 || wf >= mx) continue;
+    if (write_journaled(NODES_JOURNAL, mp, wf)) continue;
+    static long glog;
+    long now = mono_sec();
+    if (now - glog >= 300) {
+      glog = now;
+      log("%s 下限 %ld 顶住封顶 %ld，让到 %ld（留下降空间）",
+          g_pol[i].name, mn, mx, wf);
+    }
+  }
+}
+
 static void caps_patrol(int force) {
   /* uclamp 软上限每拍补一次（60 秒节流）：系统切前台/亮屏会重写这些节点，
      靠事件驱动补不全；caps_patrol 是常态巡检必经之路，挂这里最稳。 */
@@ -8204,8 +8233,16 @@ static void caps_patrol(int force) {
         retest = 1;
       }
     }
-    /* 常态巡检：厂商把上限顶高了就压回去；平台帽到期的那一拍例外。 */
-    if (!force && cur <= want && !(retest && cur < want)) continue;
+    /* 常态巡检：厂商把上限顶高了就压回去；平台帽到期的那一拍例外。
+       但 min 已经顶到 max（min==max）时不能跳过：这一簇没有任何下降空间，
+       厂商想压也压不动，必须先让下限退开。 */
+    {
+      char mp0[256];
+      snprintf(mp0, sizeof mp0, "%s/scaling_min_freq", g_pol[i].dir);
+      long f0 = read_num(mp0);
+      int squeezed = (f0 > 0 && f0 >= want);
+      if (!force && cur <= want && !squeezed && !(retest && cur < want)) continue;
+    }
     /* force 升帽时先确认当前值就是模块上一轮写的那个。 */
     if (force && cur <= want) {
       /* 厂商在模块写完后把上限压得更低：保留厂商值，不在 force 里抢回去。 */
@@ -8222,7 +8259,10 @@ static void caps_patrol(int force) {
     char mpath[224];
     snprintf(mpath, sizeof mpath, "%s/scaling_min_freq", g_pol[i].dir);
     long floor = read_num(mpath);
-    if (floor > 0 && want < floor) {
+    /* 注意是 <=：min 恰好等于封顶时（min==max）也要让路。
+       只判 < 会漏掉这种最常见的"锁死"状态——内核让 min=max，
+       这一簇就完全没有下降空间，厂商想压也压不动。 */
+    if (floor > 0 && want <= floor) {
       /* 下限让路：封顶是硬约束（温控/电量/用户意图），下限只是响应偏好。
          先把下限压到「封顶往下 N 档」再写封顶，顺序不能反，min > max 时
          内核会直接拒掉 max 写入（表现就是封顶写不进、CPU 一直跑在高频）。
@@ -8325,6 +8365,7 @@ static void caps_patrol(int force) {
     apply_governor(&g_pol[i]);
   }
   walt_follow_apply();
+  min_window_guard();
 }
 
 static void apply_normal(int force) {
