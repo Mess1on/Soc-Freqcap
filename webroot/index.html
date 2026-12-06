@@ -2256,10 +2256,16 @@ function renderSmartStrategyRefresh() {
   if (route.tab === 'adv' && route.adv === 'fsm') renderAdvGroup('fsm');
 }
 
+var lastPolicySig = '';
 function renderPolicy() {
   var box = $('#policyList');
   if (!box) return;
   var c = store.conf || {}, s = store.status || {};
+  /* 每 2 秒轮询都会重跑这里。整块重建会让四个标签每拍"闪一次"，
+     用户看到的就是隔几秒弹一下。值没变就不动 DOM。 */
+  var sig = [c.STRATEGY || '', s.fgsrc || '', c.GPU_BOOST_OFF || '', s.ver || ''].join('|');
+  if (box.childElementCount && sig === lastPolicySig) return;
+  lastPolicySig = sig;
   box.innerHTML = '';
   function item(label, value, cls) {
     var t = el('span', 'tag capsule' + (cls ? ' ' + cls : ''), value);
