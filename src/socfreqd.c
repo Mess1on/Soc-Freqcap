@@ -7584,6 +7584,15 @@ static void walt_follow_apply(void) {
     trim(gov);
     if (!gov[0] || is_vendor_gov(gov)) continue;
     long cap = cap_with_cat(&g_pol[i], g_pol[i].cap);
+    /* 下限跟的是"实际生效的封顶"，不是意图值：max 侧为了压封顶会把下限
+       先让开，如果这里还按意图 cap（更高）算，就会把下限立刻抬回去，
+       两边互相打架，结果 min 停在旧高位、max 也压不下去。 */
+    {
+      char mpath2[256];
+      snprintf(mpath2, sizeof mpath2, "%s/scaling_max_freq", g_pol[i].dir);
+      long live = read_num(mpath2);
+      if (live > 0 && live < cap) cap = live;
+    }
     for (int k = 0; k < WALT_FREQ_N; k++) {
       char path[320];
       snprintf(path, sizeof path, "%s/%s/%s", g_pol[i].dir, gov,
@@ -8149,6 +8158,19 @@ static void caps_patrol(int force) {
     long want = cap_with_cat(&g_pol[i], g_pol[i].cap);
     long now = mono_sec();
     int retest = 0;
+    /* 平台把 min 钉在比封顶更高的位置时，内核不允许 max < min：
+       这时再写封顶只会被夹回来（表现为"上限锁死在 1.5~2GHz、降不下去"）。
+       按 V2.0 的语义让给平台——不跟它抢，等平台下限放开再接管。 */
+    if (g_min_pinned[i] > 0 && g_min_pinned[i] > want) {
+      static long last_pin_log;
+      long nowp = mono_sec();
+      if (nowp - last_pin_log >= 600) {
+        last_pin_log = nowp;
+        log("%s 平台下限 %ld 高于封顶 %ld，本簇交还平台（下限放开后自动接管）",
+            g_pol[i].name, g_min_pinned[i], want);
+      }
+      continue;
+    }
     /* 目标本身不可信（算出溢出/被污染）就别写：写下去会把整簇锁死 */
     if (!freq_sane(&g_pol[i], want)) {
       if (now - g_capfloor_log_at >= 600) {
@@ -8666,11 +8688,19 @@ static void cpu_min_patrol(void) {
       int fp = cap_min_pct_for_load(follow_load, g_capmin_hi_mode);
       follow_target = fp > 0 ? snap_freq(&g_pol[i], cap * fp / 100)
                              : g_pol[i].hw_min;
+      /* 高载时 fp 会到 100%，min 等于 max：这一簇就彻底钉死，
+         厂商把 max 压更低也生效不了（内核 max ≥ min）。留出窗口。 */
+      long wf = window_floor(&g_pol[i], cap);
+      if (wf > 0 && follow_target > wf) follow_target = wf;
     }
     floor_req_set(i, FLOOR_FSM, fsm_target);
     floor_req_set(i, FLOOR_FOLLOW, follow_target);
     /* 仲裁：优先级 + 窗口守护，唯一写入口 */
     long target = floor_pick(&g_pol[i], i);
+    {
+      long wf = window_floor(&g_pol[i], cap);
+      if (wf > 0 && target > wf) target = wf;
+    }
     /* 只有“目标比上一轮高”才允许放宽回读；目标下调或首次写入时
        必须真的写低，否则用户调低最低频后下限会永远停在高位。 */
     long prev_target = g_min_target[i];
