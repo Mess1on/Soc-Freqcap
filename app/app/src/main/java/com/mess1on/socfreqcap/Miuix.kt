@@ -89,7 +89,7 @@ fun GlassPanel(
     contentPadding: Int = 16,
     content: @Composable ColumnScope.() -> Unit
 ) {
-    val shape = SquircleShape(radius.dp)
+    val shape = RoundedCornerShape(radius.dp)
     val base = if (dark) Color(0xFF1C1C1E) else Color(0xFFFFFFFF)
     Column(
         modifier
@@ -120,7 +120,7 @@ fun GlassIconButton(
     backdrop: Backdrop,
     onClick: () -> Unit
 ) {
-    val shape = CircleShape
+    val shape = RoundedCornerShape(percent = 50)
     Box(
         Modifier
             .size(38.dp)
@@ -157,7 +157,7 @@ fun MiuixButton(
     modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
-    val shape = SquircleShape(12.dp)
+    val shape = RoundedCornerShape(12.dp)
     val bgColor = when {
         danger -> Miuix.danger(dark)
         primary -> Miuix.accent(dark)

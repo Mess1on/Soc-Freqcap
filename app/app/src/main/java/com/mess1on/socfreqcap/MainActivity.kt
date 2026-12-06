@@ -446,8 +446,11 @@ private fun TopBar(
     onAction: (Action) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val barShape = SquircleShape(
-        20.dp, topLeft = false, topRight = false
+    /* lens 只支持 RoundedRectangularShape / CornerBasedShape：
+       这里要的是"上方两角圆、下方直角"，用 RoundedCornerShape 的角参数表达。 */
+    val barShape = RoundedCornerShape(
+        topStart = 20.dp, topEnd = 20.dp,
+        bottomStart = 0.dp, bottomEnd = 0.dp
     )
     val statusColor = when (state.level) {
         Level.OK -> Miuix.ok(dark)
@@ -484,7 +487,7 @@ private fun TopBar(
             Box(
                 Modifier
                     .size(38.dp)
-                    .clip(SquircleShape(12.dp))
+                    .clip(RoundedCornerShape(12.dp))
                     .background(Color.White),
                 contentAlignment = Alignment.Center
             ) {
@@ -536,7 +539,7 @@ private fun GlassTabBar(
     onSelect: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val shape = SquircleShape(28.dp)
+    val shape = RoundedCornerShape(28.dp)
     val tabs = listOf(
         "home" to "概览",
         "tune" to "调控",
@@ -577,7 +580,7 @@ private fun GlassTabBar(
                         .weight(1f)
                         .fillMaxHeight()
                         .padding(horizontal = 4.dp, vertical = 6.dp)
-                        .clip(SquircleShape(20.dp))
+                        .clip(RoundedCornerShape(20.dp))
                         .background(
                             if (on) Miuix.accent(dark).copy(alpha = 0.14f)
                             else Color.Transparent
