@@ -6741,9 +6741,11 @@ static long sup_idle_cap(const struct policy *p, long base) {
 
 static long sup_cap_for(const struct policy *p) {
   if (g_sup_level <= SUP_OPT) return p->cap;
-  /* 静置档：所有簇一起按真实频点压，压不到合适的窗口就不强压 */
+  /* V2.0 没有"静置档降帽"这一层：低载只是不再抬频，不会把 max 压到 960。
+     这条是 V2.2 残留，退出静置时又因为"cur<=封顶就跳过"格不上来，
+     表现就是小核 cpumax 长期卡在 960MHz。按 V2.0 语义直接去掉。 */
   if (g_sup_level == SUP_FLOOR_LV)
-    return cap_floor_apply(p, sup_idle_cap(p, p->cap));
+    return p->cap;
   long want = p->cap * sup_pct() / 100;
   if (p->hw_min > 0 && want < p->hw_min) want = p->hw_min;
   return cap_floor_apply(p, snap_freq(p, want));
