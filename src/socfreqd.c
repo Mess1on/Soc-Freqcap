@@ -1217,6 +1217,16 @@ static long cap_floor_m_for(const struct policy *p) {
   return f;
 }
 
+/* 一个频率值是否落在本簇真实可用区间内。scaling_max_freq 读回被驱动/厂商
+   塞进垃圾值（日志里出现过 5.4e18、5.49e11 这种量级）时，绝不能当成"平台帽"
+   再拿去写或锁存，否则整簇会被钉死在某个值上。 */
+static int freq_sane(const struct policy *p, long v) {
+  if (v <= 0) return 0;
+  if (p->hw_min > 0 && v < p->hw_min) return 0;
+  if (p->hw_max > 0 && v > p->hw_max) return 0;
+  return 1;
+}
+
 static long cap_floor_apply(const struct policy *p, long cap) {
   long f = cap_floor_m_for(p);
   return (f > 0 && cap < f) ? f : cap;
@@ -3121,6 +3131,13 @@ static void assign_pct(struct policy *p, int n) {
     }
     /* 任何情况下封顶不低于硬件最低 */
     if (p[i].hw_min > 0 && p[i].cap < p[i].hw_min) p[i].cap = p[i].hw_min;
+    /* 厂商原始上限更低时跟随厂商，绝不超过它；超出硬件高的值视为脏数据 */
+    {
+      long top = p[i].hw_max > 0 ? p[i].hw_max : 0;
+      if (p[i].vendor_max > 0 && (top <= 0 || p[i].vendor_max < top)) top = p[i].vendor_max;
+      if (top > 0 && p[i].cap > top) p[i].cap = top;
+      if (p[i].cap <= 0 && p[i].hw_min > 0) p[i].cap = p[i].hw_min;
+    }
     /* 相机保持：不冲满，够 4K60 即可 */
     if (g_cam_hold && cfg.camera_hold_pct >= 40 && cfg.camera_hold_pct < 100 &&
         p[i].hw_max > 0) {
@@ -4404,6 +4421,15 @@ static int cpuset_apply_level(int level) {
     snprintf(path, sizeof path, "/dev/cpuset/%s/cpus", g_cpuset_dirs[g]);
     if (access(path, F_OK)) continue;
     if (!cpuset_clip_present(g_cpuset_mask[level][g], mask, sizeof mask)) continue;
+    /* 节点值已经和目标一样就别写了：反复重写 cpuset 会触发全核线程迁移，
+       日志里 2 小时刷了 150+ 次，抖音这种前台场景很容易被拖死。 */
+    {
+      char cur[64] = {0};
+      if (!read_file(path, cur, sizeof cur)) {
+        trim(cur);
+        if (!strcmp(cur, mask)) continue;
+      }
+    }
     if (!cpuset_write_journaled(path, mask)) n++;
   }
   if (n) {
@@ -8123,6 +8149,21 @@ static void caps_patrol(int force) {
     long want = cap_with_cat(&g_pol[i], g_pol[i].cap);
     long now = mono_sec();
     int retest = 0;
+    /* 目标本身不可信（算出溢出/被污染）就别写：写下去会把整簇锁死 */
+    if (!freq_sane(&g_pol[i], want)) {
+      if (now - g_capfloor_log_at >= 600) {
+        g_capfloor_log_at = now;
+        log("WARN %s 封顶目标 %ld 不在可用频点区间，跳过写入", g_pol[i].name, want);
+      }
+      continue;
+    }
+    /* 学到的"平台帽"也必须在真实区间内；越界就是脏数据，直接丢弃 */
+    if (g_pol[i].vcap > 0 && !freq_sane(&g_pol[i], g_pol[i].vcap)) {
+      log("WARN %s 平台帽 %ld 越界，丢弃重探", g_pol[i].name, g_pol[i].vcap);
+      g_pol[i].vcap = 0;
+      g_pol[i].vcap_at = 0;
+      g_pol[i].vcap_fails = 0;
+    }
     /* 已知平台帽还在生效期：往上写只会被夹回来，这一拍直接按帽算。
        到点后必须真的再写一次；否则 cur 还是被压低的值，下面的
        “cur <= want 就跳过”会让重探永远不发生。 */
@@ -8218,7 +8259,7 @@ static void caps_patrol(int force) {
         g_pol[i].unreach_at = now;
         /* 要往上、却被压在更低处 = 平台帽。学下来，按 5/15/60/180 秒退避重探，
            不再每拍硬写（那只会刷"写入未生效"）。 */
-        if (got > 0 && got < want) {
+        if (got > 0 && got < want && freq_sane(&g_pol[i], got)) {
           int f = (got != g_pol[i].vcap) ? 1 : g_pol[i].vcap_fails + 1;
           long w = vcap_backoff_sec(f);
           g_pol[i].vcap = got;
