@@ -8643,16 +8643,33 @@ static void cpu_min_patrol(void) {
      平台把 min 抬到 1152MHz 之后没人降回来，核心被夹在 1152~1363 这窄窗里
      来回跳，看起来就是锁频空转。现在下限统一由这里管。 */
   int follow_any = (cfg.strategy != 1 && cfg.cap_min_follow);
+  static int reverted[MAX_POLICY];
   if (!cfg.cpu_min_lock && !user_any && !fsm_any && !follow_any) {
+    /* 关掉下限管理后要真的把下限还回去：模块以前写过的 min 会留在 960MHz
+       这类值上，重启后 g_min_target 已经清零，没人再去动它，静置也下不到
+       384MHz。账本里有这条 min = 我们写过的，就还给硬件最低。 */
     for (int i = 0; i < g_npol; i++) {
-      if (g_min_target[i] <= 0) continue;
       char path[256];
       snprintf(path, sizeof path, "%s/scaling_min_freq", g_pol[i].dir);
-      boost_restore_path(path);
-      g_min_target[i] = 0;
+      if (g_min_target[i] > 0) {
+        boost_restore_path(path);
+        g_min_target[i] = 0;
+      }
+      if (reverted[i]) continue;
+      long cur = read_num(path);
+      if (cur <= 0) continue;
+      if (g_pol[i].hw_min > 0 && cur > g_pol[i].hw_min &&
+          journal_has(NODES_JOURNAL, path)) {
+        if (!write_journaled(NODES_JOURNAL, path, g_pol[i].hw_min))
+          reverted[i] = 1;
+      } else {
+        reverted[i] = 1;
+      }
     }
     return;
   }
+  /* 重新开启下限管理：清一次"已还原"标记，下一次还可以再还原 */
+  memset(reverted, 0, sizeof reverted);
   long now = mono_sec();
   int follow_load = -1;
   if (follow_any) {
