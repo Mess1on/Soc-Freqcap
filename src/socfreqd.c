@@ -922,12 +922,23 @@ static int journal_restore(const char *file) {
       int is_min = strstr(node, "/scaling_min_freq") ||
                    strstr(node, "/min_freq");
       if ((pass == 1) != !!is_min) continue;
+      /* 值已经一致就不用写：很多只读节点（/proc/sys/walt/* 等）写会失败，
+         但它本来就没被改过，记成"恢复失败"纯属误报。 */
+      if (read_num(node) == val) { count++; continue; }
       if (write_num(node, val)) {
-        /* 没确认恢复就不能删账本：拒写/瞬时 IO 失败/节点暂不存在，
-           都可能是以后还能恢复的情况。 */
-        failed = 1;
-        skipped++;
-      } else if (read_num(node) != val) {
+        /* 启动早期节点还是 0644（perms_restore 在后面才放开），连 root 也会被
+           拒写。先 chmod 0666 再试一次，别把"顺序问题"记成"恢复失败"。 */
+        chmod(node, 0666);
+        if (write_num(node, val)) {
+          /* 没确认恢复就不能删账本：拒写/瞬时 IO 失败/节点暂不存在，
+             都可能是以后还能恢复的情况。 */
+          failed = 1;
+          skipped++;
+          count++;
+          continue;
+        }
+      }
+      if (read_num(node) != val) {
         /* 平台帽/下限接管时再试一次；仍未达到原值就保留账本，
            等平台放开或节点恢复后下一次启动再试。 */
         write_num(node, val);
@@ -945,7 +956,7 @@ static int journal_restore(const char *file) {
     failed = 1;
   }
   if (failed) {
-    log("WARN 恢复未完成（%d 节点），保留快照下次重试", count);
+    log("WARN 恢复未完成（%d/%d 节点），保留快照下次重试", skipped + clamped, count);
     return -1;
   }
   unlink(file);
@@ -8271,7 +8282,19 @@ static void caps_patrol_v20(int force) {
     long cur = read_num(path);
     if (cur <= 0) continue;
     long want = cap_with_cat(p, p->cap);
-    if (!force && cur <= want) continue;
+    if (!force && cur <= want) {
+      /* 厂商自己把上限压得比模块帽还低：保留厂商值，并记一条日志。
+         以前只有"模块往上写被夹回"才打这句，厂商主动压低时完全静默。 */
+      if (cur < want && p->last_got > 0 && cur < p->last_got) {
+        p->last_got = cur;
+        if (mono_sec() - g_restore_log_at[i] >= 300) {
+          g_restore_log_at[i] = mono_sec();
+          log("%s 厂商已压更低 %ld（模块帽 %ld），保留厂商值",
+              p->name, cur, want);
+        }
+      }
+      continue;
+    }
     if (!freq_sane(p, want)) continue;
     if (!write_journaled(NODES_JOURNAL, path, want)) {
       long got = read_num(path);
@@ -9625,17 +9648,22 @@ static const char *gpu_policy_source(void) {
    这两个症状之前分不清，就是因为没有它。 */
 static void log_heartbeat(void) {
   static long last;
+  static char prev[192];
   long now = mono_sec();
-  if (last && now - last < 60) return;
-  last = now;
   long p0max = 0;
   if (g_npol > 0) {
     char pth[256];
     snprintf(pth, sizeof pth, "%s/scaling_max_freq", g_pol[0].dir);
     p0max = read_num(pth);
   }
-  log("心跳 screen=%s state=%s fg=%s p0max=%ld", g_screen_off ? "off" : "on",
-      g_state, g_fg[0] ? g_fg : "-", p0max);
+  char cur[192];
+  snprintf(cur, sizeof cur, "screen=%s state=%s fg=%s p0max=%ld",
+           g_screen_off ? "off" : "on", g_state, g_fg[0] ? g_fg : "-", p0max);
+  /* 状态没变就 10 分钟一条；变了立刻打。原来固定 60s 一条会刷屏。 */
+  if (last && !strcmp(cur, prev) && now - last < 600) return;
+  last = now;
+  snprintf(prev, sizeof prev, "%s", cur);
+  log("心跳 %s", cur);
 }
 
 static void publish_status(void) {
