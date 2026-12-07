@@ -181,6 +181,8 @@ struct cfg {
   int min_window;
   int gpu_pct;         /* GPU 封顶百分比 */
   int gpu_min_lock;    /* 1 = 把 GPU 下限压回最低档（devfreq 一路，非关 boost） */
+  int gpu_mod_pct;      /* -1 = 不写 mod_percent；0-100 写入值 */
+  int gmu_min_lvl, gmu_max_lvl;   /* -1 = 不写；0..N 档位 */
   int gpu_boost_off;   /* 1 = 关掉 GPU boost 源（dcvs_boost / touch_wake / devfreq_boost） */
   int bg_light;        /* 1 = 后台分组常驻轻压制（与动态封顶无关） */
   int screen_uncap;    /* 旧键：1 = 熄屏时解除限频；仅无 SCREEN_POLICY 时参与映射 */
@@ -3815,11 +3817,33 @@ static void boost_restore_path(const char *p) {
 static void boost_off_apply(void) {
   if (!cfg.gpu_boost_off) return;
   int n = 0;
-  for (size_t i = 0; i < sizeof g_boost_nodes / sizeof *g_boost_nodes; i++) {
-    const char *p = g_boost_nodes[i];
-    if (access(p, F_OK)) continue;
-    if (read_num(p) == 0) continue;          /* 已经是关的：不重复写 */
-    if (!write_journaled(NODES_JOURNAL, p, 0)) n++;
+  /* Scene 语义：只压上限，不动 boost 源。
+     上限由 GPU 百分比那条链路写 devfreq/max_freq；这里补档位与调速器参数。 */
+  {
+    struct { const char *path; long v; } kn[] = {
+      {"/sys/class/kgsl/kgsl-3d0/devfreq/mod_percent", cfg.gpu_mod_pct},
+      {"/sys/class/kgsl/kgsl-3d0/gmu/min_pwrlevel",   cfg.gmu_min_lvl},
+      {"/sys/class/kgsl/kgsl-3d0/gmu/max_pwrlevel",   cfg.gmu_max_lvl},
+    };
+    for (size_t k = 0; k < sizeof kn / sizeof *kn; k++) {
+      if (kn[k].v < 0) continue;
+      if (access(kn[k].path, F_OK)) continue;
+      if (read_num(kn[k].path) == kn[k].v) continue;
+      if (!write_journaled(NODES_JOURNAL, kn[k].path, kn[k].v)) n++;
+    }
+  }
+  /* max_pwrlevel：按 GPU 上限换算出档位（0 = 最高，数字越大越低） */
+  {
+    static const char *num_n = "/sys/class/kgsl/kgsl-3d0/num_pwrlevels";
+    static const char *mx_n = "/sys/class/kgsl/kgsl-3d0/max_pwrlevel";
+    long num = read_num(num_n);
+    long pct = cfg.gpu_pct > 0 ? cfg.gpu_pct : 100;
+    if (num > 1 && !access(mx_n, F_OK)) {
+      long lv = (100 - pct) * (num - 1) / 100;
+      if (lv < 0) lv = 0;
+      if (lv > num - 1) lv = num - 1;
+      if (read_num(mx_n) != lv && !write_journaled(NODES_JOURNAL, mx_n, lv)) n++;
+    }
   }
   /* 天玑：把 boost 目标改成最低频档。表读不到就不写，不猜索引。 */
   if (!access(MTK_BOOST_NODE, F_OK)) {
@@ -3830,8 +3854,7 @@ static void boost_off_apply(void) {
       if (!write_journaled(NODES_JOURNAL, MTK_BOOST_NODE, idx)) n++;
     }
   }
-  kgsl_idle_trim();
-  kgsl_pwr_extras();
+  /* Scene 语义：不关 boost 源、不改调速器，只压上限 */
   if (n) log("GPU Boost 已关闭（%d 个节点）", n);
 }
 
@@ -3840,6 +3863,10 @@ static void boost_off_apply(void) {
 static void boost_off_restore(void) {
   for (size_t i = 0; i < sizeof g_boost_nodes / sizeof *g_boost_nodes; i++)
     boost_restore_path(g_boost_nodes[i]);
+  boost_restore_path("/sys/class/kgsl/kgsl-3d0/devfreq/mod_percent");
+  boost_restore_path("/sys/class/kgsl/kgsl-3d0/gmu/min_pwrlevel");
+  boost_restore_path("/sys/class/kgsl/kgsl-3d0/gmu/max_pwrlevel");
+  boost_restore_path("/sys/class/kgsl/kgsl-3d0/max_pwrlevel");
   boost_restore_path(MTK_BOOST_NODE);
   boost_restore_path(KGSL_IDLE_TIMER);
   /* 调速器还原成原厂的（见 kgsl_pwr_extras 里的存盘） */
@@ -9238,6 +9265,8 @@ static void load_cfg(void) {
   cfg.grace = 30;
   cfg.gpu_pct = 36;
   cfg.gpu_min_lock = 0;
+  cfg.gpu_mod_pct = -1;
+  cfg.gmu_min_lvl = cfg.gmu_max_lvl = -1;
   cfg.gpu_boost_off = 0;   /* KTU 对齐：默认允许 GPU Boost */
   cfg.bg_light = 0;        /* KTU 对齐：默认不收后台分组 */
   cfg.big_min = 0;
@@ -9507,6 +9536,9 @@ static void load_cfg(void) {
     cfg.gpu_pct = clampi(atoi(v), 1, 100, 45);
   /* GPU 下限锁定和 Boost 源中和已合并成一个开关。旧配置里可能只有 */
   int gbo_seen = 0, gml_seen = 0, gbo_val = 1, gml_val = 1;
+  if (cfg_get("GPU_MOD_PCT", v) == 0) cfg.gpu_mod_pct = clampi(atoi(v), -1, 100, -1);
+  if (cfg_get("GMU_MIN_PWRLVL", v) == 0) cfg.gmu_min_lvl = clampi(atoi(v), -1, 64, -1);
+  if (cfg_get("GMU_MAX_PWRLVL", v) == 0) cfg.gmu_max_lvl = clampi(atoi(v), -1, 64, -1);
   if (cfg_get("GPU_BOOST_OFF", v) == 0) {
     gbo_seen = 1;
     gbo_val = (!strcmp(v, "0") || !strcasecmp(v, "false")) ? 0 : 1;

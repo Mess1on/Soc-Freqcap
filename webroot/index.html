@@ -2205,7 +2205,7 @@ function ktLoadClusters() {
 
 function ktRerender() {
   /* 整页重建：renderKernelTune 只往 body 里追加，不清空会叠出两份 */
-  if (route.tab === 'adv') renderAdvGroup('ktune');
+  if (route.tab === 'adv' && route.adv) renderAdvGroup(route.adv);
 }
 
 function ktInput(cardEl, label, key, val, unit, desc) {
@@ -2331,6 +2331,15 @@ function renderCapStrategy(body) {
 
   cfgSection(body, '核心控制');
   var c3 = cfgCard(body);
+  ktInput(c3, 'GPU mod_percent', 'GPU_MOD_PCT',
+    store.conf.GPU_MOD_PCT != null ? store.conf.GPU_MOD_PCT : '-1', '',
+    '-1 = 不写；0–100 写入 devfreq/mod_percent');
+  ktInput(c3, 'gmu 最低档位', 'GMU_MIN_PWRLVL',
+    store.conf.GMU_MIN_PWRLVL != null ? store.conf.GMU_MIN_PWRLVL : '-1', '',
+    '-1 = 不写；节点不存在则跳过');
+  ktInput(c3, 'gmu 最高档位', 'GMU_MAX_PWRLVL',
+    store.conf.GMU_MAX_PWRLVL != null ? store.conf.GMU_MAX_PWRLVL : '-1', '',
+    '-1 = 不写；节点不存在则跳过');
   cfgSwitch(c3, 'GPU Boost', 'GPU_BOOST_OFF', {
     get: function (c) { return c.GPU_BOOST_OFF !== '1'; },
     patch: function (on) { return { GPU_BOOST_OFF: on ? 0 : 1 }; }
