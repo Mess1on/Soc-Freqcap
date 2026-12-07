@@ -2158,13 +2158,6 @@ function renderCapStrategy(body) {
 }
 
 function renderGlobalSettings(body) {
-  cfgSection(body, '辅助调速器');
-  var g1 = cfgCard(body);
-  cfgSwitch(g1, '辅助调速器', 'LIMITER', 0, '按需求频率 + 固定余量接管上限', true);
-  cfgSwitch(g1, '在 APP 中启用', 'LIMITER_APPS', 0, '亮屏常态生效', true);
-  cfgSwitch(g1, '在游戏中启用', 'LIMITER_GAMES', 0, '游戏前台也由辅助调速器接管上限', true);
-  cfgSlider(g1, '采样方式', 'LIMITER_SAMPLE', 1, 3, 3, '', '1 stat / 2 schedstat / 3 perf', true);
-
   cfgSection(body, '低电与夜间');
   var g3 = cfgCard(body);
   cfgSwitch(g3, '低电自动省电', 'AUTO_BATT', 1, '电量低于阈值时自动省电', true);
@@ -3410,8 +3403,8 @@ function seedDemo() {
     FSM_TEMP_OUT: '65', FSM_PSI_MOD: '20', FSM_PSI_HI: '60', FSM_UP_S: '2',
     FSM_DOWN_S: '6', FSM_DWELL_GAME_S: '8', FSM_LEARN: '1', TH_HIGH: '72',
     TH_LOW: '60', TH_STEP: '5', PSI_ADAPT: '0',
-    CHG_PCT: '100', BATT_LOW: '15', BATT_LOW_CUT: '30', LIMITER: '0',
-    LIMITER_APPS: '0', LIMITER_GAMES: '0', LIMITER_SAMPLE: '3', BIG_MIN: '0',
+    CHG_PCT: '100', BATT_LOW: '15', BATT_LOW_CUT: '30',
+    BIG_MIN: '0',
     BIG_OFFLINE: '0', CPU_MIN_LOCK: '0', GPU_BOOST_OFF: '0', WIFI_PS: 'auto',
     SOFF_INTERVAL: '30', IDLE_INTERVAL: '60', QUIET_NIGHT: '1', QUIET_NIGHT_S: '60',
     GAME_DND: '0', CAMERA_HOLD: '1', GAME_CPUSET_FIX: '0', APP_PROFILE: '1',
