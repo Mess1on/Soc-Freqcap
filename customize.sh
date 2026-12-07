@@ -423,10 +423,32 @@ if [ "$_FRESH_CONF" = 1 ]; then
 fi
 
 # 刷入即强制覆盖这几项（换版本/重刷都回到作者的默认）
+_sav_from_adapt() {
+  _big=45; _lit=51; _gpu=36
+  _f=""
+  _s=$(getprop ro.soc.model 2>/dev/null | tr 'a-z' 'A-Z')
+  [ -z "$_s" ] && _s=$(getprop ro.board.platform 2>/dev/null | tr 'a-z' 'A-Z')
+  for _a in "$MODPATH"/adapt/*.conf; do
+    [ -f "$_a" ] || continue
+    _m=$(sed -n 's/^#match soc=//p' "$_a" | head -1)
+    case " $_m " in *" $_s "*) _f="$_a"; break;; esac
+  done
+  [ -n "$_f" ] || return 0
+  _v=$(sed -n 's/^preset_sav_big=//p' "$_f" | head -1)
+  [ -n "$_v" ] && _big=$_v
+  _v=$(sed -n 's/^preset_sav_little=//p' "$_f" | head -1)
+  [ -n "$_v" ] && _lit=$_v
+  _v=$(sed -n 's/^preset_sav_gpu=//p' "$_f" | head -1)
+  [ -n "$_v" ] && _gpu=$_v
+  ui_print "  省电默认（$_s）：大核 ${_big}% / 小核 ${_lit}% / GPU ${_gpu}%"
+}
+
 _force_new_defaults() {
   _c="$DATA/socfreq.conf"
   [ -f "$_c" ] || return 0
-  for _kv in CPU_PCT_BIG=45 CPU_PCT_LITTLE=51 GPU_PCT=36 \
+  _big=45; _lit=51; _gpu=36
+  _sav_from_adapt
+  for _kv in CPU_PCT_BIG=$_big CPU_PCT_LITTLE=$_lit GPU_PCT=$_gpu \
              KERNEL_TUNE=2 LIMITER_SAMPLE=3 CAMERA_HOLD_PCT=100; do
     _k=${_kv%%=*}; _v=${_kv#*=}
     if grep -q "^$_k=" "$_c"; then
