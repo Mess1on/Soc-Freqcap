@@ -399,6 +399,13 @@ main{ padding:0 16px calc(var(--tabbar-h) + var(--safe-b) + 32px); }
 .advrow .slider{ width:120px; }
 
 /* ── 底部导航（玻璃） ───────────────────────────────────── */
+.homelog{
+  margin:0; max-height:230px; overflow:auto; white-space:pre-wrap; word-break:break-all;
+  font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:11px; line-height:1.55;
+  color:var(--text-2);
+}
+.homelog::-webkit-scrollbar{ width:0 }
+
 .tabbar{
   position:fixed; z-index:40; left:12px; right:12px;
   bottom:calc(10px + var(--safe-b));
@@ -835,6 +842,11 @@ window.addEventListener('error', function (e) {
 
     <div class="secttl">当前策略</div>
     <div class="card list" id="policyList"></div>
+
+    <div class="secttl">日志</div>
+    <div class="card" id="homeLogCard">
+      <pre id="homeLog" class="homelog">读取中…</pre>
+    </div>
 
     <div class="notice" id="notice" hidden></div>
   </section>
@@ -1436,11 +1448,13 @@ function openSheet(title, bodyNode, actions) {
 function showTextPanel(title, text, actions) {
   var h = Math.round(vpHeight() * 0.52);
   var box = document.createElement('div');
+  box.id = 'textPanelBody';
   box.textContent = text || '（空）';
   box.style.cssText = 'height:' + h + 'px;overflow:auto;white-space:pre-wrap;word-break:break-all;' +
     'font-family:ui-monospace,monospace;font-size:12px;line-height:1.65;' +
     'background:#f7f7f9;color:#111;border-radius:12px;padding:12px;box-sizing:border-box';
   openSheet(title, box, actions || [{ label: '关闭' }]);
+  return box;
 }
 
 function closeSheet() {
@@ -2158,6 +2172,13 @@ function renderCapStrategy(body) {
 }
 
 function renderGlobalSettings(body) {
+  cfgSection(body, '辅助调速器');
+  var g1 = cfgCard(body);
+  cfgSwitch(g1, '辅助调速器', 'LIMITER', 0, '按需求频率 + 固定余量接管上限', true);
+  cfgSwitch(g1, '在 APP 中启用', 'LIMITER_APPS', 0, '亮屏常态生效', true);
+  cfgSwitch(g1, '在游戏中启用', 'LIMITER_GAMES', 0, '游戏前台也由辅助调速器接管上限', true);
+  cfgSlider(g1, '采样方式', 'LIMITER_SAMPLE', 1, 3, 3, '', '1 stat / 2 schedstat / 3 perf', true);
+
   cfgSection(body, '低电与夜间');
   var g3 = cfgCard(body);
   cfgSwitch(g3, '低电自动省电', 'AUTO_BATT', 1, '电量低于阈值时自动省电', true);
@@ -2250,6 +2271,20 @@ function renderSmartStrategyRefresh() {
 }
 
 var lastPolicySig = '';
+var lastHomeLog = '';
+function renderHomeLog() {
+  var pre = $('#homeLog');
+  if (!pre) return;
+  api('log', 40).then(function (t) {
+    var txt = String(t || '').trim() || '（暂无日志）';
+    if (txt === lastHomeLog) return;
+    lastHomeLog = txt;
+    var nearBottom = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 40;
+    pre.textContent = txt;
+    if (nearBottom) pre.scrollTop = pre.scrollHeight;
+  }).catch(function (e) { pre.textContent = humanize(e); });
+}
+
 function renderPolicy() {
   var box = $('#policyList');
   if (!box) return;
@@ -2956,13 +2991,16 @@ window.addEventListener('popstate', function (e) {
 
 /* ── 日志 / 导出 / 导入 / 维护 ──────────────────────────── */
 function showLogs() {
-  var box = document.createElement('div');
-  box.textContent = '读取中…';
-  box.style.cssText = 'height:' + Math.round(vpHeight() * 0.56) + 'px;overflow:auto;' +
-    'white-space:pre-wrap;word-break:break-all;font-family:ui-monospace,monospace;font-size:11.5px;' +
-    'line-height:1.6;background:#f7f7f9;color:#111;border-radius:12px;padding:12px;box-sizing:border-box';
-  openSheet('诊断日志', box, [{ label: '关闭' }]);
-  api('logs', 'all', 200).then(function (t) {
+  var box = showTextPanel('诊断日志', '读取中…', [
+    { label: '刷新', cls: 'primary', keep: true, run: function () { loadLogInto(box); } },
+    { label: '关闭' }
+  ]);
+  loadLogInto(box);
+}
+
+function loadLogInto(box) {
+  if (!box) return;
+  api('logs', 'all', 300).then(function (t) {
     box.textContent = t || '（没有日志）';
     box.scrollTop = box.scrollHeight;
   }).catch(function (e) { box.textContent = humanize(e); });
@@ -3180,6 +3218,7 @@ function pollStatus() {
     renderPolicy();
     renderDevice();
     if (route.tab === 'monitor') renderMonitor();
+    if (route.tab === 'home') renderHomeLog();
   }).catch(function () {}).then(function () { pollBusy = false; });
 }
 
@@ -3212,6 +3251,7 @@ function renderAll() {
   renderScene();
   renderStrength();
   renderPolicy();
+  if (route.tab === 'home') renderHomeLog();
   renderFuncGrid();
   renderDevice();
   if (route.tab === 'apps') renderApps();
@@ -3403,8 +3443,8 @@ function seedDemo() {
     FSM_TEMP_OUT: '65', FSM_PSI_MOD: '20', FSM_PSI_HI: '60', FSM_UP_S: '2',
     FSM_DOWN_S: '6', FSM_DWELL_GAME_S: '8', FSM_LEARN: '1', TH_HIGH: '72',
     TH_LOW: '60', TH_STEP: '5', PSI_ADAPT: '0',
-    CHG_PCT: '100', BATT_LOW: '15', BATT_LOW_CUT: '30',
-    BIG_MIN: '0',
+    CHG_PCT: '100', BATT_LOW: '15', BATT_LOW_CUT: '30', LIMITER: '0',
+    LIMITER_APPS: '0', LIMITER_GAMES: '0', LIMITER_SAMPLE: '3', BIG_MIN: '0',
     BIG_OFFLINE: '0', CPU_MIN_LOCK: '0', GPU_BOOST_OFF: '0', WIFI_PS: 'auto',
     SOFF_INTERVAL: '30', IDLE_INTERVAL: '60', QUIET_NIGHT: '1', QUIET_NIGHT_S: '60',
     GAME_DND: '0', CAMERA_HOLD: '1', GAME_CPUSET_FIX: '0', APP_PROFILE: '1',
