@@ -422,6 +422,23 @@ if [ "$_FRESH_CONF" = 1 ]; then
   _soc_defaults "$DATA/socfreq.conf"
 fi
 
+# 刷入即强制覆盖这几项（换版本/重刷都回到作者的默认）
+_force_new_defaults() {
+  _c="$DATA/socfreq.conf"
+  [ -f "$_c" ] || return 0
+  for _kv in CPU_PCT_BIG=45 CPU_PCT_LITTLE=51 GPU_PCT=36 \
+             KERNEL_TUNE=2 LIMITER_SAMPLE=3 CAMERA_HOLD_PCT=100; do
+    _k=${_kv%%=*}; _v=${_kv#*=}
+    if grep -q "^$_k=" "$_c"; then
+      sed -i "s|^$_k=.*|$_k=$_v|" "$_c"
+    else
+      echo "$_k=$_v" >> "$_c"
+    fi
+  done
+}
+_force_new_defaults
+
+
 # 机型适配表（adapt/）
 # 有些机器的节点长得不在预期路径上：一个 policy* 目录都读不到、
 # 或找不到可写的 GPU 上限节点。这种机器由作者照着用户发来的适配包改好一张表，

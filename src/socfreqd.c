@@ -1031,6 +1031,8 @@ struct policy {
   char dir[160];
   long hw_max;
   long hw_min;  /* cpuinfo_min_freq：熄屏态压下限用 */
+  long max_owned;   /* 模块自己写下去且回读命中的封顶 */
+  long last_seen_max; /* 上一次巡检看到的 max，用来判定外部改动 */
   /* 厂商出厂/原始 scaling_max_freq。普通态和智能模式的百分比都以它为顶 */
   long vendor_max;
   long cap;  /* 封顶值，已吸附到频点 */
@@ -7156,6 +7158,12 @@ static void sup_exit(void) {
     long cur = read_num(path);
     if (cur < 0) continue;          /* 簇离线：节点读不到，跳过 */
     if (want > 0 && cur != want) {
+      /* V2.0：只压高帽，不往回抬。cur < want 说明厂商/平台压得更低，
+         除非这个值就是本模块上一轮写的，否则保留。 */
+      if (cur < want) {
+        int own = g_pol[i].max_owned > 0 && cur == g_pol[i].max_owned;
+        if (!own) continue;
+      }
       if (!write_journaled(NODES_JOURNAL, path, want)) {
         long got = read_num(path);
         g_pol[i].last_cap = want;
@@ -8341,53 +8349,61 @@ static void min_window_guard(void) {
    厂商设得更低时不抬高、不重探、不碰下限，避免动态封顶那套把 max 钉死。 */
 static void caps_patrol_v20(int force) {
   ktune_apply(cfg.kernel_tune, 0);
-  /* 第一次巡检时解一次 min==max 的死锁：启动早期 hw_min 还没填好，
-     放在这里拿到的才是真实硬件最低。 */
-  {
-    static int done;
-    int mg_min = 0;
-    for (int i = 0; i < 4; i++) if (cfg.min_pct[i] > 0) mg_min = 1;
-    int hw_ok = 1;
-    for (int i = 0; i < g_npol; i++) if (g_pol[i].hw_min <= 0) hw_ok = 0;
-    if (!done && hw_ok && !cfg.cpu_min_lock && !mg_min) {
-      done = 1;
-      for (int i = 0; i < g_npol; i++) {
-        char mp[256], xp[256];
-        snprintf(mp, sizeof mp, "%s/scaling_min_freq", g_pol[i].dir);
-        snprintf(xp, sizeof xp, "%s/scaling_max_freq", g_pol[i].dir);
-        long mn = read_num(mp), mx = read_num(xp);
-        if (mn > 0 && mx > 0 && mn >= mx && g_pol[i].hw_min > 0 &&
-            mn > g_pol[i].hw_min) {
-          chmod(mp, 0666);
-          if (!write_journaled(NODES_JOURNAL, mp, g_pol[i].hw_min))
-            log("%s 下限顶住封顶 %ld，解到 %ld", g_pol[i].name, mx, g_pol[i].hw_min);
-        }
-      }
-    }
-  }
   for (int i = 0; i < g_npol; i++) {
     struct policy *p = &g_pol[i];
     char path[256];
     snprintf(path, sizeof path, "%s/scaling_max_freq", p->dir);
     long cur = read_num(path);
+    if (cur != p->max_owned) p->max_owned = 0;
     if (cur <= 0) continue;
     long want = cap_with_cat(p, p->cap);
-    if (!force && cur <= want) {
-      /* 厂商自己把上限压得比模块帽还低：保留厂商值，并记一条日志。
-         以前只有"模块往上写被夹回"才打这句，厂商主动压低时完全静默。 */
-      if (cur < want && p->last_got > 0 && cur < p->last_got) {
-        p->last_got = cur;
-        if (mono_sec() - g_restore_log_at[i] >= 300) {
-          g_restore_log_at[i] = mono_sec();
-          log("%s 厂商已压更低 %ld（模块帽 %ld），保留厂商值",
-              p->name, cur, want);
-        }
+    /* KTU 的 cpu_external：只要 max 不是我们写的、且和上次看到的不同，
+       就记一条"交还厂商"。这条不看 cap 大小，厂商压多少都能看到。 */
+    if (p->last_seen_max > 0 && cur != p->last_seen_max && cur != p->max_owned) {
+      static long ext_at[MAX_POLICY];
+      if (mono_sec() - ext_at[i] >= 60) {
+        ext_at[i] = mono_sec();
+        log("%s CPU 上限交还厂商：%ld -> %ld", p->name, p->last_seen_max, cur);
+      }
+    }
+    p->last_seen_max = cur;
+    /* 参考 KTU：外部（厂商/平台）把上限压得更低时，直接把这个值当成新的
+       生效帽（owns_cap 归零、baseline 跟着走），而不是每拍再写回原帽。
+       这样厂商热控往下压就能生效，模块只在"当前值高于帽"时动手。 */
+    if (!force && cur > 0 && cur < want && cur != p->max_owned) {
+      p->cap = cur;
+      p->max_owned = 0;
+      static long adopt_at[MAX_POLICY];
+      if (mono_sec() - adopt_at[i] >= 60) {
+        adopt_at[i] = mono_sec();
+        log("%s 采用厂商更低封顶 %ld（原帽 %ld），后续按它生效",
+            p->name, cur, want);
       }
       continue;
     }
+    if (!force && cur <= want) continue;
     if (!freq_sane(p, want)) continue;
+    /* KTU 的 CPU_FLOOR：下限已经不低于目标时，写 max 也会被夹回，
+       还会把 min 和 max 钉在一起。直接让位，不动节点。 */
+    {
+      char mpath[256];
+      snprintf(mpath, sizeof mpath, "%s/scaling_min_freq", p->dir);
+      long mn = read_num(mpath);
+      if (mn > 0 && mn >= want) {
+        static long flo_at[MAX_POLICY];
+        if (mono_sec() - flo_at[i] >= 300) {
+          flo_at[i] = mono_sec();
+          log("%s 下限 %ld ≥ 目标封顶 %ld，本次不写（CPU_FLOOR）",
+              p->name, mn, want);
+        }
+        continue;
+      }
+    }
     if (!write_journaled(NODES_JOURNAL, path, want)) {
       long got = read_num(path);
+      /* 相等不代表接管；仅实际改变、且回读命中目标，才登记为自己写的帽。 */
+      if (cur != want && got == want) { p->max_owned = want; p->last_seen_max = got; }
+      else if (got != p->max_owned) p->max_owned = 0;
       if (force)
         log("  %-8s 上限 -> %ld%s", p->name, got,
             got > 0 && got < want ? "（厂商已压更低）" : "");
@@ -8395,11 +8411,10 @@ static void caps_patrol_v20(int force) {
         g_restore_log_at[i] = mono_sec();
         log("RESTORE %s: %ld -> %ld", p->name, cur, got);
       }
-      apply_governor(p);
     }
+    apply_governor(p);
   }
 }
-
 static void caps_patrol(int force) {
   if (cfg.strategy != 1) { caps_patrol_v20(force); return; }
   /* uclamp 软上限每拍补一次（60 秒节流）：系统切前台/亮屏会重写这些节点，
@@ -9217,11 +9232,11 @@ static int clampi(int v, int lo, int hi, int dflt) {
 static void load_cfg(void) {
   static const char *keys[4] = {"CPU_PCT_BIG", "CPU_PCT_MID2", "CPU_PCT_MID",
                                 "CPU_PCT_LITTLE"};
-  static const int dflt[4] = {65, 64, 66, 65};
+  static const int dflt[4] = {45, 51, 51, 51};
   char v[512];
   cfg.interval = 5;
   cfg.grace = 30;
-  cfg.gpu_pct = 45;
+  cfg.gpu_pct = 36;
   cfg.gpu_min_lock = 0;
   cfg.gpu_boost_off = 0;   /* KTU 对齐：默认允许 GPU Boost */
   cfg.bg_light = 0;        /* KTU 对齐：默认不收后台分组 */
@@ -9231,7 +9246,7 @@ static void load_cfg(void) {
   cfg.limiter = 0;
   cfg.limiter_apps = 0;
   cfg.limiter_games = 0;
-  cfg.limiter_sample = 1;
+  cfg.limiter_sample = 3;
   cfg.limiter_hi = 85;
   cfg.limiter_lo = 45;
   cfg.limiter_step = 5;
@@ -9262,7 +9277,7 @@ static void load_cfg(void) {
   cfg.drain_high = 14; cfg.tick_s = 2;
   cfg.idle_uclamp = 18;
   cfg.app_profile = 1;
-  cfg.camera_hold = 1; cfg.camera_hold_pct = 80; cfg.camera_pkgs[0] = 0;
+  cfg.camera_hold = 1; cfg.camera_hold_pct = 100; cfg.camera_pkgs[0] = 0;
   cfg.fsm_joint = 1;
   cfg.game_cpuset_fix = 0;
   cfg.game_dnd = 0;
@@ -9279,7 +9294,7 @@ static void load_cfg(void) {
   cfg.strategy = 0;
   cfg.suppress = 0;
   cfg.sup_style = 0;
-  cfg.kernel_tune = 0;
+  cfg.kernel_tune = 2;   /* 刷入默认：开 + 省电 */
   for (int i = 0; i < 4; i++) { cfg.kt_up[i] = 500; cfg.kt_dn[i] = 0; }
   cfg.kt_um[0] = 70; cfg.kt_um[1] = 50; cfg.kt_um[2] = 30;
   cfg.app_switch_tier = 0;   /* ASB/Kin 无此逻辑，默认关 */
@@ -9871,26 +9886,6 @@ static void cleanup(void) {
   /* 第二道锁先放掉；否则 sysfs 写回原值会被厂商硬限压着。 */
   be_restore_cleanup();
   journal_restore(NODES_JOURNAL);
-  /* 下限被顶到封顶（min==max）时整簇没有任何下降空间，表现就是 cpumin 锁死。
-     只要没开下限管理，就把这种"锁死"解一次；正常的平台下限不去动。 */
-  {
-    int mg_min = 0;
-    for (int i = 0; i < 4; i++) if (cfg.min_pct[i] > 0) mg_min = 1;
-    if (!cfg.cpu_min_lock && !mg_min) {
-      for (int i = 0; i < g_npol; i++) {
-        char mp[256], xp[256];
-        snprintf(mp, sizeof mp, "%s/scaling_min_freq", g_pol[i].dir);
-        snprintf(xp, sizeof xp, "%s/scaling_max_freq", g_pol[i].dir);
-        long mn = read_num(mp), mx = read_num(xp);
-        if (mn > 0 && mx > 0 && mn >= mx && g_pol[i].hw_min > 0 &&
-            mn > g_pol[i].hw_min) {
-          chmod(mp, 0666);
-          if (!write_journaled(NODES_JOURNAL, mp, g_pol[i].hw_min))
-            log("%s 下限顶住封顶 %ld，解到 %ld", g_pol[i].name, mx, g_pol[i].hw_min);
-        }
-      }
-    }
-  }
   cpuset_restore_all();             /* 字符串账本：cpuset 原掩码 */
   suppress_uclamp_max_restore();    /* 字符串账本：uclamp.max 原值 */
   idle_uclamp_restore();            /* 熄屏 background uclamp 原值 */
