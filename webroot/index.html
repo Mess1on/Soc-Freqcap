@@ -1134,7 +1134,9 @@ function rawExec(cmd) {
 function findRoot() {
   if (IS_APP) {
     var installed = nativeBridge.moduleRoot ? nativeBridge.moduleRoot() : '';
-    return ROOTS.indexOf(installed) >= 0 ? Promise.resolve(installed) : Promise.reject(new Error('E/NO_MODULE'));
+    if (ROOTS.indexOf(installed) >= 0) return Promise.resolve(installed);
+    /* 模块装在别的路径（或 native 还没连上）时别直接报错，先按默认路径试 */
+    return Promise.resolve(installed || ROOTS[0]);
   }
   if (apiRoot) return Promise.resolve(apiRoot);
   if (rootProbe) return rootProbe;
@@ -1144,16 +1146,24 @@ function findRoot() {
     return 'if sh ' + q(r + '/webroot/api.sh') +
       ' status 2>/dev/null | grep -q "^ver="; then printf "%s\\n" ' + q(r) + '; exit 0; fi';
   }).join('; ') + '; exit 0';
+  /* 逐个根目录直接跑 status，只看 stdout：不同管理器对 errno 的处理差别很大
+     （KernelSU 有时把管道里最后一个命令的退出码当 errno，返回 1 但其实有输出），
+     所以"能拿到 ver=" 就认，不纠结 errno。 */
+  function tryRoot(i) {
+    if (i >= ROOTS.length) return Promise.reject(new Error('E/NO_MODULE'));
+    return rawExec('sh ' + q(ROOTS[i] + '/webroot/api.sh') + ' status').then(function (r2) {
+      var o = String((r2 && r2.stdout) || '');
+      if (o.indexOf('ver=') >= 0) { apiRoot = ROOTS[i]; return ROOTS[i]; }
+      return tryRoot(i + 1);
+    });
+  }
   rootProbe = rawExec(probe).then(function (r) {
     rootProbe = null;
-    if (r && r.errno != null && Number(r.errno) !== 0)
-      throw new Error(String(r.stderr || '').trim() || ('查找模块失败 errno=' + (r && r.errno)));
     var line = String(r.stdout || '').split('\n').map(function (x) { return x.trim(); })
       .filter(function (x) { return ROOTS.indexOf(x) >= 0; })[0];
-    if (!line) throw new Error('E/NO_MODULE');
-    apiRoot = line;
-    return line;
-  });
+    if (line) { apiRoot = line; return line; }
+    return tryRoot(0);
+  }).catch(function (e) { rootProbe = null; return tryRoot(0); });
   return rootProbe;
 }
 
