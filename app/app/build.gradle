@@ -7,7 +7,7 @@ plugins {
 def moduleDir = project.findProperty('moduleDir')
         ? project.file(project.property('moduleDir')) : project.rootDir.parentFile
 def webUiDir = new File(moduleDir, 'webroot')
-def webUiAssets = ['index.html', 'icon.png', 'reward-wechat.jpg', 'reward-alipay.png']
+def webUiAssets = ['index.html', 'icon.png', 'reward-wechat.webp', 'reward-alipay.webp']
 def webUiOutput = layout.buildDirectory.dir('generated/webUiAssets')
 
 def verifyWebUiSource = tasks.register('verifyWebUiSource') {

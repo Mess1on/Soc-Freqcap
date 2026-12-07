@@ -1824,7 +1824,8 @@ function renderFuncGrid() {
       ['smart', 'tune2', '智能设置', '开关、学习、温度控制']
     ]},
     { title: '限频模式', items: [
-      ['capstrategy', 'wrench', '限频策略', '强度、GPU Boost、熄屏、核心控制']
+      ['capstrategy', 'wrench', '限频策略', '强度、GPU Boost、熄屏、核心控制'],
+      ['ktune', 'tune2', '内核参数调优', '调速器限速、uclamp 上限']
     ]},
     { title: '其他', items: [
       ['apps', 'apps', '应用策略', '场景、名单'],
@@ -1872,6 +1873,7 @@ var FUNC_ICONS = {
 
 var ADV_ENTRIES = [
   { id: 'capstrategy', label: '限频策略', hint: '强度、游戏、熄屏、核心控制' },
+  { id: 'ktune', label: '内核参数调优', hint: '调速器限速、uclamp 上限' },
   { id: 'global', label: '全局配置', hint: '游戏/后台、低电、夜间、温度、系统优化' },
   { id: 'smart', label: '智能设置', hint: '自动模式、学习、温度、低电' },
   { id: 'fsm', label: '智能策略', hint: '门限、驻留、切换' },
@@ -2160,6 +2162,149 @@ function renderSmartSettings(body) {
 
 /* ── 工具页：导出 / 导入 / 恢复默认 / 日志 ──
    全部走 openAdv 的二级页，不再用底部弹层（那套在 WebView 里渲染不出来）。 */
+
+var ktClusters = null;
+
+function ktLoadClusters() {
+  if (ktClusters) return Promise.resolve(ktClusters);
+  return api('cores').then(function (t) {
+    var pol = {}, lines = String(t || '').split('\n');
+    lines.forEach(function (line) {
+      var m = /^core(pol|hz)_(\d+)=(\d+)/.exec(line.trim());
+      if (!m) return;
+      var idx = Number(m[2]), val = Number(m[3]);
+      if (m[1] === 'pol') pol[val] = pol[val] || { id: val, max: 0 };
+      else {
+        /* corehz_<核心>=频率，需要知道它属于哪个 policy */
+      }
+      if (m[1] === 'pol') pol[val].seen = 1;
+    });
+    /* 再扫一遍：把每个核心的频率归到它的 policy 上 */
+    var owners = {};
+    lines.forEach(function (line) {
+      var m = /^corepol_(\d+)=(\d+)/.exec(line.trim());
+      if (m) owners[Number(m[1])] = Number(m[2]);
+    });
+    lines.forEach(function (line) {
+      var m = /^corehz_(\d+)=(\d+)/.exec(line.trim());
+      if (!m) return;
+      var p = owners[Number(m[1])];
+      if (p === undefined) return;
+      pol[p] = pol[p] || { id: p, max: 0 };
+      pol[p].max = Math.max(pol[p].max, Number(m[2]));
+    });
+    var list = Object.keys(pol).map(function (k) { return pol[k]; });
+    list.sort(function (a, b) { return b.max - a.max; });
+    var names = list.length >= 4 ? ['超大核', '大核', '中核', '小核']
+              : list.length === 3 ? ['超大核', '大核', '小核']
+              : list.length === 2 ? ['超大核', '小核'] : ['核心'];
+    ktClusters = list.map(function (x, i) { return { name: names[i] || ('簇' + i), rank: i }; });
+    return ktClusters;
+  }).catch(function () { ktClusters = []; return ktClusters; });
+}
+
+function ktRerender() {
+  /* 整页重建：renderKernelTune 只往 body 里追加，不清空会叠出两份 */
+  if (route.tab === 'adv') renderAdvGroup('ktune');
+}
+
+function ktInput(cardEl, label, key, val, unit, desc) {
+  var row = el('div', 'row');
+  var l = el('div', 'lbl');
+  l.appendChild(el('b', null, label));
+  if (desc) l.appendChild(el('span', null, desc));
+  row.appendChild(l);
+  var inp = document.createElement('input');
+  inp.type = 'number';
+  inp.value = val;
+  inp.style.cssText = 'width:96px;height:38px;text-align:right;padding:0 10px;border-radius:10px;' +
+    'border:1px solid var(--line);background:var(--surface-2);color:var(--text);font-size:14px';
+  inp.onchange = function () {
+    setK(key, String(inp.value || 0)).then(ktRerender).catch(function (e) {
+      toast(humanize(e), { bad: true });
+    });
+  };
+  row.appendChild(inp);
+  if (unit) {
+    var u = el('span', null, unit);
+    u.style.cssText = 'margin-left:6px;color:var(--text-3);font-size:12px';
+    row.appendChild(u);
+  }
+  cardEl.appendChild(row);
+}
+
+function renderKernelTune(body) {
+  var cur = store.conf.KERNEL_TUNE || '0';
+  var on = cur !== '0';
+
+  cfgSection(body, '内核参数动态调优');
+  var card = el('div', 'card');
+  card.appendChild(el('p', 'seghint',
+    '只调两样：调速器升/降频限速、uclamp.max。关闭即还原成模块写入前的值。'));
+
+  var sw = makeSwitch(on, function (v) {
+    setK('KERNEL_TUNE', v ? '2' : '0').then(ktRerender).catch(function (e) {
+      toast(humanize(e), { bad: true });
+    });
+  }, false, '内核参数动态调优');
+  var swRow = makeRow('内核参数动态调优',
+    '调速器限速与 uclamp 上限；关闭即还原', sw);
+  card.appendChild(swRow);
+
+
+  if (on) {
+    var seg = el('div', 'seg');
+    seg.setAttribute('role', 'tablist');
+    seg.style.marginTop = '12px';
+    [['1', '均衡'], ['2', '省电'], ['3', '自定义']].forEach(function (it) {
+      var b = el('button', null, it[1]);
+      b.type = 'button';
+      b.setAttribute('role', 'tab');
+      if (cur === it[0]) b.classList.add('on');
+      b.onclick = function () {
+        setK('KERNEL_TUNE', it[0]).then(ktRerender).catch(function (e) {
+          toast(humanize(e), { bad: true });
+        });
+      };
+      seg.appendChild(b);
+    });
+    card.appendChild(seg);
+  }
+  body.appendChild(card);
+
+  if (cur === '3') {
+    ktLoadClusters().then(function (cls) {
+      cfgSection(body, '调速器限速（µs）');
+      var g = cfgCard(body);
+      (cls || []).forEach(function (c) {
+        ktInput(g, c.name + ' 升频', 'KT_UP' + c.rank,
+          store.conf['KT_UP' + c.rank] || '500', 'µs', '0 表示不限');
+        ktInput(g, c.name + ' 降频', 'KT_DN' + c.rank,
+          store.conf['KT_DN' + c.rank] || '0', 'µs', '一般留 0');
+      });
+      cfgSection(body, 'uclamp 上限（按任务组）');
+      var u = cfgCard(body);
+      ktInput(u, 'top-app', 'KT_UM0', store.conf.KT_UM0 || '70', '', '前台任务组');
+      ktInput(u, 'foreground', 'KT_UM1', store.conf.KT_UM1 || '50', '', '可见后台');
+      ktInput(u, 'dex2oat', 'KT_UM2', store.conf.KT_UM2 || '30', '', '编译任务组');
+      body.appendChild(el('p', 'seghint', 'uclamp 按任务组划分，没有"按核心簇"的节点。'));
+    });
+  }
+
+  cfgSection(body, '预设具体值');
+  var info = el('div', 'card list');
+  [['调速器限速', '均衡 500µs 全档 · 省电 超大1000 / 大1250 / 中1500 / 小1500，降频 0'],
+   ['uclamp 上限', '均衡 70/50/30 · 省电 60/40/20']
+  ].forEach(function (it) {
+    var r = el('div', 'row');
+    var l = el('div', 'lbl');
+    l.appendChild(el('b', null, it[0]));
+    l.appendChild(el('span', null, it[1]));
+    r.appendChild(l);
+    info.appendChild(r);
+  });
+  body.appendChild(info);
+}
 
 function renderCapStrategy(body) {
   var smart = store.conf.STRATEGY === 'smart';
@@ -2915,6 +3060,7 @@ function renderAdvGroup(id) {
   back.onclick = function () { go(route.advParent || 'tune', { replace: true }); };
   body.appendChild(back);
 
+  if (id === 'ktune') { renderKernelTune(body); return; }
   if (id === 'fsm') { renderSmartStrategy(body); return; }
   if (id === 'smart') { renderSmartSettings(body); return; }
   if (id === 'global') { renderGlobalSettings(body); return; }
@@ -3084,7 +3230,7 @@ function openSponsor() {
   var wrap = document.createElement('div');
   wrap.style.cssText = 'display:flex;flex-direction:column;gap:14px;align-items:center';
 
-  [['微信', 'reward-wechat.jpg'], ['支付宝', 'reward-alipay.png']].forEach(function (it) {
+  [['微信', 'reward-wechat.webp'], ['支付宝', 'reward-alipay.webp']].forEach(function (it) {
     var box = document.createElement('div');
     box.style.cssText = 'width:100%;display:flex;flex-direction:column;align-items:center;gap:6px';
     var img = document.createElement('img');
@@ -3479,7 +3625,7 @@ function seedDemo() {
     SCREEN_POLICY: 'cap', BG_LIGHT: '0', TH_CAP: '0',
     CPU_PCT_BIG: '65', CPU_PCT_MID2: '64', CPU_PCT_MID: '66', CPU_PCT_LITTLE: '65',
     CPU_MIN_PCT_BIG: '0', CPU_MIN_PCT_MID2: '0', CPU_MIN_PCT_MID: '0', CPU_MIN_PCT_LITTLE: '0',
-    GPU_PCT: '100', CAP_BACKEND: 'auto', CAP_MIN_FOLLOW: '0', CPU_FLOOR_M: '0',
+    GPU_PCT: '100', CAP_BACKEND: 'auto', CPU_FLOOR_M: '0',
     MIN_WINDOW_STEPS: '5', FSM_BOUNDS: '1', FSM_ALPHA: '0', FSM_TEMP_IN: '75',
     FSM_TEMP_OUT: '65', FSM_PSI_MOD: '20', FSM_PSI_HI: '60', FSM_UP_S: '2',
     FSM_DOWN_S: '6', FSM_DWELL_GAME_S: '8', FSM_LEARN: '1', TH_HIGH: '72',

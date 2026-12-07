@@ -124,6 +124,9 @@ struct cfg {
   int grace;           /* 游戏退出宽限秒 */
   /* 动态封顶（「Boost 与压制」页，默认关）：一个开关 = 完整压制， */
   int suppress;        /* 1 = 动态封顶（1s 快拍动态天花板） */
+  int kernel_tune;     /* 0 关 / 1 均衡 / 2 省电 / 3 自定义 */
+  int kt_up[4], kt_dn[4];   /* 调速器升/降频限速（µs），按 超大/大/中/小 四簇 */
+  int kt_um[3];             /* uclamp.max：top-app / foreground / dex2oat */
   int sup_style;       /* 0 = 均衡（地板 80%），1 = 省电（地板 70%、降档更快），
                           2 = 轻量（封顶和静置档同省电，但不碰调速器/uclamp/cpuset） */
   /* 辅助调速器（参照 Scene 的 Limiter 思路，默认关）：
@@ -208,9 +211,8 @@ struct cfg {
   /* 放电电流闸门（mA）：HEAVY 需 ≥cur_heavy，读不到 CPU% 时 ≥cur_mod 可判 MODERATE */
   int fsm_cur_heavy, fsm_cur_mod;
   /* 限频模式的"跟随下限"（Scene 式）：上限不变，下限随负载在 hardware_min~cap*N% 之间动 */
-  int cap_min_follow;
-  int cap_min_lo, cap_min_hi;          /* 负载阈值（%） */
-  int cap_min_pct_lo, cap_min_pct_hi;  /* 相对当前封顶的百分比 */
+  /* CAP_MIN_FOLLOW（跟随封顶的下限）已整体删除：它会把 min 顶到封顶，
+     min==max 后整簇没有下降空间，表现为 cpumin 锁死、厂商压不动 max。 */
   /* 智能模式会话学习：1 = 按 ASB 的会话信号漂移 alpha */
   int fsm_learn;
   int fsm_learn_rate;   /* 千分比，默认 100 = 每次只动信号的 10% */
@@ -5632,6 +5634,74 @@ static void suppress_extra_restore(void) {
   g_sup_extra_style = -1;
 }
 
+/* ── 内核参数动态调优（KERNEL_TUNE）─────────────────────────
+   只做两件事：调速器升/降频限速、uclamp.max 三层。
+   0 = 关闭（还原成模块写入前的值），1 = 均衡，2 = 省电。 */
+static const int kt_sav_up[3] = {1000, 1250, 1500};  /* BIG / MID / LITTLE */
+static const int kt_bal_up[3] = {500, 500, 500};
+static const int kt_sav_um[3] = {60, 40, 20};        /* top-app / fg / dex2oat */
+static const int kt_bal_um[3] = {70, 50, 30};
+static const char *const kt_um_path[3] = {
+    "/dev/cpuctl/top-app/cpu.uclamp.max",
+    "/dev/cpuctl/foreground/cpu.uclamp.max",
+    "/dev/cpuctl/dex2oat/cpu.uclamp.max",
+};
+
+static void ktune_apply(int style, int force) {
+  static int last = -1;
+  if (!force && style == last) return;
+  last = style;
+  if (style <= 0) {
+    for (int i = 0; i < g_npol; i++) {
+      char path[320];
+      static const char *const params[] = {"up_rate_limit_us", "down_rate_limit_us"};
+      for (size_t k = 0; k < sizeof params / sizeof *params; k++) {
+        if (gov_param_path(i, params[k], path, sizeof path)) boost_restore_path(path);
+      }
+    }
+    for (int k = 0; k < 3; k++) boost_restore_path(kt_um_path[k]);
+    return;
+  }
+  int n = 0;
+  for (int i = 0; i < g_npol; i++) {
+    char path[320];
+    /* 按政策顺序定档：最后一个（频率最高）是超大核，往前依次 大/中/小。
+       不用 gov_rate_idx——它在两簇机器上把 p0 判成中核、p6 判成小核。 */
+    int rank = g_npol - 1 - i;
+    if (rank < 0) rank = 0;
+    if (rank > 3) rank = 3;
+    static const int sav_by_rank[4] = {1000, 1250, 1500, 1500};
+    int up, dn;
+    if (style == 2) {
+      up = (g_npol == 2) ? (i == g_npol - 1 ? sav_by_rank[0] : sav_by_rank[3])
+                         : sav_by_rank[rank];
+      dn = 0;
+    }
+    else if (style == 1) { up = 500; dn = 0; }
+    else { up = cfg.kt_up[rank]; dn = cfg.kt_dn[rank]; }
+    static const char *const params[] = {"up_rate_limit_us", "down_rate_limit_us"};
+    for (size_t k = 0; k < sizeof params / sizeof *params; k++) {
+      long want = k == 0 ? up : dn;
+      if (!gov_param_path(i, params[k], path, sizeof path)) {
+        snprintf(path, sizeof path, "%s/walt/%s", g_pol[i].dir, params[k]);
+      }
+      chmod(path, 0666);
+      if (read_num(path) == want) continue;
+      if (write_num(path, want)) {
+        log("内核调优：%s %s 写入失败", g_pol[i].name, params[k]);
+      } else n++;
+    }
+  }
+  for (int k = 0; k < 3; k++) {
+    int v = (style == 2) ? kt_sav_um[k] : (style == 1 ? kt_bal_um[k] : cfg.kt_um[k]);
+    if (read_num(kt_um_path[k]) == v) continue;
+    chmod(kt_um_path[k], 0666);
+    if (write_num(kt_um_path[k], v)) log("内核调优：%s 写入失败", kt_um_path[k]);
+    else n++;
+  }
+  if (n) log("内核调优：%s（%d 个节点）", style == 2 ? "省电" : style == 1 ? "均衡" : "自定义", n);
+}
+
 static void suppress_extra_apply(void) {
   if (!suppress_on()) {
     if (g_sup_extra_level >= 0 || g_sup_extra_style >= 0) suppress_extra_restore();
@@ -7676,11 +7746,6 @@ static long g_restore_log_at[MAX_POLICY];
    负载落在 [lo, hi) 用低档百分比，≥ hi 用高档；< lo 回硬件最低。
    hi_mode 带迟滞（由 cpu_min_patrol 维护），避免在阈值上抖动。 */
 static int g_capmin_hi_mode;
-static int cap_min_pct_for_load(int load, int hi_mode) {
-  if (!cfg.cap_min_follow || load < 0) return 0;
-  if (hi_mode) return cfg.cap_min_pct_hi;
-  return load >= cfg.cap_min_lo ? cfg.cap_min_pct_lo : 0;
-}
 
 /* 平台帽退避阶梯：5 → 15 → 60 → 180 秒，封顶 3 分钟。 */
 static long vcap_backoff_sec(int fails) {
@@ -8275,6 +8340,31 @@ static void min_window_guard(void) {
 /* 固定封顶（strategy != smart）：V2.0 语义——只压高帽。
    厂商设得更低时不抬高、不重探、不碰下限，避免动态封顶那套把 max 钉死。 */
 static void caps_patrol_v20(int force) {
+  ktune_apply(cfg.kernel_tune, 0);
+  /* 第一次巡检时解一次 min==max 的死锁：启动早期 hw_min 还没填好，
+     放在这里拿到的才是真实硬件最低。 */
+  {
+    static int done;
+    int mg_min = 0;
+    for (int i = 0; i < 4; i++) if (cfg.min_pct[i] > 0) mg_min = 1;
+    int hw_ok = 1;
+    for (int i = 0; i < g_npol; i++) if (g_pol[i].hw_min <= 0) hw_ok = 0;
+    if (!done && hw_ok && !cfg.cpu_min_lock && !mg_min) {
+      done = 1;
+      for (int i = 0; i < g_npol; i++) {
+        char mp[256], xp[256];
+        snprintf(mp, sizeof mp, "%s/scaling_min_freq", g_pol[i].dir);
+        snprintf(xp, sizeof xp, "%s/scaling_max_freq", g_pol[i].dir);
+        long mn = read_num(mp), mx = read_num(xp);
+        if (mn > 0 && mx > 0 && mn >= mx && g_pol[i].hw_min > 0 &&
+            mn > g_pol[i].hw_min) {
+          chmod(mp, 0666);
+          if (!write_journaled(NODES_JOURNAL, mp, g_pol[i].hw_min))
+            log("%s 下限顶住封顶 %ld，解到 %ld", g_pol[i].name, mx, g_pol[i].hw_min);
+        }
+      }
+    }
+  }
   for (int i = 0; i < g_npol; i++) {
     struct policy *p = &g_pol[i];
     char path[256];
@@ -8836,7 +8926,7 @@ static void cpu_min_patrol_legacy(void) {
      静置档删掉之后还留着，就成了"压制期间没人管 scaling_min_freq"：
      平台把 min 抬到 1152MHz 之后没人降回来，核心被夹在 1152~1363 这窄窗里
      来回跳，看起来就是锁频空转。现在下限统一由这里管。 */
-  int follow_any = (cfg.strategy != 1 && cfg.cap_min_follow);
+  int follow_any = 0;   /* 跟随下限已删除，恒不生效 */
   static int reverted[MAX_POLICY];
   if (!cfg.cpu_min_lock && !user_any && !fsm_any && !follow_any) {
     /* 关掉下限管理后要真的把下限还回去：模块以前写过的 min 会留在 960MHz
@@ -8865,14 +8955,6 @@ static void cpu_min_patrol_legacy(void) {
   /* 重新开启下限管理：清一次"已还原"标记，下一次还可以再还原 */
   memset(reverted, 0, sizeof reverted);
   long now = mono_sec();
-  int follow_load = -1;
-  if (follow_any) {
-    follow_load = cpu_busy_pct();
-    if (follow_load >= 0) {
-      if (follow_load >= cfg.cap_min_hi) g_capmin_hi_mode = 1;
-      else if (follow_load < cfg.cap_min_lo) g_capmin_hi_mode = 0;
-    }
-  }
   /* 插拔电是平台下限的主要开关：状态一变就清零重探，别把插电时的
      夹回次数记到拔电头上（issue #1 里 21:37 那两条就是这么来的）。 */
   {
@@ -8933,20 +9015,8 @@ static void cpu_min_patrol_legacy(void) {
       }
       continue;
     }
-    long follow_target = 0;
-    /* CPU_MIN_LOCK 的字面意思就是"下限放到底"：开了它就别再让跟随下限
-       按封顶的百分比往回抬，否则低载时下限停在封顶的 45%，核心还是下不去。 */
-    if (follow_any && !cfg.cpu_min_lock && user_target <= 0 && fsm_target <= 0) {
-      int fp = cap_min_pct_for_load(follow_load, g_capmin_hi_mode);
-      follow_target = fp > 0 ? snap_freq(&g_pol[i], cap * fp / 100)
-                             : g_pol[i].hw_min;
-      /* 高载时 fp 会到 100%，min 等于 max：这一簇就彻底钉死，
-         厂商把 max 压更低也生效不了（内核 max ≥ min）。留出窗口。 */
-      long wf = window_floor(&g_pol[i], cap);
-      if (wf > 0 && follow_target > wf) follow_target = wf;
-    }
     floor_req_set(i, FLOOR_FSM, fsm_target);
-    floor_req_set(i, FLOOR_FOLLOW, follow_target);
+    floor_req_set(i, FLOOR_FOLLOW, 0);   /* 跟随下限已删除 */
     /* 仲裁：优先级 + 窗口守护，唯一写入口 */
     long target = floor_pick(&g_pol[i], i);
     {
@@ -9181,11 +9251,6 @@ static void load_cfg(void) {
   cfg.fsm_alpha = 0;
   cfg.fsm_cur_heavy = 150;
   cfg.fsm_cur_mod = 120;
-  cfg.cap_min_follow = 0;
-  cfg.cap_min_lo = 30;
-  cfg.cap_min_hi = 70;
-  cfg.cap_min_pct_lo = 45;
-  cfg.cap_min_pct_hi = 75;
   cfg.fsm_learn = 1;
   cfg.fsm_learn_rate = 100;
   cfg.probe_cadence = 1;
@@ -9214,6 +9279,9 @@ static void load_cfg(void) {
   cfg.strategy = 0;
   cfg.suppress = 0;
   cfg.sup_style = 0;
+  cfg.kernel_tune = 0;
+  for (int i = 0; i < 4; i++) { cfg.kt_up[i] = 500; cfg.kt_dn[i] = 0; }
+  cfg.kt_um[0] = 70; cfg.kt_um[1] = 50; cfg.kt_um[2] = 30;
   cfg.app_switch_tier = 0;   /* ASB/Kin 无此逻辑，默认关 */
   memset(cfg.fsm_cpu, 0, sizeof cfg.fsm_cpu);
   memset(cfg.fsm_min, 0, sizeof cfg.fsm_min);
@@ -9311,8 +9379,20 @@ static void load_cfg(void) {
     cfg.boot_full_s = clampi(atoi(v), 0, 600, 60);
   if (cfg_get("GAME_GRACE_SEC", v) == 0)
     cfg.grace = clampi(atoi(v), cfg.interval, 300, 30);
-  if (cfg_get("SUPPRESS", v) == 0)
-    cfg.suppress = (!strcmp(v, "0") || !strcasecmp(v, "false")) ? 0 : 1;
+
+  if (cfg_get("KERNEL_TUNE", v) == 0) cfg.kernel_tune = clampi(atoi(v), 0, 3, 0);
+  for (int i = 0; i < 4; i++) {
+    char k[16];
+    snprintf(k, sizeof k, "KT_UP%d", i);
+    if (cfg_get(k, v) == 0) cfg.kt_up[i] = clampi(atoi(v), 0, 20000, 500);
+    snprintf(k, sizeof k, "KT_DN%d", i);
+    if (cfg_get(k, v) == 0) cfg.kt_dn[i] = clampi(atoi(v), 0, 20000, 0);
+  }
+  for (int i = 0; i < 3; i++) {
+    char k[16];
+    snprintf(k, sizeof k, "KT_UM%d", i);
+    if (cfg_get(k, v) == 0) cfg.kt_um[i] = clampi(atoi(v), 0, 100, cfg.kt_um[i]);
+  }
   if (cfg_get("LIMITER", v) == 0)
     cfg.limiter = (!strcmp(v, "0") || !strcasecmp(v, "false")) ? 0 : 1;
   if (cfg_get("LIMITER_APPS", v) == 0)
@@ -9495,14 +9575,6 @@ static void load_cfg(void) {
   if (cfg_get("FSM_LEARN", v) == 0)
     cfg.fsm_learn = (!strcmp(v, "0") || !strcasecmp(v, "false")) ? 0 : 1;
   if (cfg_get("FSM_LEARN_RATE", v) == 0) cfg.fsm_learn_rate = clampi(atoi(v), 0, 1000, 100);
-  if (cfg_get("CAP_MIN_FOLLOW", v) == 0)
-    cfg.cap_min_follow = (!strcmp(v, "0") || !strcasecmp(v, "false")) ? 0 : 1;
-  if (cfg_get("CAP_MIN_LO", v) == 0)  cfg.cap_min_lo  = clampi(atoi(v), 0, 100, 30);
-  if (cfg_get("CAP_MIN_HI", v) == 0)  cfg.cap_min_hi  = clampi(atoi(v), 0, 100, 70);
-  if (cfg_get("CAP_MIN_PCT_LO", v) == 0) cfg.cap_min_pct_lo = clampi(atoi(v), 0, 100, 45);
-  if (cfg_get("CAP_MIN_PCT_HI", v) == 0) cfg.cap_min_pct_hi = clampi(atoi(v), 0, 100, 75);
-  if (cfg.cap_min_hi <= cfg.cap_min_lo) cfg.cap_min_hi = cfg.cap_min_lo + 5;
-  if (cfg.cap_min_hi > 100) cfg.cap_min_hi = 100;
   if (cfg_get("FSM_BOUNDS", v) == 0)
     cfg.fsm_bounds = (!strcmp(v, "0") || !strcasecmp(v, "false")) ? 0 : 1;
   if (cfg_get("FSM_ALPHA", v) == 0) cfg.fsm_alpha = clampi(atoi(v), 0, 1000, 0);
@@ -9540,7 +9612,6 @@ static void load_cfg(void) {
     cfg.min_window = clampi(atoi(v), 0, 8, 3);
 
   /* ── UI 已移除的功能：核心固定默认，不再读取 conf ── */
-  cfg.cap_min_follow = 0;            /* 跟随下限 */
   for (int i = 0; i < 4; i++) cfg.min_pct[i] = 0;   /* CPU_MIN_PCT_* */
   cfg.cap_floor_m = 0;               /* 电流地板 */
   cfg.cap_backend = CAP_BE_AUTO;     /* 封顶后端 */
@@ -9800,6 +9871,26 @@ static void cleanup(void) {
   /* 第二道锁先放掉；否则 sysfs 写回原值会被厂商硬限压着。 */
   be_restore_cleanup();
   journal_restore(NODES_JOURNAL);
+  /* 下限被顶到封顶（min==max）时整簇没有任何下降空间，表现就是 cpumin 锁死。
+     只要没开下限管理，就把这种"锁死"解一次；正常的平台下限不去动。 */
+  {
+    int mg_min = 0;
+    for (int i = 0; i < 4; i++) if (cfg.min_pct[i] > 0) mg_min = 1;
+    if (!cfg.cpu_min_lock && !mg_min) {
+      for (int i = 0; i < g_npol; i++) {
+        char mp[256], xp[256];
+        snprintf(mp, sizeof mp, "%s/scaling_min_freq", g_pol[i].dir);
+        snprintf(xp, sizeof xp, "%s/scaling_max_freq", g_pol[i].dir);
+        long mn = read_num(mp), mx = read_num(xp);
+        if (mn > 0 && mx > 0 && mn >= mx && g_pol[i].hw_min > 0 &&
+            mn > g_pol[i].hw_min) {
+          chmod(mp, 0666);
+          if (!write_journaled(NODES_JOURNAL, mp, g_pol[i].hw_min))
+            log("%s 下限顶住封顶 %ld，解到 %ld", g_pol[i].name, mx, g_pol[i].hw_min);
+        }
+      }
+    }
+  }
   cpuset_restore_all();             /* 字符串账本：cpuset 原掩码 */
   suppress_uclamp_max_restore();    /* 字符串账本：uclamp.max 原值 */
   idle_uclamp_restore();            /* 熄屏 background uclamp 原值 */
