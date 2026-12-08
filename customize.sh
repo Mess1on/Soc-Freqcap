@@ -105,9 +105,11 @@ set_perm "$MODPATH/tools/collect_crash.sh"  0 0 0755
 set_perm "$MODPATH/socfreq.conf" 0 0 0644
 set_perm "$MODPATH/games.txt"    0 0 0644
 
-# WebUI：index.html 只需读；api.sh 必须可执行。
+# 后端 api.sh 放在模块根目录；不再提供 WebUI 页面。
 # 否则不同管理器的 WebUI 直接 ./api.sh 调用会 permission denied。
-set_perm "$MODPATH/webroot/api.sh"     0 0 0755
+set_perm "$MODPATH/api.sh" 0 0 0755
+# WebUI 已取消：模块里不再保留 webroot，管理器不会出现「打开」入口
+rm -rf "$MODPATH/webroot" 2>/dev/null
 # WebUI 已取消：控制台只用 App。旧版本留下的页面文件一并清掉。
 rm -f "$MODPATH/webroot/index.html" "$DATA/webroot/index.html" 2>/dev/null
 rm -f "$MODPATH/webroot/reward-wechat.webp" "$MODPATH/webroot/reward-alipay.webp" 2>/dev/null

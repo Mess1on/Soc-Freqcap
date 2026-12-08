@@ -11,7 +11,7 @@ object ModuleBackend {
         // One root request: ask for permission and locate only the active directory.
         // A module staged under modules_update does not own the running daemon.
         val probe = roots.joinToString("; ") { path ->
-            "if [ -x '$path/socfreqd' ] && [ -f '$path/webroot/api.sh' ]; then " +
+            "if [ -x '$path/socfreqd' ] && [ -f '$path/api.sh' ]; then " +
                 "printf '%s\\n' '$path'; exit 0; fi"
         }
         val check = roots.joinToString(" || ") { "[ -d '$it' ]" }

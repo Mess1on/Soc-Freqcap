@@ -16,7 +16,7 @@ case "$_self" in
   *)   MODDIR=$(pwd) ;;
 esac
 DAEMON="$MODDIR/socfreqd"
-API="$MODDIR/webroot/api.sh"
+API="$MODDIR/api.sh"
 DATA=/data/adb/soc_freqcap
 
 # ui_print 由管理器提供，点「执行」的运行环境里不一定有；没有就用 echo 顶上，
