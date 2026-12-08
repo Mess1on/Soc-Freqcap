@@ -559,7 +559,7 @@ main{ padding:0 16px calc(var(--tabbar-h) + var(--safe-b) + 32px); }
 /* 应用列表字母分组标题：贴紧列表 */
 .applist .secttl{ margin:14px 2px 6px; }
 
-/* 智能监控（Kin 1:1） */
+/* 智能监控 */
 .monhero{ padding:18px 16px; }
 .monlabel{ font-size:12px; color:var(--text-2); }
 .montitle{ font-size:30px; font-weight:700; color:var(--accent); margin:6px 0 4px; letter-spacing:-.01em; }
@@ -795,7 +795,7 @@ window.addEventListener('error', function (e) {
     <h1 id="pageTitle">Soc智能限频</h1>
     <div class="appbar-s" id="pageSub">
       <span>梦笙Mess1on &amp; Ktwo ·</span>
-      <span class="verpill capsule" id="verPill">V2.5 Beta8 fix</span>
+      <span class="verpill capsule" id="verPill">V2.5 Beta9</span>
     </div>
   </div>
   <button class="iconbtn" id="themeBtn" type="button" aria-label="切换主题">
@@ -1821,7 +1821,7 @@ function renderFuncGrid() {
     ]},
     { title: '限频模式', items: [
       ['capstrategy', 'wrench', '限频策略', '强度、GPU Boost、熄屏、核心控制'],
-      ['ktune', 'tune2', '内核参数调优', '调速器限速、uclamp 上限']
+      ['ktune', 'tune2', '内核参数调优', '一键选择均衡或省电']
     ]},
     { title: '其他', items: [
       ['apps', 'apps', '应用策略', '场景、名单'],
@@ -1869,7 +1869,7 @@ var FUNC_ICONS = {
 
 var ADV_ENTRIES = [
   { id: 'capstrategy', label: '限频策略', hint: '强度、游戏、熄屏、核心控制' },
-  { id: 'ktune', label: '内核参数调优', hint: '调速器限速、uclamp 上限' },
+  { id: 'ktune', label: '内核参数调优', hint: '一键选择均衡或省电' },
   { id: 'global', label: '全局配置', hint: '游戏/后台、低电、夜间、温度、系统优化' },
   { id: 'smart', label: '智能设置', hint: '自动模式、学习、温度、低电' },
   { id: 'fsm', label: '智能策略', hint: '门限、驻留、切换' },
@@ -2159,51 +2159,6 @@ function renderSmartSettings(body) {
 /* ── 工具页：导出 / 导入 / 恢复默认 / 日志 ──
    全部走 openAdv 的二级页，不再用底部弹层（那套在 WebView 里渲染不出来）。 */
 
-var ktClusters = null;
-
-function ktLoadClusters() {
-  if (ktClusters) return Promise.resolve(ktClusters);
-  return api('cores').then(function (t) {
-    var pol = {}, lines = String(t || '').split('\n');
-    lines.forEach(function (line) {
-      var m = /^core(pol|hz)_(\d+)=(\d+)/.exec(line.trim());
-      if (!m) return;
-      var idx = Number(m[2]), val = Number(m[3]);
-      if (m[1] === 'pol') pol[val] = pol[val] || { id: val, max: 0 };
-      else {
-        /* corehz_<核心>=频率，需要知道它属于哪个 policy */
-      }
-      if (m[1] === 'pol') pol[val].seen = 1;
-    });
-    /* 再扫一遍：把每个核心的频率归到它的 policy 上 */
-    var owners = {};
-    lines.forEach(function (line) {
-      var m = /^corepol_(\d+)=(\d+)/.exec(line.trim());
-      if (m) owners[Number(m[1])] = Number(m[2]);
-    });
-    lines.forEach(function (line) {
-      var m = /^corehz_(\d+)=(\d+)/.exec(line.trim());
-      if (!m) return;
-      var p = owners[Number(m[1])];
-      if (p === undefined) return;
-      pol[p] = pol[p] || { id: p, max: 0 };
-      pol[p].max = Math.max(pol[p].max, Number(m[2]));
-    });
-    var list = Object.keys(pol).map(function (k) { return pol[k]; });
-    list.sort(function (a, b) { return b.max - a.max; });
-    var names = list.length >= 4 ? ['超大核', '大核', '中核', '小核']
-              : list.length === 3 ? ['超大核', '大核', '小核']
-              : list.length === 2 ? ['超大核', '小核'] : ['核心'];
-    ktClusters = list.map(function (x, i) { return { name: names[i] || ('簇' + i), rank: i }; });
-    return ktClusters;
-  }).catch(function () { ktClusters = []; return ktClusters; });
-}
-
-function ktRerender() {
-  /* 整页重建：renderKernelTune 只往 body 里追加，不清空会叠出两份 */
-  if (route.tab === 'adv' && route.adv) renderAdvGroup(route.adv);
-}
-
 function ktInput(cardEl, label, key, val, unit, desc) {
   var row = el('div', 'row');
   var l = el('div', 'lbl');
@@ -2211,14 +2166,14 @@ function ktInput(cardEl, label, key, val, unit, desc) {
   if (desc) l.appendChild(el('span', null, desc));
   row.appendChild(l);
   var inp = document.createElement('input');
-  inp.type = 'number';
-  inp.value = val;
-  inp.style.cssText = 'width:96px;height:38px;text-align:right;padding:0 10px;border-radius:10px;' +
-    'border:1px solid var(--line);background:var(--surface-2);color:var(--text);font-size:14px';
+  inp.type = 'number'; inp.value = val;
+  inp.style.cssText = 'width:96px;height:38px;text-align:right;padding:0 10px;' +
+    'border-radius:10px;border:1px solid var(--line);background:var(--surface-2);' +
+    'color:var(--text);font-size:14px';
   inp.onchange = function () {
-    setK(key, String(inp.value || 0)).then(ktRerender).catch(function (e) {
-      toast(humanize(e), { bad: true });
-    });
+    setK(key, String(inp.value || 0)).then(function () {
+      if (route.tab === 'adv' && route.adv) renderAdvGroup(route.adv);
+    }).catch(function (e) { toast(humanize(e), { bad: true }); });
   };
   row.appendChild(inp);
   if (unit) {
@@ -2229,25 +2184,45 @@ function ktInput(cardEl, label, key, val, unit, desc) {
   cardEl.appendChild(row);
 }
 
+var ktClusters = null;
+function ktLoadClusters() {
+  if (ktClusters) return Promise.resolve(ktClusters);
+  return api('cores').then(function (t) {
+    var owners = {}, pol = {};
+    String(t || '').split('\n').forEach(function (line) {
+      var m = /^corepol_(\d+)=(\d+)/.exec(line.trim());
+      if (m) owners[Number(m[1])] = Number(m[2]);
+    });
+    String(t || '').split('\n').forEach(function (line) {
+      var m = /^corehz_(\d+)=(\d+)/.exec(line.trim());
+      if (!m) return;
+      var p = owners[Number(m[1])];
+      if (p === undefined) return;
+      pol[p] = Math.max(pol[p] || 0, Number(m[2]));
+    });
+    var list = Object.keys(pol).map(function (k) { return { id: Number(k), max: pol[k] }; });
+    list.sort(function (x, y) { return y.max - x.max; });
+    var names = list.length >= 4 ? ['超大核', '大核', '中核', '小核']
+              : list.length === 3 ? ['超大核', '大核', '小核']
+              : list.length === 2 ? ['超大核', '小核'] : ['核心'];
+    ktClusters = list.map(function (x, i) { return { name: names[i] || ('簇' + i), rank: i }; });
+    return ktClusters;
+  }).catch(function () { ktClusters = []; return ktClusters; });
+}
+
 function renderKernelTune(body) {
   var cur = store.conf.KERNEL_TUNE || '0';
   var on = cur !== '0';
-
   cfgSection(body, '内核参数动态调优');
   var card = el('div', 'card');
   card.appendChild(el('p', 'seghint',
-    '只调两样：调速器升/降频限速、uclamp.max。关闭即还原成模块写入前的值。'));
-
-  var sw = makeSwitch(on, function (v) {
-    setK('KERNEL_TUNE', v ? '2' : '0').then(ktRerender).catch(function (e) {
-      toast(humanize(e), { bad: true });
-    });
-  }, false, '内核参数动态调优');
-  var swRow = makeRow('内核参数动态调优',
-    '调速器限速与 uclamp 上限；关闭即还原', sw);
+    '开启后调整 hispeed_load、升/降频限速，并按机型自适配 cpuset；关闭即还原。'));
+  var swRow = makeRow('内核参数动态调优', on ? '已开启' : '关闭', makeSwitch(on, function (v) {
+    setK('KERNEL_TUNE', v ? '2' : '0').then(function () {
+      if (route.tab === 'adv' && route.adv) renderAdvGroup(route.adv);
+    }).catch(function (e) { toast(humanize(e), { bad: true }); });
+  }, false, '内核参数动态调优'));
   card.appendChild(swRow);
-
-
   if (on) {
     var seg = el('div', 'seg');
     seg.setAttribute('role', 'tablist');
@@ -2258,9 +2233,13 @@ function renderKernelTune(body) {
       b.setAttribute('role', 'tab');
       if (cur === it[0]) b.classList.add('on');
       b.onclick = function () {
-        setK('KERNEL_TUNE', it[0]).then(ktRerender).catch(function (e) {
-          toast(humanize(e), { bad: true });
-        });
+        setK('KERNEL_TUNE', it[0]).then(function () {
+          var draw = function () {
+            if (route.tab === 'adv' && route.adv) renderAdvGroup(route.adv);
+          };
+          setTimeout(draw, 350);
+          setTimeout(draw, 1200);
+        }).catch(function (e) { toast(humanize(e), { bad: true }); });
       };
       seg.appendChild(b);
     });
@@ -2268,38 +2247,71 @@ function renderKernelTune(body) {
   }
   body.appendChild(card);
 
-  if (cur === '3') {
-    ktLoadClusters().then(function (cls) {
-      cfgSection(body, '调速器限速（µs）');
-      var g = cfgCard(body);
-      (cls || []).forEach(function (c) {
-        ktInput(g, c.name + ' 升频', 'KT_UP' + c.rank,
-          store.conf['KT_UP' + c.rank] || '500', 'µs', '0 表示不限');
-        ktInput(g, c.name + ' 降频', 'KT_DN' + c.rank,
-          store.conf['KT_DN' + c.rank] || '0', 'µs', '一般留 0');
-      });
-      cfgSection(body, 'uclamp 上限（按任务组）');
-      var u = cfgCard(body);
-      ktInput(u, 'top-app', 'KT_UM0', store.conf.KT_UM0 || '70', '', '前台任务组');
-      ktInput(u, 'foreground', 'KT_UM1', store.conf.KT_UM1 || '50', '', '可见后台');
-      ktInput(u, 'dex2oat', 'KT_UM2', store.conf.KT_UM2 || '30', '', '编译任务组');
-      body.appendChild(el('p', 'seghint', 'uclamp 按任务组划分，没有"按核心簇"的节点。'));
+  if (on) {
+    cfgSection(body, '预设说明');
+    var info0 = el('div', 'card list');
+    [['均衡', 'hispeed_load 95%；升频 500µs 起，降频不限速'],
+     ['省电', 'hispeed_load 90%；升频更保守，降频不限速']
+    ].forEach(function (it) {
+      var r = el('div', 'row');
+      var l = el('div', 'lbl');
+      l.appendChild(el('b', null, it[0]));
+      l.appendChild(el('span', null, it[1]));
+      r.appendChild(l);
+      info0.appendChild(r);
     });
+    body.appendChild(info0);
+    api('ktune_info').then(function (data) {
+      if (!body.isConnected) return;
+      var rows = [];
+      String(data || '').split(/\r?\n/).forEach(function (line) {
+        var parts = line.split('\t');
+        if (parts.length < 4 || parts[0].indexOf('policy=') !== 0) return;
+        var name = parts[0].slice(7);
+        var up = parts[2].split(',')[2], dn = parts[3].split(',')[2];
+        if (!up || !dn) return;
+        rows.push([name, up + ' / ' + dn]);
+      });
+      if (!rows.length) return;
+      cfgSection(body, '本机预设（' + (cur === '2' ? '省电' : cur === '1' ? '均衡' : '自定义') + '）');
+      var tb = el('div', 'card list');
+      rows.forEach(function (r2) {
+        var row = el('div', 'row');
+        var l = el('div', 'lbl');
+        l.appendChild(el('b', null, r2[0]));
+        l.appendChild(el('span', null, '升频 / 降频（µs）'));
+        row.appendChild(l);
+        row.appendChild(el('span', 'tag capsule', r2[1]));
+        tb.appendChild(row);
+      });
+      body.appendChild(tb);
+    }).catch(function () {});
   }
 
-  cfgSection(body, '预设具体值');
-  var info = el('div', 'card list');
-  [['调速器限速', '均衡 500µs 全档 · 省电 超大1000 / 大1250 / 中1500 / 小1500，降频 0'],
-   ['uclamp 上限', '均衡 70/50/30 · 省电 60/40/20']
-  ].forEach(function (it) {
-    var r = el('div', 'row');
-    var l = el('div', 'lbl');
-    l.appendChild(el('b', null, it[0]));
-    l.appendChild(el('span', null, it[1]));
-    r.appendChild(l);
-    info.appendChild(r);
-  });
-  body.appendChild(info);
+  if (cur === '3') {
+    ktLoadClusters().then(function (cls) {
+      cfgSection(body, '调速器');
+      var g = cfgCard(body);
+      ktInput(g, 'hispeed_load', 'KT_HISPEED',
+        store.conf.KT_HISPEED != null ? store.conf.KT_HISPEED : '-1', '%', '-1 = 用预设');
+      (cls || []).forEach(function (c) {
+        ktInput(g, c.name + ' 升频', 'KT_UP' + c.rank,
+          store.conf['KT_UP' + c.rank] != null ? store.conf['KT_UP' + c.rank] : '-1', 'µs', '-1 = 用预设');
+        ktInput(g, c.name + ' 降频', 'KT_DN' + c.rank,
+          store.conf['KT_DN' + c.rank] != null ? store.conf['KT_DN' + c.rank] : '-1', 'µs', '-1 = 用预设');
+      });
+      cfgSection(body, 'cpuset');
+      var cc = cfgCard(body);
+      cc.appendChild(makeRow('自适配 cpuset',
+        '按本机簇结构生成 top-app / foreground / background 掩码',
+        makeSwitch(store.conf.KT_CPUSET !== '0', function (v) {
+          setK('KT_CPUSET', v ? 1 : 0).then(function () {
+            if (route.tab === 'adv' && route.adv) renderAdvGroup(route.adv);
+          }).catch(function (e) { toast(humanize(e), { bad: true }); });
+        }, false, '自适配 cpuset')));
+      body.appendChild(cc);
+    });
+  }
 }
 
 function renderCapStrategy(body) {
@@ -2327,19 +2339,10 @@ function renderCapStrategy(body) {
 
   cfgSection(body, '核心控制');
   var c3 = cfgCard(body);
-  ktInput(c3, 'GPU mod_percent', 'GPU_MOD_PCT',
-    store.conf.GPU_MOD_PCT != null ? store.conf.GPU_MOD_PCT : '-1', '',
-    '-1 = 不写；0–100 写入 devfreq/mod_percent');
-  ktInput(c3, 'gmu 最低档位', 'GMU_MIN_PWRLVL',
-    store.conf.GMU_MIN_PWRLVL != null ? store.conf.GMU_MIN_PWRLVL : '-1', '',
-    '-1 = 不写；节点不存在则跳过');
-  ktInput(c3, 'gmu 最高档位', 'GMU_MAX_PWRLVL',
-    store.conf.GMU_MAX_PWRLVL != null ? store.conf.GMU_MAX_PWRLVL : '-1', '',
-    '-1 = 不写；节点不存在则跳过');
   cfgSwitch(c3, 'GPU Boost', 'GPU_BOOST_OFF', {
     get: function (c) { return c.GPU_BOOST_OFF !== '1'; },
     patch: function (on) { return { GPU_BOOST_OFF: on ? 0 : 1 }; }
-  }, '允许厂商 GPU 抬频；关闭则压制 boost 源并锁最低档', !smart);
+  }, '日用 GPU 调频；无需手动填写档位', !smart);
   cfgSwitch(c3, '超大核离线', 'BIG_OFFLINE', 0, '常态关闭最高频簇，游戏时自动拉回', !smart);
   cfgSwitch(c3, '超大核最低频', 'BIG_MIN', 0, '不关核，只压到最低频点', !smart);
   cfgSwitch(c3, 'CPU 下限锁', 'CPU_MIN_LOCK', 0, '各簇最低频压到硬件最低', !smart);
@@ -2348,11 +2351,28 @@ function renderCapStrategy(body) {
 function renderGlobalSettings(body) {
   cfgSection(body, '辅助调速器');
   var lg = cfgCard(body);
-  cfgSwitch(lg, '辅助调速器', 'LIMITER', 0, '按需求频率 + 固定余量接管上限', true);
-  cfgSwitch(lg, '在 APP 中启用', 'LIMITER_APPS', 0, '亮屏常态生效', true);
-  cfgSwitch(lg, '在游戏中启用', 'LIMITER_GAMES', 0, '游戏前台也由辅助调速器接管', true);
-  cfgSlider(lg, '采样方式', 'LIMITER_SAMPLE', 1, 3, 3, '', '1 stat / 2 schedstat / 3 perf', true);
-  cfgSlider(lg, '余量', 'LIMITER_MARGIN', 100, 600, 100, 'MHz', '需求频率之上预留的余量', true);
+  cfgSwitch(lg, '辅助调速器', 'LIMITER', {
+    get: function (c) { return c.LIMITER === '1' && c.LIMITER_APPS !== '0'; },
+    patch: function (on) { return on ? { LIMITER: 1, LIMITER_APPS: 1 } : { LIMITER: 0 }; }
+  }, '低负载时轻度限频；游戏、智能模式和充电时不参与', true);
+  var sampleCur = store.conf.LIMITER_SAMPLE || '3';
+  var segS = el('div', 'seg');
+  segS.setAttribute('role', 'tablist');
+  segS.style.marginTop = '10px';
+  [['1', '系统统计'], ['2', '最忙单核'], ['3', 'perf 事件']].forEach(function (it) {
+    var b = el('button', null, it[1]);
+    b.type = 'button';
+    b.setAttribute('role', 'tab');
+    if (sampleCur === it[0]) b.classList.add('on');
+    b.onclick = function () {
+      setK('LIMITER_SAMPLE', it[0]).then(function () {
+        if (route.tab === 'adv' && route.adv) renderAdvGroup(route.adv);
+      }).catch(function (e) { toast(humanize(e), { bad: true }); });
+    };
+    segS.appendChild(b);
+  });
+  lg.appendChild(segS);
+  lg.appendChild(el('p', 'seghint', '系统统计取整簇平均；最忙单核取峰值；perf 事件按 CPU 周期计数（不可用时回退最忙单核）。'));
 
   cfgSection(body, '低电与夜间');
   var g3 = cfgCard(body);
@@ -2367,7 +2387,7 @@ function renderGlobalSettings(body) {
 
   cfgSection(body, '系统优化（WiFi / 网络 / 内存）');
   var g4 = cfgCard(body);
-  cfgSwitch(g4, 'WiFi / 网络 / 内存调优', 'SYS_TUNE', 0, 'VM / 网络 / WiFi 低风险调优；KTU 对齐默认关', true);
+  cfgSwitch(g4, 'WiFi / 网络 / 内存调优', 'SYS_TUNE', 0, '默认关闭，使用原厂设置', true);
   cfgSwitch(g4, '开机精简', 'BOOT_TRIM', 0, '停调试/遥测服务，关 WiFi 后台扫描', true);
   cfgSwitch(g4, '后台内存回收', 'BG_TRIM', 0, '定期释放页缓存，不杀进程', true);
   cfgSlider(g4, '回收间隔', 'BG_TRIM_INTERVAL', 30, 600, 90, ' s', '多久回收一次', true);
@@ -2585,8 +2605,8 @@ function loadIcons(pkgs) {
   return new Promise(function (resolve) {
     function step() {
       if (i >= want.length) { resolve(); return; }
-      var chunk = want.slice(i, i + 1);
-      i += 1;
+      var chunk = want.slice(i, i + 12);
+      i += 12;
       api.apply(null, ['icons'].concat(chunk)).then(function (t) {
         String(t || '').split('\n').forEach(function (line) {
           var k = line.indexOf('\t');
@@ -2628,17 +2648,37 @@ function appName(pkg) {
 }
 
 var iconQueue = [], iconTimer = null, iconsBusy = false, requestedIcons = {};
-function queueIcon(pkg) {
+var iconObserver = null;
+function queueIcon(pkg, node) {
   if (!pkg || DEMO || store.icons[pkg] || requestedIcons[pkg]) return;
+  if (node && 'IntersectionObserver' in window) {
+    if (!iconObserver) {
+      iconObserver = new IntersectionObserver(function (entries) {
+        entries.forEach(function (en) {
+          if (!en.isIntersecting) return;
+          iconObserver.unobserve(en.target);
+          var p = en.target.getAttribute('data-icon-pkg');
+          if (p) pushIcon(p);
+        });
+      }, { rootMargin: '300px 0px' });
+    }
+    node.setAttribute('data-icon-pkg', pkg);
+    iconObserver.observe(node);
+    return;
+  }
+  pushIcon(pkg);
+}
+function pushIcon(pkg) {
+  if (store.icons[pkg] || requestedIcons[pkg]) return;
   requestedIcons[pkg] = true;
   iconQueue.push(pkg);
-  if (!iconTimer && !iconsBusy) iconTimer = setTimeout(flushIcons, 50);
+  if (!iconTimer && !iconsBusy) iconTimer = setTimeout(flushIcons, 30);
 }
 function flushIcons() {
   iconTimer = null;
   if (!iconQueue.length) return;
   iconsBusy = true;
-  var batch = iconQueue.splice(0, 4).filter(function (p) { return !store.icons[p] && !ensureNativeIcon(p); });
+  var batch = iconQueue.splice(0, 12).filter(function (p) { return !store.icons[p] && !ensureNativeIcon(p); });
   var work = batch.length ? loadIcons(batch) : Promise.resolve();
   work.then(function () {
     patchIcons();
@@ -2767,9 +2807,9 @@ function renderApps() {
           lastLetter = letter;
         }
       }
-      queueIcon(r.pkg);
       var row = el('div', 'approw');
       row.appendChild(appIcon(r.pkg));
+      queueIcon(r.pkg, row);
       var info = el('div', 'info');
       info.appendChild(el('b', null, r.label || appName(r.pkg)));
       info.appendChild(el('span', null, r.pkg));
@@ -3076,7 +3116,6 @@ function renderAdvGroup(id) {
     cfgSlider(sleepCard, '熄屏巡检', 'SOFF_INTERVAL', 5, 300, 15, ' s', '息屏状态下的检查间隔', true);
     cfgSlider(sleepCard, '静置巡检', 'IDLE_INTERVAL', 10, 300, 30, ' s', '深度空闲时的检查间隔', true);
     cfgSwitch(sleepCard, '游戏免打扰', 'GAME_DND', 0, '游戏前台时使用优先通知', true);
-    cfgSwitch(sleepCard, '游戏 cpuset 修正', 'GAME_CPUSET_FIX', 0, '修正游戏进程分组；KTU 对齐默认关', true);
     var ds = el('button', 'btn ghost sm', '管理深度睡眠与白名单');
     ds.type = 'button';
     ds.onclick = function () { appTab = 'doze'; go('apps'); };
@@ -3636,11 +3675,11 @@ function seedDemo() {
     FSM_DOWN_S: '6', FSM_DWELL_GAME_S: '8', FSM_LEARN: '1', TH_HIGH: '72',
     TH_LOW: '60', TH_STEP: '5', PSI_ADAPT: '0',
     CHG_PCT: '100', BATT_LOW: '15', BATT_LOW_CUT: '30',
-    LIMITER: '0', LIMITER_APPS: '0', LIMITER_GAMES: '0', LIMITER_SAMPLE: '3', LIMITER_MARGIN: '100',
+    LIMITER: '0', LIMITER_APPS: '1',
     BIG_MIN: '0',
     BIG_OFFLINE: '0', CPU_MIN_LOCK: '0', GPU_BOOST_OFF: '0', WIFI_PS: 'auto',
     SOFF_INTERVAL: '30', IDLE_INTERVAL: '60', QUIET_NIGHT: '1', QUIET_NIGHT_S: '60',
-    GAME_DND: '0', CAMERA_HOLD: '1', GAME_CPUSET_FIX: '0', APP_PROFILE: '1',
+    GAME_DND: '0', CAMERA_HOLD: '1', APP_PROFILE: '1',
     CAMERA_HOLD_PCT: '85', LOG_VERBOSE: '0', PROBE_CADENCE: '1'
   };
   store.status = {

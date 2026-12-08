@@ -426,7 +426,7 @@ if [ "$_FRESH_CONF" = 1 ]; then
   _soc_defaults "$DATA/socfreq.conf"
 fi
 
-# 刷入即强制覆盖这几项（换版本/重刷都回到作者的默认）
+# 全新安装才应用已有 SoC 省电预设；升级保留用户的封顶与调优选择。
 _sav_from_adapt() {
   _big=45; _lit=51; _gpu=36
   _f=""
@@ -447,13 +447,12 @@ _sav_from_adapt() {
   ui_print "  省电默认（$_s）：大核 ${_big}% / 小核 ${_lit}% / GPU ${_gpu}%"
 }
 
-_force_new_defaults() {
+_install_soc_preset() {
   _c="$DATA/socfreq.conf"
   [ -f "$_c" ] || return 0
   _big=45; _lit=51; _gpu=36
   _sav_from_adapt
-  for _kv in CPU_PCT_BIG=$_big CPU_PCT_LITTLE=$_lit GPU_PCT=$_gpu \
-             KERNEL_TUNE=2 LIMITER_SAMPLE=3 CAMERA_HOLD_PCT=100; do
+  for _kv in CPU_PCT_BIG=$_big CPU_PCT_LITTLE=$_lit GPU_PCT=$_gpu; do
     _k=${_kv%%=*}; _v=${_kv#*=}
     if grep -q "^$_k=" "$_c"; then
       sed -i "s|^$_k=.*|$_k=$_v|" "$_c"
@@ -462,7 +461,7 @@ _force_new_defaults() {
     fi
   done
 }
-_force_new_defaults
+[ "$_FRESH_CONF" = 1 ] && _install_soc_preset
 
 
 # 机型适配表（adapt/）
@@ -557,12 +556,12 @@ if [ -f "$DATA/socfreq.conf" ] && [ -f "$MODPATH/socfreq.conf" ]; then
     ui_print "  熄屏轻巡检已设为常开（SCREEN_POLICY=cap）"
   fi
   [ "$_added" -gt 0 ] && ui_print "  配置补齐新增项：$_added 条"
-  # V2.5.9：切前台预热默认关（ASB/Kin 没有这套逻辑）。旧默认 2 一次性迁到 0。
+  # 旧安装的切前台预热设置一次性迁到默认关闭。
   _TIER_MARK="$DATA/.app_switch_tier_default0"
   if [ ! -f "$_TIER_MARK" ]; then
     if grep -qE '^[[:space:]]*APP_SWITCH_TIER[[:space:]]*=[[:space:]]*2[[:space:]]*$' "$DATA/socfreq.conf" 2>/dev/null; then
       sed -i 's/^[[:space:]]*APP_SWITCH_TIER[[:space:]]*=.*/APP_SWITCH_TIER=0/' "$DATA/socfreq.conf" 2>/dev/null
-      ui_print "  APP_SWITCH_TIER: 2 -> 0（切前台预热已默认关闭，与 ASB/Kin 一致）"
+      ui_print "  APP_SWITCH_TIER: 2 -> 0（切前台预热已默认关闭）"
     fi
     : > "$_TIER_MARK" 2>/dev/null
   fi
@@ -745,7 +744,7 @@ else
   ui_print "  自检通过：守护 $CHK"
 fi
 
-# ── 内置 App：模块装完顺手把界面装上（Kin 的做法）──
+# ── 内置 App 安装 ──
 # 安装期 pm 不一定可用（recovery 环境）；失败就排队，开机后由 service.sh 重试。
 # ── 清理历史形态残留 ──
 # 从 V2.4 / 单 App 版本升上来的机器，会留着两样东西：

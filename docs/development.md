@@ -98,6 +98,10 @@ bash src/test_api.sh
 python3 src/test_apk_parity.py app/app/build/outputs/apk/release/app-release.apk
 ```
 
+针对 Beta9：`bash src/test_install_merge.sh --beta9` 检查新装及升级保留封顶/调优设置。用 Android NDK 加 `-DSF_TEST -static` 编译原生自检版后，可在设备临时目录运行 `test_real beta9 <临时目录>`；该入口不启动守护、不写实际频率节点。
+
+内核调优专项：以相同参数构建自检版，在设备空的临时目录运行 `test_real ktune <临时目录>`。测试使用模拟 policy 与调速器节点，不启动线上守护。只读实机诊断使用 `socfreqd ktune_info`。
+
 下方部分旧 WebUI 台架基于早期页面的源码锚点。它们仍保留旧协议用例，但页面改版后已有锚点不匹配，不作为现行双端验收门槛；改版后新增的功能回归在 `test_ui_parity.js` 集中维护。
 
 ```sh

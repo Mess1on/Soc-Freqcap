@@ -36,6 +36,12 @@ BOOT_GUARD="$DATA/boot_guard"
 STATUS="$RUN/status"
 BIN="$ROOT/socfreqd"          # 二进制仍然在模块目录里（那是解包出来的，不是用户数据）
 
+# Diagnostic: bypass first-run data migration and call the read-only native path.
+if [ "${1:-}" = ktune_info ]; then
+  [ -x "$BIN" ] || { echo 'E/NO_BIN' >&2; exit 3; }
+  exec "$BIN" ktune_info
+fi
+
 # 深度睡眠
 DS_CONF="$DATA/dsleep.conf"
 DS_STATE="$DATA/ds_state"
@@ -116,7 +122,7 @@ conf_read() {
 }
 
 # 可写的键。区间在 cfg_set 里按键名分支，键增删时这里必须同步。
-KEYS='STRATEGY APP_SWITCH_TIER INTERVAL GAME_GRACE_SEC GPU_MOD_PCT GMU_MIN_PWRLVL GMU_MAX_PWRLVL KERNEL_TUNE KT_UP0 KT_DN0 KT_UM0 KT_UP1 KT_DN1 KT_UM1 KT_UP2 KT_DN2 KT_UM2 KT_UP3 KT_DN3 LIMITER LIMITER_APPS LIMITER_GAMES LIMITER_SAMPLE LIMITER_MARGIN LIMITER_SMOOTH LIMITER_PREFER GOV_UP_BIG GOV_DOWN_BIG GOV_UP_MID GOV_DOWN_MID GOV_UP_LITTLE GOV_DOWN_LITTLE GOV_WALT_FOLLOW FG_ACC CPU_PCT_BIG CPU_PCT_MID2 CPU_PCT_MID CPU_PCT_LITTLE CPU_MIN_PCT_BIG CPU_MIN_PCT_MID2 CPU_MIN_PCT_MID CPU_MIN_PCT_LITTLE GPU_PCT GPU_MIN_LOCK GPU_BOOST_OFF BG_LIGHT BIG_MIN BIG_OFFLINE CPU_MIN_LOCK CPU_FLOOR_M MIN_WINDOW_STEPS CAP_BACKEND SCREEN_UNCAP SCREEN_POLICY SOFF_INTERVAL SCREEN_STATE_PATH IDLE_CURRENT_MA IDLE_HOLD_CYCLE IDLE_INTERVAL WAKE_DELTA_MA BATT_CURRENT_PATH BATT_CURRENT_UNIT BOOT_FULL_S PSI_ADAPT PSI_GAIN PSI_STEP PSI_HOLD PSI_BACK TH_CAP TH_HIGH TH_LOW TH_STEP TH_MAX TH_BACK CHG_UNCAP CHG_PCT ADAPT_UP_MAX ADAPT_DOWN_MAX BATT_STEP BATT_LOW BATT_LOW_CUT BATT_CRIT BATT_CRIT_CUT FSM_CPU_DEEP_BIG FSM_CPU_DEEP_OTHER FSM_MIN_DEEP_BIG FSM_MIN_DEEP_OTHER FSM_GPU_DEEP FSM_CPU_LIGHT_BIG FSM_CPU_LIGHT_OTHER FSM_MIN_LIGHT_BIG FSM_MIN_LIGHT_OTHER FSM_GPU_LIGHT FSM_CPU_MOD_BIG FSM_CPU_MOD_OTHER FSM_MIN_MOD_BIG FSM_MIN_MOD_OTHER FSM_GPU_MOD FSM_CPU_HEAVY_BIG FSM_CPU_HEAVY_OTHER FSM_MIN_HEAVY_BIG FSM_MIN_HEAVY_OTHER FSM_GPU_HEAVY FSM_CPU_SUSTAIN_BIG FSM_CPU_SUSTAIN_OTHER FSM_MIN_SUSTAIN_BIG FSM_MIN_SUSTAIN_OTHER FSM_GPU_SUSTAIN FSM_CPU_GAME_BIG FSM_CPU_GAME_OTHER FSM_MIN_GAME_BIG FSM_MIN_GAME_OTHER FSM_GPU_GAME FSM_CPU_HI_IN FSM_CPU_HI_OUT FSM_CPU_MOD_IN FSM_CPU_MOD_OUT FSM_GPU_GAME_IN FSM_GPU_GAME_OUT FSM_GPU_HI_IN FSM_GPU_HI_OUT FSM_UP_S FSM_DOWN_S FSM_PAIR_S FSM_WARMUP_S FSM_DWELL_HEAVY_S FSM_DWELL_GAME_S FSM_DWELL_SUSTAIN_S FSM_THERMAL_HOLD_S FSM_TEMP_IN FSM_TEMP_OUT FSM_PSI_MOD FSM_PSI_HI FSM_SKIN_HI FSM_SKIN_LO FSM_ADPF_HI FSM_HR_SOFT FSM_HR_HARD FSM_GAME_HINT LOG_VERBOSE FSM_BOUNDS FSM_ALPHA FSM_CUR_HEAVY FSM_CUR_MOD FSM_LEARN FSM_LEARN_RATE PROBE_CADENCE QUIET_NIGHT QUIET_NIGHT_S IDLE_UCLAMP APP_PROFILE GAME_DND WIFI_PS CAMERA_HOLD CAMERA_HOLD_PCT CAMERA_HOLD_PKGS FSM_JOINT GAME_CPUSET_FIX AUTO_BATT BG_TRIM BG_TRIM_INTERVAL BOOT_TRIM CHARGE_SAVER COOL_PERF DRAIN_HIGH FSM_TICK_S QUIET_NIGHT_END QUIET_NIGHT_START SYS_TUNE'
+KEYS='STRATEGY APP_SWITCH_TIER INTERVAL GAME_GRACE_SEC KERNEL_TUNE LIMITER LIMITER_APPS LIMITER_GAMES LIMITER_SAMPLE LIMITER_MARGIN LIMITER_SMOOTH LIMITER_PREFER GOV_UP_BIG GOV_DOWN_BIG GOV_UP_MID GOV_DOWN_MID GOV_UP_LITTLE GOV_DOWN_LITTLE GOV_WALT_FOLLOW FG_ACC CPU_PCT_BIG CPU_PCT_MID2 CPU_PCT_MID CPU_PCT_LITTLE CPU_MIN_PCT_BIG CPU_MIN_PCT_MID2 CPU_MIN_PCT_MID CPU_MIN_PCT_LITTLE GPU_PCT GPU_MIN_LOCK GPU_BOOST_OFF BG_LIGHT BIG_MIN BIG_OFFLINE CPU_MIN_LOCK CPU_FLOOR_M MIN_WINDOW_STEPS CAP_BACKEND SCREEN_UNCAP SCREEN_POLICY SOFF_INTERVAL SCREEN_STATE_PATH IDLE_CURRENT_MA IDLE_HOLD_CYCLE IDLE_INTERVAL WAKE_DELTA_MA BATT_CURRENT_PATH BATT_CURRENT_UNIT BOOT_FULL_S PSI_ADAPT PSI_GAIN PSI_STEP PSI_HOLD PSI_BACK TH_CAP TH_HIGH TH_LOW TH_STEP TH_MAX TH_BACK CHG_UNCAP CHG_PCT ADAPT_UP_MAX ADAPT_DOWN_MAX BATT_STEP BATT_LOW BATT_LOW_CUT BATT_CRIT BATT_CRIT_CUT FSM_CPU_DEEP_BIG FSM_CPU_DEEP_OTHER FSM_MIN_DEEP_BIG FSM_MIN_DEEP_OTHER FSM_GPU_DEEP FSM_CPU_LIGHT_BIG FSM_CPU_LIGHT_OTHER FSM_MIN_LIGHT_BIG FSM_MIN_LIGHT_OTHER FSM_GPU_LIGHT FSM_CPU_MOD_BIG FSM_CPU_MOD_OTHER FSM_MIN_MOD_BIG FSM_MIN_MOD_OTHER FSM_GPU_MOD FSM_CPU_HEAVY_BIG FSM_CPU_HEAVY_OTHER FSM_MIN_HEAVY_BIG FSM_MIN_HEAVY_OTHER FSM_GPU_HEAVY FSM_CPU_SUSTAIN_BIG FSM_CPU_SUSTAIN_OTHER FSM_MIN_SUSTAIN_BIG FSM_MIN_SUSTAIN_OTHER FSM_GPU_SUSTAIN FSM_CPU_GAME_BIG FSM_CPU_GAME_OTHER FSM_MIN_GAME_BIG FSM_MIN_GAME_OTHER FSM_GPU_GAME FSM_CPU_HI_IN FSM_CPU_HI_OUT FSM_CPU_MOD_IN FSM_CPU_MOD_OUT FSM_GPU_GAME_IN FSM_GPU_GAME_OUT FSM_GPU_HI_IN FSM_GPU_HI_OUT FSM_UP_S FSM_DOWN_S FSM_PAIR_S FSM_WARMUP_S FSM_DWELL_HEAVY_S FSM_DWELL_GAME_S FSM_DWELL_SUSTAIN_S FSM_THERMAL_HOLD_S FSM_TEMP_IN FSM_TEMP_OUT FSM_PSI_MOD FSM_PSI_HI FSM_SKIN_HI FSM_SKIN_LO FSM_ADPF_HI FSM_HR_SOFT FSM_HR_HARD FSM_GAME_HINT LOG_VERBOSE FSM_BOUNDS FSM_ALPHA FSM_CUR_HEAVY FSM_CUR_MOD FSM_LEARN FSM_LEARN_RATE PROBE_CADENCE QUIET_NIGHT QUIET_NIGHT_S IDLE_UCLAMP APP_PROFILE GAME_DND WIFI_PS CAMERA_HOLD CAMERA_HOLD_PCT CAMERA_HOLD_PKGS FSM_JOINT GAME_CPUSET_FIX AUTO_BATT BG_TRIM BG_TRIM_INTERVAL BOOT_TRIM CHARGE_SAVER COOL_PERF DRAIN_HIGH FSM_TICK_S QUIET_NIGHT_END QUIET_NIGHT_START SYS_TUNE'
 
 is_key() {
   for k in $KEYS; do [ "$1" = "$k" ] && return 0; done
@@ -216,7 +222,7 @@ st_status() {
     # export 已由核心查过锁与真实进程，旧 status 文件不能证明 daemon 仍在。
     if printf '%s\n' "$_hw" | grep -Fxq 'alive=0'; then break; fi
     [ -f "$_f" ] || continue
-    _st=$(grep -E '^(state|screen|soff|soff_keep|game_pkg|reason|fg|fgsrc|fgtype|alpha|acnf|abkt|app_mode|app_big|app_little|app_gpu|pid|capbe|dlt|batt|bcut|stall|psib|avg10|psiv|temp|skin|adpf|cur|pw|chg|psi|th|psifrz|strat|ntier|smart|fsm|prime|still|sup|cat|src|gsrc|fsmrs|fsmw|hr|hrv|hrs|hrh|catcpu|catgpu|lrn|lim|lmsrc|limt0|liml0|limt1|liml1|limt2|liml2|supup|supfall|supbusy|suprel|supstuck0|supstuck1|supstuck2|supstuck3|tick|fgprobe|gminw|cminw|cminf|cminpaused|cming)=' "$_f" 2>/dev/null)
+    _st=$(grep -E '^(state|screen|soff|soff_keep|game_pkg|reason|fg|fgsrc|fgtype|alpha|acnf|abkt|app_mode|app_big|app_little|app_gpu|pid|capbe|dlt|batt|bcut|stall|psib|avg10|psiv|temp|skin|adpf|cur|pw|chg|psi|th|psifrz|strat|ntier|smart|fsm|prime|still|sup|cat|src|gsrc|fsmrs|fsmw|hr|hrv|hrs|hrh|catcpu|catgpu|lrn|lim|lmsrc|limt0|liml0|limt1|liml1|limt2|liml2|supup|supfall|supbusy|suprel|supstuck0|supstuck1|supstuck2|supstuck3|tick|fgprobe|gminw|cminw|cminf|cminpaused|cming|kt_active|kt_writes)=' "$_f" 2>/dev/null)
     [ -n "$_st" ] && break
   done
   if [ -n "$_st" ]; then
@@ -339,6 +345,7 @@ cfg_get() {
       sub(/[[:space:]]*#.*$/, "", v)
       gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
       if (v ~ /^"[^"]*"$/ || v ~ /^\047[^\047]*\047$/) v = substr(v, 2, length(v) - 2)
+      if (k == "KERNEL_TUNE" && v == "3") v = "2"
       val[k] = v
     }
     END {
@@ -479,12 +486,7 @@ cfg_set() {
       BG_TRIM_INTERVAL) [ "$_v" -ge 30 ] && [ "$_v" -le 600 ] || die "RANGE" ;;
       DRAIN_HIGH)     [ "$_v" -ge 5 ] && [ "$_v" -le 40 ] || die "RANGE" ;;
       FSM_TICK_S)     [ "$_v" -ge 1 ] && [ "$_v" -le 60 ] || die "RANGE" ;;
-      GPU_MOD_PCT)    [ "$_v" -ge -1 ] && [ "$_v" -le 100 ] || die "RANGE" ;;
-      GMU_MIN_PWRLVL|GMU_MAX_PWRLVL) [ "$_v" -ge -1 ] && [ "$_v" -le 64 ] || die "RANGE" ;;
-      KERNEL_TUNE)    [ "$_v" -ge 0 ] && [ "$_v" -le 3 ] || die "RANGE" ;;
-      KT_UP0|KT_UP1|KT_UP2|KT_UP3|KT_DN0|KT_DN1|KT_DN2|KT_DN3)
-                      is_uint "$_v" && [ "$_v" -le 20000 ] || die "RANGE" ;;
-      KT_UM0|KT_UM1|KT_UM2) [ "$_v" -ge 0 ] && [ "$_v" -le 100 ] || die "RANGE" ;;
+      KERNEL_TUNE)    [ "$_v" -ge 0 ] && [ "$_v" -le 2 ] || die "RANGE" ;;
       *)              [ "$_v" -ge 1 ] && [ "$_v" -le 100 ] || die "RANGE" ;;
     esac
     # 温控的迟滞带：恢复线必须低于触发线，否则温度在阈值附近会逐档来回抖。
@@ -572,6 +574,11 @@ cmd_conf_import_many() {
     case "$_kv" in *=*) ;; *) CONF="$_orig"; rm -f "$_tmp"; die "BAD_KV" ;; esac
     _k=${_kv%%=*}; _v=${_kv#*=}
     [ -n "$_k" ] || { CONF="$_orig"; rm -f "$_tmp"; die "BAD_KV"; }
+    # 老备份仍可导入，但这些已移除的选项不落盘也不重新启用。
+    case "$_k" in
+      GPU_MOD_PCT|GMU_MIN_PWRLVL|GMU_MAX_PWRLVL|KT_UP[0-3]|KT_DN[0-3]|KT_UM[0-2]|KT_HISPEED) continue ;;
+    esac
+    [ "$_k:$_v" != "KERNEL_TUNE:3" ] || _v=2
     if ! is_key "$_k" && [ "$_k" != CPU_GOVERNOR ]; then
       CONF="$_orig"; rm -f "$_tmp"; die "BAD_KEY"
     fi
@@ -735,7 +742,7 @@ preset_apply() {
   _add TH_LOW           "$(_preset_val default_th_low)"
   _add PSI_GAIN         "$(_preset_val default_psi_gain)"
   _add CPU_FLOOR_M      "$(_preset_val default_cpu_floor_m)"
-  # KTU 对齐：预设只写 CPU/GPU 上限与仍保留的策略键，不再打开动态封顶。
+  # 预设只写 CPU/GPU 上限与仍保留的策略键，不再打开动态封顶。
   _add TH_CAP           0
   _add PSI_ADAPT        0
   _add CHG_UNCAP        1

@@ -29,7 +29,7 @@ UI 不再暴露的键，核心要在 `load_cfg()` 末尾**固定默认值、不�
 CHG_UNCAP = 0        充电不限制（已移除功能）
 TH_CAP    = 0        主动温控（已移除功能）
 FSM_GAME_HINT = 1    游戏放开（固定开，不可配）
-BG_LIGHT  = 0        后台压制（KTU 对齐固定关，不再写 cpuset/uclamp）
+BG_LIGHT  = 0        后台常驻分组调节固定关闭
 CAP_MIN_FOLLOW / CAP_MIN_LO/HI/PCT_LO/PCT_HI
 CPU_MIN_PCT_BIG/MID2/MID/LITTLE
 CPU_FLOOR_M / CAP_BACKEND

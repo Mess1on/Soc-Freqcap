@@ -29,6 +29,7 @@ static int  g_thm_scanned;
 static struct adapt g;
 static long g_prev_total;     /* PSI total 上一次的读数（µs） */
 static long g_prev_mono;
+static long g_thm_at = -1;
 
 static long adapt_mono(void) {
   struct timespec ts;
@@ -161,6 +162,7 @@ void adapt_init(void) {
   g_prev_total = 0;
   g_thm_n = 0;
   g_thm_scanned = 0;
+  g_thm_at = -1;
 }
 
 /* ---- 纯步进逻辑：喂数就能验，不碰任何文件 ---------------------------- */
@@ -336,7 +338,8 @@ void adapt_apply(struct adapt *a, const struct adapt_cfg *c, int stall, int temp
 /* 采一轮。返回 1 表示"生效封顶和上一轮不一样了"，调用处据此重算并 force 写。
  * 签名只取 delta 与充电地板两项，偏移没变、步数变了（比如 PSI 从 1 档换到
  * 2 档同时温控补回 1 档）时封顶其实没动，没必要重写一遍节点。 */
-int adapt_tick_ex(const struct adapt_cfg *c, int dt, int allow_base, int advance) {
+int adapt_tick_cadence(const struct adapt_cfg *c, int dt, int allow_base, int advance,
+                       int thermal_interval) {
   long now = adapt_mono();
   g.now = (int)now;
 
@@ -379,7 +382,10 @@ int adapt_tick_ex(const struct adapt_cfg *c, int dt, int allow_base, int advance
   g.psi_valid = valid;
   g_prev_mono = now;
 
-  g.temp_m = hottest_zone(g_thm_dir);
+  if (g_thm_at < 0 || now < g_thm_at || now - g_thm_at >= thermal_interval) {
+    g.temp_m = hottest_zone(g_thm_dir);
+    g_thm_at = now;
+  }
   g.charging = battery_charging(g_batt_path);
   int capacity = -1;
   char cb[32];
@@ -388,6 +394,7 @@ int adapt_tick_ex(const struct adapt_cfg *c, int dt, int allow_base, int advance
     if (v >= 0 && v <= 100) capacity = v;
   }
 
+  g.capacity = capacity;
   /* 交权态（游戏/满血/熄屏）：传感器照采，但步进机不推进、借期不续。
      否则游戏里 8 拍攒下 +10%，出游戏后会白拿 30~60 秒。 */
   if (!advance) {
@@ -410,6 +417,10 @@ int adapt_tick_ex(const struct adapt_cfg *c, int dt, int allow_base, int advance
   /* 地板值本身也要参与比较：CHG_PCT 从 90 调到 100 时 delta 没变，
      但生效封顶变了。 */
   return prev.delta != g.delta || prev.chg_on != g.chg_on || prev.chg_pct != g.chg_pct;
+}
+
+int adapt_tick_ex(const struct adapt_cfg *c, int dt, int allow_base, int advance) {
+  return adapt_tick_cadence(c, dt, allow_base, advance, 0);
 }
 
 int adapt_tick(const struct adapt_cfg *c, int dt, int allow_base) {

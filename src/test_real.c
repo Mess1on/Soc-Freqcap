@@ -768,6 +768,94 @@ static void sf_test_walt_follow(void) {
   g_npol = save_n;
 }
 
+/* Beta9 的窄口验收：只用临时文件，不启动守护，也不写系统节点。 */
+static int sf_beta9_checks(const char *dir) {
+  char node[320], other[320], journal[320];
+  if (snprintf(node, sizeof node, "%s/rate", dir) >= (int)sizeof node ||
+      snprintf(other, sizeof other, "%s/platform", dir) >= (int)sizeof other ||
+      snprintf(journal, sizeof journal, "%s/ktune.saved", dir) >= (int)sizeof journal)
+    return 2;
+
+  sf_check(ktune_preset_rate(2, 0, KT_UP, 200) == 450 &&
+           ktune_preset_rate(2, 3, KT_UP, 1200) == 1250 &&
+           ktune_preset_rate(1, 0, KT_UP, 1700) == 1700,
+           "原版预设最多新增 250µs 升频间隔，不缩短原厂高值", NULL);
+  sf_check(ktune_preset_rate(2, 0, KT_DOWN, 500) == 500 &&
+           ktune_preset_rate(2, 3, KT_DOWN, 4000) == 1000 &&
+           ktune_preset_rate(1, 3, KT_DOWN, 0) == 0,
+           "原版预设保留原厂短降频间隔", NULL);
+  struct ktune_node nodes[2] = {{.before = 400, .want = 600}, {.before = 450, .want = 650}};
+  snprintf(nodes[0].path, sizeof nodes[0].path, "%s", node);
+  snprintf(nodes[1].path, sizeof nodes[1].path, "%s", other);
+  if (write_text_file(node, "400\n") || write_text_file(other, "450\n")) return 2;
+  sf_check(ktune_commit(journal, nodes, 2) == 2 && read_num(node) == 600 &&
+           read_num(other) == 650 && access(journal, F_OK) == 0, "先保存，再写入两条调优节点", NULL);
+  if (write_text_file(other, "700\n")) return 2;
+  sf_check(!ktune_restore_at(journal) && read_num(node) == 400 && read_num(other) == 700 &&
+           access(journal, F_OK) != 0, "交权恢复模块值，保留外部新值", NULL);
+  sf_check(ktune_commit("/proc/socfreq_beta9_no_ledger", nodes, 2) < 0 && read_num(node) == 400,
+           "账本无法写入时节点不动", NULL);
+
+  struct policy p = {.hw_min = 600000, .hw_max = 3500000, .cap = 2000000,
+                     .max_before = 2800000, .max_owned = 2000000};
+  sf_check(cpu_cap_handoff_target(&p, 2000000) == 2800000 &&
+           cpu_cap_handoff_target(&p, 1400000) == 0, "游戏恢复接管前上限且不抬厂商低帽", NULL);
+  sf_check(cpu_cap_limit_raise(&p, 2000000, 3200000) == 2800000 &&
+           cpu_cap_limit_raise(&p, 2000000, 2400000) == 2400000,
+           "日用放宽不得超过接管前的厂商上限", NULL);
+  cpu_cap_observe(&p, 1400000);
+  sf_check(!p.max_owned && !p.max_before && p.cap == 2000000 &&
+           cpu_cap_handoff_target(&p, 2000000) == 0, "外部改帽不污染配置，也不因同值取得归属", NULL);
+  sf_check(lim_opp_safe(&p, 2000000, 1850000, 800000) &&
+           !lim_opp_safe(&p, 2000000, 1750000, 800000) &&
+           !lim_opp_safe(&p, 2000000, 1850000, 1850000),
+           "仅浅收真实频点，不低于原帽 90% 或挤住最低频", NULL);
+
+  if (write_text_file(node, "500\n")) return 2;
+  g_gpu.max_owner.owned = 1;
+  g_gpu.max_owner.written = 500;
+  g_gpu.max_owner.before = 700;
+  gpu_release_node(node, &g_gpu.max_owner);
+  sf_check(!g_gpu.max_owner.owned && read_num(node) == 700, "GPU 交权还原自己的原始节点值", NULL);
+  g_gpu.max_owner.owned = 1;
+  gpu_release_node(node, &g_gpu.max_owner);
+  sf_check(!g_gpu.max_owner.owned && read_num(node) == 700, "GPU 外部更新后交权不再写节点", NULL);
+
+  long quiet = 0;
+  sf_check(!lim_should_trim(&quiet, 1000, 15, 0) && !lim_should_trim(&quiet, 3700, 15, 0) &&
+           lim_should_trim(&quiet, 4000, 15, 0), "连续低载 3 秒才收紧", NULL);
+  sf_check(lim_should_trim(&quiet, 5000, 45, 1) && !lim_should_trim(&quiet, 6000, 58, 1) &&
+           !quiet && !lim_should_trim(&quiet, 7000, -1, 1), "负载回升或采样失效立即退让", NULL);
+  unsigned char map[MAX_CORES] = {1, 1, 1};
+  long total[MAX_CORES] = {200, 200, 0}, idle[MAX_CORES] = {105, 195, 0};
+  long pt[MAX_CORES] = {100, 100, 0}, pi[MAX_CORES] = {100, 100, 0};
+  sf_check(lim_policy_load(map, total, idle, pt, pi) == 95, "单核高载不被簇平均稀释", NULL);
+  total[2] = 30;
+  sf_check(lim_policy_load(map, total, idle, pt, pi) < 0 &&
+           lim_core_load(210, 95, 200, 100) < 0, "新在线或计数回退不收紧", NULL);
+
+  cfg.limiter = cfg.limiter_apps = 1;
+  sf_check(limiter_active(), "辅助调速器只在普通固定封顶态有资格运行", NULL);
+  cfg.strategy = 1;
+  sf_check(!limiter_active(), "智能策略不叠加辅助调速器", NULL);
+  cfg.strategy = 0;
+  snprintf(g_state, sizeof g_state, "game");
+  sf_check(!limiter_active(), "游戏禁止辅助调速器接管", NULL);
+  snprintf(g_state, sizeof g_state, "normal");
+
+  g_sm.fsm = SMART_LIGHT_IDLE;
+  g_core_peak = 90;
+  sf_check(smart_tick_ex(20, 10, -1, 1, 0, 0, 1) && g_sm.fsm == SMART_MODERATE,
+           "智能模式在有效单核高载时退出空闲", NULL);
+  for (int i = 0; i < 16; i++) smart_tick_ex(20, 10, -1, 1, 0, 0, 1);
+  sf_check(g_sm.fsm == SMART_MODERATE, "单核仍忙时不在中载与空闲之间抖动", NULL);
+
+  unlink(node);
+  unlink(other);
+  printf("Beta9: 通过 %d，失败 %d\n", sf_passes, sf_fails);
+  return sf_fails ? 1 : 0;
+}
+
 int sf_test_main(void) {
 #ifdef SF_ALGO_ONLY
   printf("socfreqd 算法自检（主机）\n\n");
@@ -1076,20 +1164,9 @@ int sf_test_main(void) {
     cfg.fsm_alpha = save_alpha;
   }
 
-  printf("\n== 限频模式跟随下限（Scene 式）==\n");
-  {
-    int save = cfg.cap_min_follow;
-    cfg.cap_min_follow = 1;
-    cfg.cap_min_lo = 30; cfg.cap_min_hi = 70;
-    cfg.cap_min_pct_lo = 45; cfg.cap_min_pct_hi = 75;
-    sf_check(cap_min_pct_for_load(10, 0) == 0, "低载：下限回硬件最低", NULL);
-    sf_check(cap_min_pct_for_load(50, 0) == 45, "中载：下限 = 封顶 45%", NULL);
-    sf_check(cap_min_pct_for_load(90, 1) == 75, "高载（迟滞高档）：下限 = 封顶 75%", NULL);
-    sf_check(cap_min_pct_for_load(-1, 1) == 0, "读不到负载：不抬下限", NULL);
-    cfg.cap_min_follow = 0;
-    sf_check(cap_min_pct_for_load(90, 1) == 0, "开关关闭：完全不干预", NULL);
-    cfg.cap_min_follow = save;
-  }
+  /* 跟随最低频已移除；固定封顶沿用厂商下限，不必测试不存在的阶梯。 */
+  sf_check(!lim_opp_safe(&(struct policy){.hw_min = 600000, .hw_max = 2000000},
+                        1800000, 1650000, 1650000), "辅助调速器不把封顶贴在系统下限上", NULL);
 
   printf("\n== 智能学习方向信号（fsm_learn_dt）==\n");
   {
@@ -2735,5 +2812,10 @@ sf_algo_tests:
 }
 
 #ifdef SF_TEST
-int main(void) { return sf_test_main(); }
+#include "test_ktune.h"
+int main(int argc, char **argv) {
+  if (argc == 3 && !strcmp(argv[1], "ktune")) return sf_ktune_checks(argv[2]);
+  if (argc == 3 && !strcmp(argv[1], "beta9")) return sf_beta9_checks(argv[2]);
+  return sf_test_main();
+}
 #endif

@@ -41,7 +41,7 @@ fi
 awk '/^_soc_norm\(\)/{f=1} f{print} f&&/^}/{exit}' "$MOD/customize.sh" > "$T/soc_norm.sh"
 # 后面每个场景都要重抠一次：DATA 换成场景自己的目录
 mk_case() {
-  sed -e "s#/data/adb/soc_freqcap#$T/data#g" "$T/block.sh" > "$T/case.sh"
+  sed -e 's#^DATA=/data/adb/soc_freqcap$#DATA="$T/data"#' "$T/block.sh" > "$T/case.sh"
   cat "$T/soc_norm.sh" "$T/case.sh" > "$T/case2.sh" && mv -f "$T/case2.sh" "$T/case.sh"
 }
 runcase() { ( cd "$T" && MODPATH="$T/mod" && . ./case.sh ) >/dev/null 2>&1; }
@@ -71,6 +71,7 @@ chk "$([ -f "$T/data/games.base.txt" ] && echo y)" "y" "同时留下升级基准
 chk "$([ -f "$T/mod/games.txt" ] && echo y || echo n)" "n" \
     "模块目录不留第二份名单（留了就会有人去改那份死的）"
 chk "$(has "$T/data/games.base.txt" com.gone.game && echo y)" "y" "基准 = 本次包里那份"
+chk "$(sed -n 's/^KERNEL_TUNE=//p' "$T/data/socfreq.conf")" 2 "新装保留默认内核调优预设"
 
 echo "== 场景 2：常规升级（包内新增 + 包内下架 + 用户自己增删）=="
 rm -rf "$T/data" "$T/mod"; mkdir -p "$T/data" "$T/mod"
@@ -81,6 +82,8 @@ cp "$T/pkg_v1.txt" "$T/data/games.base.txt"
 mv -f "$T/g2" "$T/data/games.txt"
 # 包里这版：下架 com.gone.game、新增 com.brand.new
 cp "$T/pkg_v2.txt" "$T/mod/games.txt"
+printf 'CPU_PCT_BIG=58\nCPU_PCT_LITTLE=62\nGPU_PCT=40\nKERNEL_TUNE=0\n' > "$T/data/socfreq.conf"
+cp "$MOD/socfreq.conf" "$T/mod/socfreq.conf"
 _c0=$(grep -c '^#' "$T/data/games.txt")
 mk_case; runcase
 chk "$(has "$T/data/games.txt" com.brand.new && echo y)" "y" \
@@ -92,8 +95,17 @@ chk "$(has "$T/data/games.txt" com.stay.game && echo y || echo n)" "n" \
     "用户自己删掉的包不会被下次升级塞回去（它在基准里、也在新包里，不属于新增）"
 chk "$(has "$T/data/games.base.txt" com.brand.new && echo y)" "y" "基准更新成本次包里那份"
 # 注释行不是包名，不参与差集，也就一条都不会被追加进来
+chk "$(sed -n 's/^CPU_PCT_BIG=//p' "$T/data/socfreq.conf")" 58 "升级保留用户超大核封顶"
+chk "$(sed -n 's/^CPU_PCT_LITTLE=//p' "$T/data/socfreq.conf")" 62 "升级保留用户小核封顶"
+chk "$(sed -n 's/^GPU_PCT=//p' "$T/data/socfreq.conf")" 40 "升级保留用户 GPU 封顶"
+chk "$(sed -n 's/^KERNEL_TUNE=//p' "$T/data/socfreq.conf")" 0 "升级不强开内核调优"
 chk "$(grep -c '^#' "$T/data/games.txt")" "$_c0" "合并没有往名单里追加任何注释行"
 
+if [ "${1:-}" = "--beta9" ]; then
+  printf '\n装机/升级首轮检查：%d 项通过，%d 项失败\n' "$pass" "$fail"
+  [ "$fail" -eq 0 ]
+  exit $?
+fi
 echo "== 场景 3：老装机直升（数据目录里没有基准）=="
 rm -rf "$T/data" "$T/mod"; mkdir -p "$T/data" "$T/mod"
 # 老版本装机只有一份 games.txt，没有 base：分不清"用户加的"和"上游删的"

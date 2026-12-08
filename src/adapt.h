@@ -65,6 +65,9 @@ void adapt_init(void);
 int  adapt_tick(const struct adapt_cfg *c, int dt, int allow_base);
 /* advance=0：只采传感器，不推进档位、不续借期（游戏/满血/熄屏交权用）。 */
 int  adapt_tick_ex(const struct adapt_cfg *c, int dt, int allow_base, int advance);
+/* 只给非决策温度采样降频；thermal_interval=0 表示每拍都读。 */
+int  adapt_tick_cadence(const struct adapt_cfg *c, int dt, int allow_base, int advance,
+                        int thermal_interval);
 /* 交权态清零：PSI/温控步数、借期、冷却、delta 全部归零。
    PSI 基线与预热状态保留（和 adapt_reset 不同），回常态不用重新预热。 */
 void adapt_cancel(void);

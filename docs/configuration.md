@@ -15,28 +15,28 @@
 | `CPU_MIN_PCT_BIG/MID2/MID/LITTLE` | 0 | 进阶最低频：把对应簇 `scaling_min_freq` 抬到硬件上限的百分比，0 = 跟随系统；目标夹在硬件最低与当前封顶之间；设过的簇 `CPU_MIN_LOCK` 让位 |
 | `GPU_PCT` | 45 | GPU 封顶百分比 |
 | `STRATEGY` | cap | `cap` 固定百分比封顶；`smart` 六态智能调度，`CPU_PCT_*` 只当天花板 |
-| `APP_SWITCH_TIER` | 0 | 遗留项，默认关：ASB/Kin 没有「切前台预热」这套逻辑。0=关，1/2/3=轻/中/重载；开了才会在每次切前台强行抬档 |
+| `APP_SWITCH_TIER` | 0 | 遗留项，默认关。0=关，1/2/3=轻/中/重载 |
 | `CAMERA_HOLD` / `CAMERA_HOLD_PCT` | 1 / 80 | 相机前台时封顶软钳到本机峰值×N%（够 4K60 不冲满） |
 | `CAMERA_HOLD_PKGS` | 空 | 追加相机包名（逗号分隔），空 = 只用内置表 |
 | `FSM_JOINT` | 1 | zTT：热受限 GAMING 且 GPU≥90% 时削大核 8% |
-| `GAME_CPUSET_FIX` | 0 | 游戏态 top-app cpuset 被收窄时写回全核（1s 节流） |
+| `GAME_CPUSET_FIX` | 0 | 旧键，仅兼容导入；游戏线程分组交还系统 |
 | `GAME_DND` | 0 | 游戏态自动免打扰：进 GAMING 切「仅优先」，离开还原（默认关，改系统行为） |
 | `WIFI_PS` | auto | WiFi 省电：`auto` 不动、`on`/`off` 写 `wlan_pm`（记账，停守护还原） |
 | `PROBE_CADENCE` | 1 | 多窗口扫描节流：重载/高负载 8s、中等 25s、安静 120s（省 fork） |
 | `QUIET_NIGHT` / `QUIET_NIGHT_S` | 1 / 300 | 夜间静默：学到的夜间窗口里息屏，巡检拉长到 N 秒 |
 | `IDLE_UCLAMP` | 18 | 息屏把 background 组 uclamp.max 收到 N%（只压不抬，亮屏还原） |
 | `APP_PROFILE` | 1 | 画像自动匹配：未显式配置的应用落到「其他」档（tool） |
-| `FSM_LEARN` | 1 | 智能模式会话学习：按 ASB 的方向信号漂移 alpha（热/掉电/重载/热否决↑，干净凉快↓） |
+| `FSM_LEARN` | 1 | 按亮屏会话的热、掉电、重载等信号调整 alpha |
 | `FSM_LEARN_RATE` | 100 | 学习率（千分比）：100 = 每次会话只走信号的 10% |
-| `CAP_MIN_FOLLOW` | 0 | 限频模式跟随下限（Scene 式）：上限不变，下限随负载在硬件最低与封顶×N% 之间移动 |
+| `CAP_MIN_FOLLOW` | 0 | 历史设置，当前固定封顶不启用跟随下限 |
 | `CAP_MIN_LO` / `CAP_MIN_HI` | 30 / 70 | 跟随下限的负载阈值（%，带回差） |
 | `CAP_MIN_PCT_LO` / `CAP_MIN_PCT_HI` | 45 / 75 | 中载/高载时下限占当前封顶的百分比 |
-| `FSM_BOUNDS` | 1 | 智能模式封顶模型：1 = ASB/Kin 频阶曲线（包络+级别+本机缩放），0 = 旧的百分比查表 |
+| `FSM_BOUNDS` | 1 | 1 = 频阶包络曲线，0 = 旧百分比查表 |
 | `FSM_ALPHA` | 0 | 包络混合 0~1000：0 均衡、1000 省电 |
 | `FSM_CUR_HEAVY` / `FSM_CUR_MOD` | 150 / 120 | 放电电流闸门（mA），充电或读不到时旁路 |
-| `FSM_GAME_HINT` | 1 | 前台命中游戏名单时直接判 GAMING（Kin/ASB 的 `pkg_agrees`），不再等 GPU 连续 6 拍；分类命中的视频/社交/阅读优先，0 = 只看负载 |
+| `FSM_GAME_HINT` | 1 | 前台命中游戏名单时可直接判游戏档 |
 | `GPU_BOOST_OFF` | 0 | 0 = 允许 GPU Boost；1 = 禁止：同时把下限压回最低档、关掉抬频源头（`dcvs_boost` / `touch_wake` / `force_no_nap` / `devfreq_boost` / 天玑 OPP boost 档），并把高通 KGSL `idle_timer` 从 80ms 收到 48ms（只降不升）；交权态自动还原。旧键 `GPU_MIN_LOCK` 已并入本开关 |
-| `BG_LIGHT` | 0 | 后台分组常驻轻压制（默认关；KTU 对齐不写 cpuset/uclamp）：`background` / `system-background` 的 `uclamp.max` 收到 50/60，`background` cpuset 收窄到最低频簇（与现有掩码取交集，只收窄）；交权态自动还原。默认关，页面不提供开关 |
+| `BG_LIGHT` | 0 | 常驻后台分组调节默认关闭 |
 | `BIG_MIN` | 0 | 1 = 超大核压到最低可用频点（不关核）；游戏/满血/熄屏交还仍放开 |
 | `BIG_OFFLINE` | 0 | 1 = 常态把最高频簇写 `online=0` 真离线；游戏、满血应用、开机满血窗口会先拉回在线（最多等 2.5 秒）再交还，熄屏保持离线。开机完成且满血窗口结束后才执行 |
 | `CPU_MIN_LOCK` | 0 | 1 = 常态把各簇下限压到 `cpuinfo_min`；30s 节流；被平台下限（PPM / powerhint）夹回时按簇退避 60→180→300→600s 重探，插拔电/亮屏立刻重探 |
@@ -216,7 +216,7 @@ PSI 争用、皮肤/外壳温也参与选档；ADPF 从 `/data/adb/soc_freqcap/a
 
 排查"为什么是这个值"时把 `LOG_VERBOSE` 改成 1（隐藏项），恢复每拍明细。
 
-### 前台检测（1:1 Kin `getTopAppFast`）
+### 前台检测
 
 - 主路径：读 `/dev/cpuset/top-app/cgroup.procs`（优先）→ `/dev/cpuset/top-app/tasks`
   → `/proc/<pid>/cmdline`，剥掉 `:xxx` 后缀；**300ms 缓存**，空结果也缓存，
@@ -242,7 +242,7 @@ PSI 争用、皮肤/外壳温也参与选档；ADPF 从 `/data/adb/soc_freqcap/a
 | 优先级（高→低） | 来源 |
 |---|---|
 | 1 | 用户 `CPU_MIN_PCT_*` |
-| 2 | 智能状态包络下限（ASB clampFloor） |
+| 2 | 智能状态包络下限 |
 | 3 | 跟随下限（限频模式，`CAP_MIN_FOLLOW`） |
 | 4 | 动态压制静置下限 |
 | 5 | 硬件最低 |
@@ -250,15 +250,13 @@ PSI 争用、皮肤/外壳温也参与选档；ADPF 从 `/data/adb/soc_freqcap/a
 `floor_pick()` 取最高有效请求 → 过窗口守护（至少比封顶低 N 档）→ `floor_commit()` 唯一写入
 （记账、1 拍后复核、平台夹回退避都在这里）。任何新功能要动下限，只提交请求，不再直接写节点。
 
-### 热源决策 / 相机保持 / zTT / 游戏 cpuset
+### 热源决策 / 相机保持 / zTT
 
-- **热源决策**（移植 Kin `ThermalDecision`）：皮肤 5–70℃ 时按 `皮肤+(60−47)` 对齐结温刻度，
+- **热源决策**：皮肤 5–70℃ 时按 `皮肤+(60−47)` 对齐结温刻度，
   结温 ≥100℃ 强制到 veto；**两源打架**（结温到硬顶、皮肤侧仍认为没到）时，负载驱动的状态迁移
   多要一拍确认，热降 SUSTAINED 不受影响。
 - 相机保持：相机在前台 → 封顶软钳到 `hwmax × CAMERA_HOLD_PCT%`（默认 80），不冲满。
 - zTT 联合决策：GAMING 且 GPU≥90、同时热受限（CPU 温度 ≥ 压频起始或 ADPF ≥85）→ 大核再削 8%。
-- 游戏 cpuset 矫正：游戏态发现 `top-app/cpus` 被收窄 → 写回全核（`/dev/cpuset/cpus`、
-  `top-app`、`foreground`），1 秒节流防乒乓。
 
 ### 游戏免打扰 / WiFi 省电
 
@@ -273,20 +271,20 @@ PSI 争用、皮肤/外壳温也参与选档；ADPF 从 `/data/adb/soc_freqcap/a
 ### 探测节流 / 夜间静默 / 空闲 uclamp / 画像
 
 - **探测节流**（`PROBE_CADENCE`）：只有"游戏不是顶层包"时才需要扫多窗口，按活动度分 8s/25s/120s
-  三档缓存（ASB V64 同思路），省掉大量 dumpsys fork；关掉就回到每次强制扫描。
+  三档缓存避免频繁调用系统探测；关掉则每次强制扫描。
 - **夜间静默**（`QUIET_NIGHT`）：学到的夜间窗口（或固定 23–6）里息屏，巡检间隔拉长到
   `QUIET_NIGHT_S`（默认 300s），屏幕唤醒检测也随之变慢，夜里没人看屏幕。
 - **空闲 uclamp**（`IDLE_UCLAMP=18`）：息屏把 `background` / `system-background` 的
-  `uclamp.max` 收到 18%（只压不抬，写进账本，亮屏还原）。对应 ASB V64 的 DEEP_IDLE 背景封顶：
+  `uclamp.max` 收到 18%（只压不抬，写进账本，亮屏还原）：
   一个被唤醒的同步任务不能再向调度器要三成峰值算力。
 - **画像自动匹配**（`APP_PROFILE`）：前台应用按 `游戏名单 → 视频/社交/阅读 → 其他(tool)` 自动归画像；
   显式 `app_modes.conf` 档位优先。「其他」档的数值用 `app_categories.conf` 的
   `tool_cpu` / `tool_cpu_big` / `tool_gpu` 配（默认 0 = 不覆盖）。切换时会打
   `前台: com.x → 画像档[tool]`。
 
-### 智能模式会学习（`FSM_LEARN`，完整 ASB Smart）
+### 智能模式会话学习（`FSM_LEARN`）
 
-走的是 ASB 那套分桶学习，不是每次会话随手调一点：
+学习按亮屏会话分桶，不在每拍随意调整：
 
 分桶：`bucket = daypart*2 + 是否周末`，共 12 个。
 daypart 六段：睡(0-6) / 醒(6-9) / 上午(9-12) / 白天(12-17) / 傍晚(17-21) / 深夜(21-24)。
@@ -313,7 +311,7 @@ daypart 六段：睡(0-6) / 醒(6-9) / 上午(9-12) / 白天(12-17) / 傍晚(17-
 探索：已过门控的桶有 4% 概率给本会话 ±60 的扰动；会话结束按实测均流与该桶基线比，
 省电侧真省到奖 +8、没省到罚 −8，性能侧反之。
 
-**覆盖层（第二组，全部按 ASB 语义）**：
+**覆盖层（第二组）**：
 
 - 低电：≤`BATT_LOW` 闩住、≥40% 或充电才解除；危急档（≤`BATT_CRIT`）α≥900，普通低电 800；
 - 充电：电池 ≥41.5℃ → α≥800（护温）；息屏 → α≥850（满速充）；亮屏且凉(<39℃，超快充 38℃)
@@ -328,9 +326,9 @@ daypart 六段：睡(0-6) / 醒(6-9) / 上午(9-12) / 白天(12-17) / 傍晚(17-
 日志：`智能学习：桶7 alpha 512→520（dt=40 lr=80 探索=0 ...）`；
 状态里 `alpha` / `acnf` / `abkt` 分别看生效值、置信度、当前桶。
 
-### 限频模式的"跟随下限"（Scene 式，`CAP_MIN_FOLLOW`）
+### 旧版限频跟随下限（`CAP_MIN_FOLLOW`）
 
-Scene 那种"min/max 都在动"不是锁频，而是在推 cpufreq 的窗口：
+该旧策略设定的是可运行的频率窗口，不是固定在同一频点：
 
 - `scaling_max_freq` 决定 governor 能升到哪（功耗/温度上限）；
 - `scaling_min_freq` 决定能降到哪（响应地板）；
@@ -348,10 +346,10 @@ Scene 那种"min/max 都在动"不是锁频，而是在推 cpufreq 的窗口：
 不会把窗口压成一个点。`CAP_MIN_FOLLOW=0` 回到"下限永远是硬件最低"的老行为。
 智能模式不用这套（它的下限来自 FSM 包络）。
 
-### 智能模式的封顶曲线（对齐 ASB / Kin）
+### 智能模式的封顶曲线
 
 `FSM_BOUNDS=1`（默认）时，六态不再按"用户天花板的百分比"查表，而是走
-ASB 的频阶模型：
+频阶模型：
 
 ```
 状态级别 LEVEL = {0, 0.15, 0.45, 0.72, 0.62, 1.0}   // 深/浅/中/重/持续/游戏
@@ -364,15 +362,14 @@ ASB 的频阶模型：
 - `HEAVY` 与 `SUSTAINED` 的级别差（0.72 vs 0.62）保证热降档不会反而抬频；
 - 用户 `CPU_PCT_*` 仍然是硬天花板：模型给的再高也不会越过它；
 - 用户设了 `CPU_MIN_PCT_*` 时下限用用户的，模型下限让位；
-- `FSM_CUR_HEAVY/FSM_CUR_MOD` 是 ASB 的电流闸门（默认 150/120mA）：放电时才生效，
+- `FSM_CUR_HEAVY/FSM_CUR_MOD` 是放电电流闸门（默认 150/120mA）：放电时才生效，
   充电或读不到电流自动旁路；
 - 热源默认只用 CPU 温度（进 54℃ / 出 48℃），皮肤温与 ADPF 默认关；
 - `FSM_BOUNDS=0` 可退回旧的百分比模型。
 
-### 日志：与 Kin 对齐的「前台」行
+### 「前台」日志
 
-智能模式下，**前台变化 / FSM 状态切换 / 亮屏 60 秒心跳**都会打同一行（格式取自
-`kin-daemon` 的 `scheduler.hpp`）：
+智能模式下，前台变化、FSM 状态切换和亮屏心跳使用同一格式：
 
 ```
 前台: com.tencent.tmgp.sgame 类型=0 FSM=GAMING
@@ -532,7 +529,7 @@ MediaProvider 的一套权限，root 写进去的文件应用侧未必读得到�
 
 ## 动态封顶（已移除）
 
-> KTU 对齐后核心固定关闭此功能：只写 `scaling_max_freq`，不写调速器、uclamp、cpuset、最低频或节点权限。以下内容仅作历史配置说明。
+> 核心固定关闭此历史功能。以下内容只用于解读旧配置。
 
 仅 `STRATEGY=cap` 生效；智能模式由六态 FSM 独占，动态封顶整体让位。
 开关在「Boost 与压制」页。预设值就是最优解，压制不压低它，
@@ -580,50 +577,21 @@ MediaProvider 的一套权限，root 写进去的文件应用侧未必读得到�
    `adapt` 里不再需要 `gov_*_hispeed_*` 行。轻量风格整个跳过调速器、uclamp 和 cpuset，
    只留封顶。
 
+### 日用内核调优（`KERNEL_TUNE`）
+
+仅在日用亮屏固定限频时生效。`0` 关闭，`1` 均衡，`2` 省电（默认）。
+使用内置升／降频节奏预设，只有当前调速器暴露对应节点才写入。旧自定义档会按省电使用。
+参见 [日用内核调优](kernel-tune.md)。
+
 ### 辅助调速器（`LIMITER`）
-
-思路来自 Scene 的 Limiter：内核自带的调速器在某些场景要么太冲、要么太钝，
-这一层在用户态按实测负载自己算一个上限，直接写 `scaling_max_freq`。
-
-```
-目标 = 需求频率 + 固定余量
-```
-
-余量是**固定值**不是百分比，这是 Scene 文档里专门论证过的取舍：低频时余量占比大（敢降），
-高频时占比小（收着）。参数全自动，不用调：
-
-- 余量 = 本簇硬件上限的 1/12（约 8%），夹在 150~350MHz；超过本簇上限 70% 的高频段再减半。
-  4.32G 的簇 → 345MHz（高频段 172），2.4G → 192（96），1.9G → 152（76）。
-  这套量级是从 Scene 真实 `profile.json` 反推的（mt6895 上 500 / 300→150 分段），
-  不写死任何具体频率，所以换什么 SoC 都能用。
 
 | 键 | 默认 | 说明 |
 |---|---|---|
-| `LIMITER` | 0 | 总开关 |
-| `LIMITER_APPS` | 1 | 普通应用里启用 |
-| `LIMITER_GAMES` | 0 | 游戏里也启用；满血应用始终交还 |
-| `LIMITER_SAMPLE` | 0 | 0 = perf event / 1 = `/proc/stat` / 2 = `/proc/schedstat` |
-| `LIMITER_MARGIN` | 0 | 0 = 自动；填 100~600 可手动覆盖（MHz） |
-| `LIMITER_SMOOTH` | 8 | 平滑窗口（拍）；升频立刻跟，降频慢慢来 |
-| `LIMITER_PREFER` | 2 | 1 省电 / 2 平衡 / 3 性能 |
+| `LIMITER` | 0 | 总开关，默认不增加采样 |
+| `LIMITER_APPS` | 1 | 总开关开启后允许在普通日用应用生效；旧配置的显式 `0` 仍保留 |
 
-三种采集：perf event 用 `PERF_COUNT_HW_CPU_CYCLES` 直接量"这段时间跑了多少周期"，
-最准；打不开（SELinux/内核限制）会自动退回 `/proc/stat`，实际用的哪条写在 `status` 的
-`lmsrc`，页面「实时」那一行也会显示。`/proc/schedstat` 只统计真正在跑任务的时长。
-
-几条行为约定：
-
-- 1 秒一拍。比 Scene 的 perf event（10ms）粗，我们压的是功耗不是帧率。
-- 目标落在"硬件最低 + 一个余量"以下时，这一簇本来就没多少活，把上限交还用户封顶，
-  让内核自己待机，不会把簇钉在最低频。进出这个状态有 25% 回差 + 2 拍驻留。
-- 熄屏、插电不封顶时始终交还系统。
-- 已知差异：只做 `upper`（控上限），Scene 的 `bottom`/`full` 没做；`margins` 分频段余量
-  用"高频段减半"近似；`core_ctl` 关核没做。
-
-`core_ctl` / `migt` / `metis` 这类核心拓扑和厂商调度参数没有跨芯片通用值，
-本版不写；`cpuset` 只在探测到 policy 时写 `cpus` 掩码，不移动
-`tasks`/`cgroup.procs`。节点不存在或语义不一致时直接跳过，避免把别的
-机型的参数套到本机。
+固定限频、亮屏、未插电的普通应用才使用 `/proc/stat`，以簇内最忙在线核为准。低于 35% 持续 3 秒才尝试下一个真实频点，额外压幅不超过原封顶的 10%，并给系统最低频留出余量；频表太疏、没有模块持有的上限时不动。任何核达到 55%、样本失效或切换前台时撤掉额外收紧。智能、游戏、满血、熄屏不运行这层辅助调速器。
+旧 `LIMITER_GAMES`、`LIMITER_SAMPLE`、`LIMITER_MARGIN`、`LIMITER_SMOOTH` 和 `LIMITER_PREFER` 可留在配置里，不再参与决策。
 
 **与其它功能的边界**（避免互相拉锯的规则）：
 

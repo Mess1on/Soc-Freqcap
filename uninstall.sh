@@ -327,6 +327,26 @@ if [ -f "$SNAP" ]; then
   rm -f "$SNAP"
 fi
 
+# 调优账本在 tmpfs；守护缺失时只还原仍等于模块写入值的节点。
+KTUNE=/dev/soc_freqcap/ktune.saved
+if [ -r "$KTUNE" ]; then
+  _kleft=0
+  while read -r _kn _kb _kw; do
+    case "$_kn" in
+      /sys/devices/system/cpu/*/up_rate_limit_us|/sys/devices/system/cpu/*/down_rate_limit_us|/sys/devices/system/cpu/*/hispeed_load) ;;
+      *) _kleft=1; continue ;;
+    esac
+    case "$_kb:$_kw" in :*|*:|*[!0-9:]*) _kleft=1; continue ;; esac
+    [ -e "$_kn" ] || { _kleft=1; continue; }
+    _kc=$(cat "$_kn" 2>/dev/null) || { _kleft=1; continue; }
+    [ "$_kc" = "$_kw" ] || continue
+    if ! printf '%s\n' "$_kb" > "$_kn" 2>/dev/null || [ "$(cat "$_kn" 2>/dev/null)" != "$_kb" ]; then
+      _kleft=1
+    fi
+  done < "$KTUNE"
+  [ "$_kleft" = 0 ] && rm -f "$KTUNE"
+fi
+
 # MTK GPU limit_table 快照：守护没走正常退出时先写回，再删。
 # 这是 procfs 命令节点，不在 nodes.saved 的"路径=值"账本里。
 GSNAP="$DATA/run/gpu_mtk.saved"
@@ -336,13 +356,26 @@ if [ -f "$GSNAP" ]; then
   _gf=$(sed -n 's/^floor=//p' "$GSNAP" 2>/dev/null | head -n 1)
   [ -n "$_gc" ] || _gc=-1
   [ -n "$_gf" ] || _gf=-1
+  _goc=$(sed -n 's/^owned_ceil=//p' "$GSNAP")
+  _gof=$(sed -n 's/^owned_floor=//p' "$GSNAP")
+  _gpc=$(sed -n 's/^prev_ceil=//p' "$GSNAP")
+  _gpf=$(sed -n 's/^prev_floor=//p' "$GSNAP")
+  _limit=/proc/gpufreqv2/limit_table
   case "$_id" in
     ''|*[!0-9]*) ;;
-    *) [ -e /proc/gpufreqv2/limit_table ] \
-         && printf 'set %s %s %s\n' "$_id" "$_gc" "$_gf" \
-            > /proc/gpufreqv2/limit_table 2>/dev/null ;;
+    *) if [ -r "$_limit" ]; then
+         _row=$(awk -v id="$_id" 'NF == 7 && $1 == id { print $4, $5; exit }' "$_limit")
+         if [ -n "$_row" ]; then
+           if [ -z "$_goc" ] || [ "$_row" = "$_goc $_gof" ] || [ "$_row" = "$_gpc $_gpf" ]; then
+             printf 'set %s %s %s\n' "$_id" "$_gc" "$_gf" > "$_limit" 2>/dev/null
+             _row=$(awk -v id="$_id" 'NF == 7 && $1 == id { print $4, $5; exit }' "$_limit")
+             [ "$_row" = "$_gc $_gf" ] && rm -f "$GSNAP"
+           else
+             rm -f "$GSNAP"  # 同一层已被厂商改写
+           fi
+         fi
+       fi ;;
   esac
-  rm -f "$GSNAP"
 fi
 
 # 还原窗口里看门狗/守护可能又被拉起来了：再停一遍，确保没有进程在
@@ -356,7 +389,7 @@ stop_procs KILL
 _rem=0
 for _j in "$DATA/run/nodes.saved" "$DATA/run/perms.saved" "$DATA/run/govs.saved" \
           "$DATA/run/cpuset.saved" "$DATA/run/uclamp.saved" "$DATA/run/bgcgroup.saved" \
-          "$DATA/run/bigoffline.saved" "$DATA/run/ppm.saved" "$DATA/run/msm.saved" \
+          "$DATA/run/bigoffline.saved" "$DATA/run/ppm.saved" "$DATA/run/msm.saved" "$GSNAP" \
           "$MODDIR/run/nodes.saved" "$MODDIR/run/perms.saved" "$MODDIR/run/govs.saved" \
           "$MODDIR/run/cpuset.saved" "$MODDIR/run/uclamp.saved" "$MODDIR/run/bgcgroup.saved" \
           "$MODDIR/run/bigoffline.saved" "$MODDIR/run/ppm.saved" "$MODDIR/run/msm.saved"; do
