@@ -1085,7 +1085,7 @@ function humanize(err) {
 var ROOTS = ['/data/adb/modules/soc_freqcap', '/data/adb/ap/modules/soc_freqcap'];
 var nativeBridge = typeof SOC_APP_NATIVE !== 'undefined' ? SOC_APP_NATIVE : null;
 var IS_APP = !!nativeBridge;
-var apiRoot = null, rootProbe = null;
+var apiRoot = null, apiShPath = null, rootProbe = null;
 var bridgeNonce = Date.now().toString(36) + Math.random().toString(36).slice(2);
 var bridgeSeq = 0;
 
@@ -1135,35 +1135,30 @@ function findRoot() {
   if (IS_APP) {
     var installed = nativeBridge.moduleRoot ? nativeBridge.moduleRoot() : '';
     if (ROOTS.indexOf(installed) >= 0) return Promise.resolve(installed);
-    /* 模块装在别的路径（或 native 还没连上）时别直接报错，先按默认路径试 */
     return Promise.resolve(installed || ROOTS[0]);
   }
   if (apiRoot) return Promise.resolve(apiRoot);
   if (rootProbe) return rootProbe;
-  /* 直接跑一次 status 判断模块在不在：比 stat 权限位可靠，
-     KernelSU 的 WebUI 里 -x 判定和文件实际可执行性经常对不上。 */
-  var probe = ROOTS.map(function (r) {
-    return 'if sh ' + q(r + '/webroot/api.sh') +
-      ' status 2>/dev/null | grep -q "^ver="; then printf "%s\\n" ' + q(r) + '; exit 0; fi';
-  }).join('; ') + '; exit 0';
-  /* 逐个根目录直接跑 status，只看 stdout：不同管理器对 errno 的处理差别很大
-     （KernelSU 有时把管道里最后一个命令的退出码当 errno，返回 1 但其实有输出），
-     所以"能拿到 ver=" 就认，不纠结 errno。 */
+
+  /* 逐个根目录试两处：模块根 api.sh（当前布局）、webroot/api.sh（旧布局）。
+     只看 stdout 有没有 ver=，不纠结 errno。 */
+  function probeOne(root, sub) {
+    return rawExec('sh ' + q(root + sub) + ' status').then(function (r) {
+      return String((r && r.stdout) || '').indexOf('ver=') >= 0;
+    }).catch(function () { return false; });
+  }
   function tryRoot(i) {
     if (i >= ROOTS.length) return Promise.reject(new Error('E/NO_MODULE'));
-    return rawExec('sh ' + q(ROOTS[i] + '/webroot/api.sh') + ' status').then(function (r2) {
-      var o = String((r2 && r2.stdout) || '');
-      if (o.indexOf('ver=') >= 0) { apiRoot = ROOTS[i]; return ROOTS[i]; }
-      return tryRoot(i + 1);
+    return probeOne(ROOTS[i], '/api.sh').then(function (ok) {
+      if (ok) { apiRoot = ROOTS[i]; apiShPath = ROOTS[i] + '/api.sh'; return ROOTS[i]; }
+      return probeOne(ROOTS[i], '/webroot/api.sh').then(function (ok2) {
+        if (ok2) { apiRoot = ROOTS[i]; apiShPath = ROOTS[i] + '/webroot/api.sh'; return ROOTS[i]; }
+        return tryRoot(i + 1);
+      });
     });
   }
-  rootProbe = rawExec(probe).then(function (r) {
-    rootProbe = null;
-    var line = String(r.stdout || '').split('\n').map(function (x) { return x.trim(); })
-      .filter(function (x) { return ROOTS.indexOf(x) >= 0; })[0];
-    if (line) { apiRoot = line; return line; }
-    return tryRoot(0);
-  }).catch(function (e) { rootProbe = null; return tryRoot(0); });
+  rootProbe = tryRoot(0).then(function (r) { rootProbe = null; return r; },
+                             function (e) { rootProbe = null; throw e; });
   return rootProbe;
 }
 
@@ -1171,7 +1166,8 @@ function api() {
   if (DEMO) return Promise.reject(new Error('E/NO_MODULE'));
   var args = Array.prototype.slice.call(arguments);
   return findRoot().then(function (root) {
-    var cmd = 'sh ' + q(root + '/webroot/api.sh') + ' ' + args.map(q).join(' ') +
+    var shPath = apiShPath || (root + '/api.sh');
+    var cmd = 'sh ' + q(shPath) + ' ' + args.map(q).join(' ') +
       ' 2>&1; _sf_rc=$?; printf "\\n__SOCFREQ_RC__=%s\\n" "$_sf_rc"; exit "$_sf_rc"';
     return rawExec(cmd);
   }).then(function (r) {
