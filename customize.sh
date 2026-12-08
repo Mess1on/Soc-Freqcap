@@ -107,8 +107,10 @@ set_perm "$MODPATH/games.txt"    0 0 0644
 
 # WebUI：index.html 只需读；api.sh 必须可执行。
 # 否则不同管理器的 WebUI 直接 ./api.sh 调用会 permission denied。
-set_perm "$MODPATH/webroot/index.html" 0 0 0644
 set_perm "$MODPATH/webroot/api.sh"     0 0 0755
+# WebUI 已取消：控制台只用 App。旧版本留下的页面文件一并清掉。
+rm -f "$MODPATH/webroot/index.html" "$DATA/webroot/index.html" 2>/dev/null
+rm -f "$MODPATH/webroot/reward-wechat.webp" "$MODPATH/webroot/reward-alipay.webp" 2>/dev/null
 
 # 名单统一成 LF：CRLF 行尾的 \r 会让 api.sh 的 grep -x 整行比对全部失配且不报错。
 if [ -f "$MODPATH/games.txt" ]; then
