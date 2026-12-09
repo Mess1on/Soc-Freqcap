@@ -118,6 +118,7 @@ sealed interface Action {
     data object GameWatch : Action
     data object About : Action
     data object Retry : Action
+    data object AccountOnly : Action
 }
 
 /**
@@ -232,6 +233,7 @@ class MainActivity : ComponentActivity() {
             domStorageEnabled = true
             allowFileAccess = false
             allowContentAccess = false
+            // AssetClient serves the APK resources and rejects other network URLs; SocCloud is separate.
             setSupportZoom(false)
             builtInZoomControls = false
             setSupportMultipleWindows(false)
@@ -258,9 +260,14 @@ class MainActivity : ComponentActivity() {
             Action.CloseMenu -> ui = ui.copy(sheet = false)
             Action.Restart -> openWebAction("restart")
             Action.Logs -> openWebAction("logs")
-            Action.GameWatch -> { ui = ui.copy(sheet = false); actGameWatch() }
+            Action.GameWatch -> { ui = ui.copy(sheet = false); if (!BuildConfig.SOC_PREVIEW) actGameWatch() }
             Action.About -> { ui = ui.copy(sheet = false); actAbout() }
             Action.Retry -> bootstrap()
+            Action.AccountOnly -> {
+                connectedRoot = null
+                ui = ui.copy(overlay = false, loading = false, status = "未连接模块 · 仅浏览", level = Level.WARN)
+                web?.loadUrl(AssetClient.HOME + "?open=" + (++pageLoad) + "&tab=me")
+            }
         }
     }
 
@@ -296,7 +303,7 @@ class MainActivity : ComponentActivity() {
                 ui.copy(overlay = false, loading = false, status = "读取模块状态…", level = Level.WARN)
             }
             web?.loadUrl(AssetClient.HOME + "?open=" + (++pageLoad))
-            if (connection.module != null) maybeAskAccOnce()
+            if (connection.module != null && !BuildConfig.SOC_PREVIEW) maybeAskAccOnce()
         }
     }
 
@@ -650,6 +657,10 @@ private fun Overlay(
                 Spacer(Modifier.height(16.dp))
                 Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                     MiuixButton(btn, dark, primary = true) { onAction(Action.Retry) }
+                }
+                Spacer(Modifier.height(8.dp))
+                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    MiuixButton("仅访问账号", dark, primary = false) { onAction(Action.AccountOnly) }
                 }
             }
         }

@@ -15,6 +15,8 @@
 
 </div>
 
+> 此分支提供 [KTU / 账号 / AI 提示词预览源码](docs/ktu-cloud-preview.md)。正式发布及 OTA 仍由上游主分支维护。
+
 ---
 
 ## 它做什么

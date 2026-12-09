@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
 <title>Soc 智能限频</title>
+<link rel="stylesheet" href="soc-features.css">
 <style>
 .appbar-logo{ width:42px; height:42px; flex:0 0 42px; border-radius:13px; background:#fff;
   display:flex; align-items:center; justify-content:center;
@@ -863,7 +864,8 @@ window.addEventListener('error', function (e) {
   <section class="page" id="p-monitor" data-title="智能监控" data-sub="当前档位与信号">
     <button class="btn ghost sm backbtn" id="monitorBack" type="button">‹ 返回功能</button>
     <div id="monitorBody"></div>
-    <p class="seghint">数据来自守护 status，每 2 秒刷新。</p>
+    <div id="sfFrameMount"></div>
+    <p class="seghint">状态来自守护，每 2 秒刷新；帧采样只在点击后运行。</p>
   </section>
 
   <section class="page" id="p-misc" data-title="其他" data-sub="导入导出与维护">
@@ -910,7 +912,8 @@ window.addEventListener('error', function (e) {
   </section>
 
   <!-- ══════════ 我的 ══════════ -->
-  <section class="page" id="p-me" data-title="我的" data-sub="设备、外观与维护">
+  <section class="page" id="p-me" data-title="我的" data-sub="账号、设备与维护">
+    <div class="card sf-feature" id="sfAccount"></div>
     <div class="card device">
       <div class="device-t" id="devModel">—</div>
       <div class="device-s" id="devSoc">—</div>
@@ -1004,6 +1007,10 @@ window.addEventListener('error', function (e) {
 </div>
 
 </div>
+<script src="soc-context.js"></script>
+<script src="soc-ai-prompts.js"></script>
+<script src="soc-ai-panel.js"></script>
+<script src="soc-features.js"></script>
 <script>
 /* ═══════════════════════════════════════════════════════════
    Soc 智能限频 · WebUI v3
@@ -1811,6 +1818,9 @@ function renderFuncGrid() {
   var box = $('#funcGrid');
   if (!box) return;
   var groups = [
+    { title: 'AI 调节', items: [
+      ['aitune', 'auto', 'AI 调节', '识别当前模式与手机配置 · 整机或单应用']
+    ]},
     { title: '全局配置', items: [
       ['global', 'tune2', '全局配置', '辅助调速、低电、夜间、系统优化']
     ]},
@@ -1868,6 +1878,7 @@ var FUNC_ICONS = {
 };
 
 var ADV_ENTRIES = [
+  { id: 'aitune', label: 'AI 调节', hint: '只适配当前模式，确认后应用' },
   { id: 'capstrategy', label: '限频策略', hint: '强度、游戏、熄屏、核心控制' },
   { id: 'ktune', label: '内核参数调优', hint: '一键选择均衡或省电' },
   { id: 'global', label: '全局配置', hint: '游戏/后台、低电、夜间、温度、系统优化' },
@@ -1904,8 +1915,10 @@ function renderMonitor() {
   stateCard.appendChild(grid);
   box.appendChild(stateCard);
 
-  // AI 学习
-  box.appendChild(el('div', 'secttl', 'AI 学习'));
+  if (socFeatures) socFeatures.frame(document.getElementById('sfFrameMount'));
+
+  // 本地学习，不是云端 AI。
+  box.appendChild(el('div', 'secttl', '本机策略学习'));
   var ai = el('div', 'card list');
   var alpha = num(s.alpha, 0);
   var learn = num(s.learn, -1);
@@ -2950,6 +2963,15 @@ function pickAppMode(a) {
     wrap.appendChild(b);
   });
   body.appendChild(wrap);
+  if (IS_APP && !DEMO && window.SocContext && window.SocContext.isPackage(a.pkg)) {
+    var ai = el('button', 'btn ghost block', 'AI 调节此应用');
+    ai.type = 'button';
+    ai.onclick = function () {
+      closeSheet();
+      openAdv('aitune', false, 'apps', {pkg:a.pkg, label:appName(a.pkg)});
+    };
+    body.appendChild(ai);
+  }
   openSheet('应用场景', body, [
     {
       label: '设为默认', cls: 'ghost', run: function () {
@@ -3105,6 +3127,7 @@ function renderAdvGroup(id) {
   back.onclick = function () { go(route.advParent || 'tune', { replace: true }); };
   body.appendChild(back);
 
+  if (id === 'aitune') { if (socFeatures) socFeatures.ai(body, route.aiTarget); return; }
   if (id === 'ktune') { renderKernelTune(body); return; }
   if (id === 'fsm') { renderSmartStrategy(body); return; }
   if (id === 'smart') { renderSmartSettings(body); return; }
@@ -3146,7 +3169,7 @@ function renderAdvGroup(id) {
 }
 
 /* ── 路由 ───────────────────────────────────────────────── */
-var route = { tab: 'home', adv: null, advParent: null };
+var route = { tab: 'home', adv: null, advParent: null, aiTarget: null };
 var subParents = { monitor: 'tune', misc: 'tune', perf: 'tune' };
 function reportTab(tab) {
   if (nativeBridge && typeof nativeBridge.setTab === 'function') nativeBridge.setTab(tab);
@@ -3162,8 +3185,10 @@ window.sfBack = function () {
 
 function go(tab, opts) {
   opts = opts || {};
+  if (route.adv === 'aitune' && socFeatures) socFeatures.leaveAi();
   route.tab = tab;
   route.adv = null;
+  route.aiTarget = null;
   if (!opts.replace) {
     try { history.pushState({ tab: tab }, '', '#' + tab); } catch (e) {}
   }
@@ -3187,6 +3212,7 @@ function go(tab, opts) {
   if (tab === 'tune') renderFuncGrid();
   if (tab === 'monitor') renderMonitor();
   if (tab === 'misc') renderMisc();
+  if (tab === 'me' && socFeatures) socFeatures.me();
   if (tab === 'apps') {
     renderApps();
     if (!DEMO && store.ready) refreshApps();
@@ -3194,16 +3220,23 @@ function go(tab, opts) {
   window.scrollTo(0, 0);
 }
 
-function openAdv(id, replace, parent) {
+function openAdv(id, replace, parent, aiTarget) {
+  if (id === 'aitune' && parent === 'apps' &&
+      (!aiTarget || !window.SocContext || !window.SocContext.isPackage(aiTarget.pkg))) {
+    go('apps', { replace:true });
+    return;
+  }
+  if (route.adv === 'aitune' && socFeatures) socFeatures.leaveAi();
   route.tab = 'adv';
   route.adv = id;
   route.advParent = parent || 'tune';
+  route.aiTarget = id === 'aitune' && parent === 'apps' ? aiTarget : null;
   renderAdvGroup(id);
   var sec = $('#p-adv');
   var label = '高级';
   for (var i = 0; i < ADV_ENTRIES.length; i++) if (ADV_ENTRIES[i].id === id) label = ADV_ENTRIES[i].label;
   sec.setAttribute('data-title', label);
-  sec.setAttribute('data-sub', '改动立即生效');
+  sec.setAttribute('data-sub', id === 'aitune' ? '只调当前运行模式 · 先预览再应用' : '改动立即生效');
   $$('.page').forEach(function (p) { p.classList.remove('on'); });
   sec.classList.add('on');
   var back = $('#backBtn');
@@ -3212,14 +3245,14 @@ function openAdv(id, replace, parent) {
   $$('#tabbar button').forEach(function (b) { b.classList.remove('on'); });
   reportTab(route.advParent);
   if (!replace) {
-    try { history.pushState({ tab: 'adv', adv: id, parent: route.advParent }, '', '#adv/' + id); } catch (e) {}
+    try { history.pushState({ tab: 'adv', adv: id, parent: route.advParent, aiTarget: route.aiTarget }, '', '#adv/' + id); } catch (e) {}
   }
   window.scrollTo(0, 0);
 }
 
 window.addEventListener('popstate', function (e) {
   var st = e.state || {};
-  if (st.tab === 'adv' && st.adv) { openAdv(st.adv, true, st.parent); return; }
+  if (st.tab === 'adv' && st.adv) { openAdv(st.adv, true, st.parent, st.aiTarget); return; }
   go(st.tab || 'home', { replace: true, fromHistory: true });
 });
 
@@ -3485,7 +3518,8 @@ function renderAll() {
   renderFuncGrid();
   renderDevice();
   if (route.tab === 'apps') renderApps();
-  if (route.tab === 'adv' && route.adv) renderAdvGroup(route.adv);
+  if (route.tab === 'adv' && route.adv && route.adv !== 'aitune') renderAdvGroup(route.adv);
+  if (socFeatures) socFeatures.reconcile();
   scheduleCapsules();
 }
 
@@ -3605,9 +3639,12 @@ function bindEvents() {
   });
 
   document.addEventListener('visibilitychange', function () {
-    if (document.hidden || DEMO) return;
+    if (document.hidden) return;
+    if (socFeatures && (route.tab === 'me' || route.adv === 'aitune')) socFeatures.me();
+    if (socFeatures && route.adv === 'aitune') socFeatures.refreshAiMode(true);
+    if (DEMO) return;
     if (uncertain) reconcileUncertain();
-    else if (store.ready && !saving && !configAction) refreshConf().then(renderAll).catch(function () {});
+    else if (store.ready && !saving && !configAction && route.adv !== 'aitune') refreshConf().then(renderAll).catch(function () {});
     if (store.ready && route.tab === 'apps') refreshApps();
     pollStatus(); pollLive();
   });
@@ -3777,7 +3814,62 @@ function scheduleCapsules() {
 window.addEventListener('resize', scheduleCapsules);
 
 /* ── 启动 ───────────────────────────────────────────────── */
+var socFeatures;
+function applyAiAdvice(draft, changes) {
+  if (!store.ready || DEMO || uncertain || saving || configAction || Object.keys(pending).length) {
+    return Promise.reject(new Error('LOCAL_BUSY'));
+  }
+  if (!window.SocContext.validMode(draft.mode) || store.conf.STRATEGY !== draft.mode) {
+    return Promise.reject(new Error('E/AI_MODE'));
+  }
+  var local = draft.local, args, caps;
+  if (local) {
+    if (!window.SocContext.isPackage(local.pkg) || !/^[0-9a-f]{64}$/.test(local.token)) throw new Error('schema');
+    caps = window.SocContext.mergeCaps(local.current, changes);
+    args = ['ai_app_apply', local.pkg, draft.mode, local.token, caps];
+  } else {
+    args = [draft.mode === 'cap' ? 'ai_cap_apply' : 'ai_apply'];
+    Object.keys(changes).forEach(function (k) {
+      var old = draft.baseline[k];
+      if (old != null && old !== '' && !/^\d{1,8}$/.test(old)) throw new Error('AI_STALE');
+      args.push(k + '=' + (old || '-') + ':' + changes[k]);
+    });
+  }
+  configAction = true;
+  confGen++;
+  return api.apply(null,args).then(function (ack) {
+    if (local) {
+      if (ack.trim() !== 'OK ' + local.pkg + '=' + caps) throw new Error('E/VERIFY');
+      return api('ai_context',local.pkg).then(function (raw) {
+        var observed=parseKV(raw);
+        if (observed.strategy !== draft.mode) throw new Error('E/AI_MODE');
+        if (observed.app_package !== local.pkg || observed.app_caps !== caps) throw new Error('E/VERIFY');
+      });
+    }
+    if (draft.mode === 'cap') return api('ai_context').then(function (raw) {
+      var observed=parseKV(raw);
+      if (observed.strategy !== 'cap' || !Object.keys(changes).every(function (k) { return observed['active_'+k] === String(changes[k]); })) throw new Error('E/VERIFY');
+    });
+    return refreshConf('conf_sync').then(function (snap) {
+      if (!snap || snap.STRATEGY !== draft.mode || !Object.keys(changes).every(function (k) { return snap[k] === String(changes[k]); })) {
+        throw new Error('E/VERIFY');
+      }
+      renderScene(); renderStrength();
+    });
+  }).finally(function () { configAction = false; });
+}
 function boot() {
+  if (window.SocFeatures) socFeatures = window.SocFeatures.mount({
+    mode: function () { return store.conf.STRATEGY; },
+    available: function () { return IS_APP && store.ready && !DEMO; },
+    aiOpen: function () { return route.adv === 'aitune'; },
+    aiVisible: function () { return route.adv === 'aitune' && !document.hidden; },
+    localBusy: function () { return saving || configAction || !!uncertain || Object.keys(pending).length>0; },
+    openMe: function () { go('me'); }, api: api,
+    readConfig: function () { return refreshConf('conf_sync'); },
+    apply: applyAiAdvice,
+    apps: function () { return appData.all.length ? appData.all : appData.apps; }
+  });
   if (IS_APP) {
     document.documentElement.setAttribute('data-embed', 'app');
     if ($('#uninstallBtn')) $('#uninstallBtn').hidden = true;
@@ -3799,8 +3891,9 @@ function boot() {
     DEMO = true;
     seedDemo();
     store.ready = true;
-    $('#pageSub').textContent = noModule ? '演示模式 · 未安装模块' : '预览模式 · 无 root 桥';
+    $('#pageSub').textContent = noModule ? '未连接模块 · 本地预览' : '预览模式 · 无 root 桥';
     renderAll();
+    if (new URLSearchParams(location.search).get('tab') === 'me') go('me', { replace: true });
     return;
   }
 
@@ -3814,6 +3907,7 @@ function boot() {
       setInterval(function () {
         if (document.hidden) return;
         if (uncertain) reconcileUncertain();
+        if (socFeatures && route.adv === 'aitune') socFeatures.refreshAiMode();
         refreshDozeState();
       }, 5000);
       pollLive();

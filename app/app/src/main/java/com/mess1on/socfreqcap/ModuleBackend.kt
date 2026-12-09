@@ -3,7 +3,7 @@ package com.mess1on.socfreqcap
 /** Locate the installed module. Opening the controller never starts or replaces it. */
 object ModuleBackend {
     private const val ID = "soc_freqcap"
-    private val roots = listOf("/data/adb/modules/$ID", "/data/adb/ap/modules/$ID")
+    internal val roots = listOf("/data/adb/modules/$ID", "/data/adb/ap/modules/$ID")
 
     data class Connection(val module: String?, val error: String? = null, val incomplete: Boolean = false)
 

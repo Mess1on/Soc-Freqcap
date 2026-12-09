@@ -1,0 +1,23 @@
+#!/bin/sh
+# Alpine aarch64/musl. Build only; no install, and never starts the daemon.
+set -eu
+cd "$(dirname "$0")/.."
+repo=$(pwd -P)
+[ "$#" -eq 1 ] || { echo 'usage: sh tools/build_ai_app_caps.sh <outside-output-dir>' >&2; exit 2; }
+out=$1
+umask 077
+mkdir -p "$out"
+out=$(cd "$out" && pwd -P)
+case "$out/" in "$repo/"*) echo 'Output must be outside the repository' >&2; exit 2 ;; esac
+tmp=$(mktemp -d "$out/.ai-caps-build.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+trap 'exit 1' HUP INT TERM
+build() {
+  "${CC:-gcc}" -O1 -static -Wl,-z,max-page-size=16384 -I tools/musl_shim "$@" \
+    src/icon.c src/appinfo.c src/adapt.c tools/musl_shim/prop_shim.c -lz
+}
+build -s -o "$tmp/socfreqd" src/socfreqd.c
+build -DSF_TEST -o "$tmp/test_ai_app_caps" src/test_ai_app_caps.c
+build -DSF_TEST -o "$tmp/test_real" src/socfreqd.c
+"$tmp/test_ai_app_caps"
+for f in socfreqd test_ai_app_caps test_real; do mv -fT -- "$tmp/$f" "$out/$f"; done

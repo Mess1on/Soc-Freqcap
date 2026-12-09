@@ -91,6 +91,9 @@ ui_print " "
 # 权限
 set_perm_recursive "$MODPATH" 0 0 0755 0644
 set_perm "$MODPATH/socfreqd"       0 0 0755
+[ ! -f "$MODPATH/ktufps" ] || set_perm "$MODPATH/ktufps" 0 0 0755
+[ ! -f "$MODPATH/scripts/fps_probe.sh" ] || set_perm "$MODPATH/scripts/fps_probe.sh" 0 0 0755
+[ ! -f "$MODPATH/scripts/ai_workload.sh" ] || set_perm "$MODPATH/scripts/ai_workload.sh" 0 0 0755
 set_perm "$MODPATH/service.sh"     0 0 0755
 set_perm "$MODPATH/action.sh"      0 0 0755
 set_perm "$MODPATH/post-fs-data.sh" 0 0 0755
@@ -806,7 +809,12 @@ ask_install_app() {
   ui_print "  超时，按默认安装 App"
 }
 
-ask_install_app
+if [ -f "$MODPATH/soc_freqcap.apk" ]; then
+  ask_install_app
+else
+  WANT_APP=0
+  ui_print "  本包只包含模块，控制台 APK 单独安装。"
+fi
 
 install_app() {
   APK="$MODPATH/soc_freqcap.apk"
@@ -838,8 +846,8 @@ install_app() {
 }
 if [ "$WANT_APP" = "1" ]; then
   install_app
-else
-  ui_print "  跳过 App 安装（只装模块，没有界面）"
+elif [ -f "$MODPATH/soc_freqcap.apk" ]; then
+  ui_print "  跳过内置 App 安装。"
 fi
 
 # 安装完立刻把守护拉起来。

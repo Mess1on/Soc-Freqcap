@@ -40,12 +40,72 @@ class Bridge(private val webView: WebView, private val activity: MainActivity) {
         }
     }
 
+    private val callback = Regex("cb_[a-z0-9]{1,48}")
+    private val packageName = Regex("[A-Za-z0-9_]+(?:\\.[A-Za-z0-9_]+)+")
+    private val sampling = java.util.concurrent.atomic.AtomicBoolean()
+
+    @JavascriptInterface
+    fun cloudAsync(action: String?, payload: String?, cbId: String?) {
+        if (action == null || payload == null || cbId == null || !callback.matches(cbId)) return
+        SocCloud.submit(activity, action, payload) { replyJson(cbId, it) }
+    }
+
+    /** Only the explicitly selected installed app is handed to the foreground sampler. */
+    @JavascriptInterface
+    fun workloadAsync(pkg: String?, cbId: String?) {
+        if (cbId == null || !callback.matches(cbId)) return
+        val root = moduleRoot()
+        if (pkg == null || pkg.length > 160 || !packageName.matches(pkg) || root !in ModuleBackend.roots) {
+            reply(cbId, 2, "", "BAD_TARGET")
+            return
+        }
+        val installed = try {
+            @Suppress("DEPRECATION")
+            activity.packageManager.getApplicationInfo(pkg, 0).enabled
+        } catch (_: Exception) { false }
+        if (!installed) { reply(cbId, 78, "", "BAD_TARGET"); return }
+        if (!sampling.compareAndSet(false, true)) { reply(cbId, 80, "", "SAMPLE_BUSY"); return }
+        val script = "$root/scripts/ai_workload.sh"
+        RootShell.exec("[ -f '$script' ] || exit 78; exec /system/bin/sh '$script' '$pkg'", 20000) { r ->
+            sampling.set(false)
+            reply(cbId, if (r.timeout) -1 else r.code, r.out.orEmpty(), "")
+        }
+    }
+
+    /** Sample the main process of the locally chosen app, not an arbitrary shell command. */
+    @JavascriptInterface
+    fun fpsAsync(pkg: String?, cbId: String?) {
+        if (cbId == null || !callback.matches(cbId)) return
+        val root = moduleRoot()
+        if (pkg == null || pkg.length > 160 || !packageName.matches(pkg) || root !in ModuleBackend.roots) {
+            reply(cbId, 2, "", "BAD_TARGET")
+            return
+        }
+        if (!sampling.compareAndSet(false, true)) {
+            reply(cbId, 2, "", "SAMPLE_BUSY")
+            return
+        }
+        val script = "$root/scripts/fps_probe.sh"
+        val cmd = "[ -f '$script' ] && [ -x '$root/ktufps' ] || exit 78; " +
+            "/system/bin/sleep 5; pid=\$(/system/bin/pidof -s '$pkg') || exit 79; " +
+            "exec /system/bin/sh '$script' \"\$pid\""
+        RootShell.exec(cmd, 17000) { r ->
+            sampling.set(false)
+            reply(cbId, if (r.timeout) -1 else r.code, r.out.orEmpty(), "")
+        }
+    }
+
     private fun reply(cbId: String, code: Int, out: String, err: String) {
-        val json = JSONObject().put("code", code).put("stdout", out).put("stderr", err).toString()
+        replyJson(cbId, JSONObject().put("code", code).put("stdout", out).put("stderr", err))
+    }
+
+    private fun replyJson(cbId: String, json: JSONObject) {
         val key = JSONObject.quote("__sfcb_$cbId")
-        val data = JSONObject.quote(json)
+        val data = JSONObject.quote(json.toString()).replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
         ui.post {
-            if (!activity.isDestroyed) webView.evaluateJavascript("if (window[$key]) window[$key]($data)", null)
+            if (!activity.isDestroyed && webView.url?.startsWith(AssetClient.HOME + "?") == true) {
+                webView.evaluateJavascript("if (window[$key]) window[$key]($data)", null)
+            }
         }
     }
 
