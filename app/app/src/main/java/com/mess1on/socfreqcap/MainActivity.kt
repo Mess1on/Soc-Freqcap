@@ -253,7 +253,13 @@ class MainActivity : ComponentActivity() {
 
     private fun handle(a: Action) {
         when (a) {
-            Action.Reload -> bootstrap()
+            Action.Reload -> {
+                val w = web
+                if (w == null || connectedRoot == null) bootstrap()
+                else w.evaluateJavascript("window.__sfAction && window.__sfAction('refresh')") {
+                    if (!isDestroyed && it != "true") bootstrap()
+                }
+            }
             Action.OpenMenu -> ui = ui.copy(sheet = true)
             Action.CloseMenu -> ui = ui.copy(sheet = false)
             Action.Restart -> openWebAction("restart")
@@ -389,8 +395,7 @@ private fun AppScreen(
     onDismissDialog: () -> Unit
 ) {
     val backdrop = rememberLayerBackdrop()
-    /* 顶栏是 wrap_content，写死 86dp 会小于实际高度，栏就压到内容上。
-       这里用实测高度：栏多高，内容就从多高开始。 */
+    // Measure the native header including its status-bar inset. The WebView must not scroll under it.
     val density = androidx.compose.ui.platform.LocalDensity.current
     var topBarHeight by androidx.compose.runtime.remember {
         androidx.compose.runtime.mutableStateOf(86.dp)
@@ -405,7 +410,7 @@ private fun AppScreen(
         Column(
             Modifier
                 .fillMaxSize()
-                .padding(top = 0.dp, bottom = tabBarSpace)
+                .padding(top = topBarHeight, bottom = tabBarSpace)
         ) {
             if (webView != null) {
                 AndroidView(factory = { webView }, modifier = Modifier.fillMaxSize())
@@ -414,16 +419,7 @@ private fun AppScreen(
         TopBar(
             state, dark, backdrop, onAction,
             modifier = Modifier.onSizeChanged {
-                val dp = with(density) { it.height.toDp() }
-                if (dp != topBarHeight) {
-                    topBarHeight = dp
-                    /* 网页顶部留白由页面自己画：这样顶栏是压在页面内容上的，
-                       玻璃后面透的是页面底色/渐变，不会出现一条纯背景色的断带。 */
-                    webView?.evaluateJavascript(
-                        "document.documentElement.style.setProperty('--sf-top','" + dp.value + "px')",
-                        null
-                    )
-                }
+                topBarHeight = with(density) { it.height.toDp() }
             }
         )
         GlassTabBar(

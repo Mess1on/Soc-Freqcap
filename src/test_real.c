@@ -776,14 +776,13 @@ static int sf_beta9_checks(const char *dir) {
       snprintf(journal, sizeof journal, "%s/ktune.saved", dir) >= (int)sizeof journal)
     return 2;
 
-  sf_check(ktune_preset_rate(2, 0, KT_UP, 200) == 450 &&
-           ktune_preset_rate(2, 3, KT_UP, 1200) == 1250 &&
-           ktune_preset_rate(1, 0, KT_UP, 1700) == 1700,
-           "原版预设最多新增 250µs 升频间隔，不缩短原厂高值", NULL);
-  sf_check(ktune_preset_rate(2, 0, KT_DOWN, 500) == 500 &&
-           ktune_preset_rate(2, 3, KT_DOWN, 4000) == 1000 &&
-           ktune_preset_rate(1, 3, KT_DOWN, 0) == 0,
-           "原版预设保留原厂短降频间隔", NULL);
+  sf_check(ktune_preset_rate(2, 0, KT_UP, 200) == 1000 &&
+           ktune_preset_rate(2, 3, KT_UP, 1200) == 1500 &&
+           ktune_preset_rate(1, 0, KT_UP, 1700) == 500,
+           "保留用户最新版的省电与均衡升频预设", NULL);
+  sf_check(ktune_preset_rate(2, 0, KT_DOWN, 500) == 0 &&
+           ktune_preset_rate(2, 3, KT_DOWN, 4000) == 0 &&
+           kt_mode(3) == 3, "预设降频为零且保留自定义档", NULL);
   struct ktune_node nodes[2] = {{.before = 400, .want = 600}, {.before = 450, .want = 650}};
   snprintf(nodes[0].path, sizeof nodes[0].path, "%s", node);
   snprintf(nodes[1].path, sizeof nodes[1].path, "%s", other);
@@ -811,6 +810,23 @@ static int sf_beta9_checks(const char *dir) {
            !lim_opp_safe(&p, 2000000, 1850000, 1850000),
            "仅浅收真实频点，不低于原帽 90% 或挤住最低频", NULL);
 
+  char max_path[384], min_path[384];
+  snprintf(max_path, sizeof max_path, "%s/scaling_max_freq", dir);
+  snprintf(min_path, sizeof min_path, "%s/scaling_min_freq", dir);
+  if (write_text_file(max_path, "2400000\n") || write_text_file(min_path, "1500000\n")) return 2;
+  sf_check(cpu_cap_write(&p, max_path, 2400000, 1500000) < 0 && read_num(max_path) == 2400000 &&
+           read_num(min_path) == 1500000, "下限等于目标时不动 min/max", NULL);
+  sf_check(cpu_cap_write(&p, max_path, 2400000, 1800000) == 1 && g_cap_records_n == 1,
+           "CPU 上限写前记账、回读取得所有权", NULL);
+  g_cap_records_n = 0; cap_restore_saved();
+  sf_check(read_num(max_path) == 2400000 && !g_cap_records_n, "模拟崩溃可按磁盘记录恢复", NULL);
+  cpu_cap_observe(&p, 2400000);
+  cpu_cap_write(&p, max_path, 2400000, 1800000);
+  if (write_text_file(max_path, "1200000\n")) return 2;
+  g_cap_records_n = 0; cap_restore_saved();
+  sf_check(read_num(max_path) == 1200000 && !g_cap_records_n, "崩溃恢复不抬厂商写入的低帽", NULL);
+  unlink(max_path); unlink(min_path);
+
   if (write_text_file(node, "500\n")) return 2;
   g_gpu.max_owner.owned = 1;
   g_gpu.max_owner.written = 500;
@@ -821,6 +837,19 @@ static int sf_beta9_checks(const char *dir) {
   gpu_release_node(node, &g_gpu.max_owner);
   sf_check(!g_gpu.max_owner.owned && read_num(node) == 700, "GPU 外部更新后交权不再写节点", NULL);
 
+  if (write_text_file(node, "1\n")) return 2;
+  boost_off_node(node, 0, 0);
+  sf_check(read_num(node) == 0 && g_boost_owned && !strcmp(g_boost_status, "active"),
+           "KGSL 节点只关闭 boost 请求", NULL);
+  boost_off_restore();
+  sf_check(read_num(node) == 1 && !g_boost_owned, "关闭设置后恢复 boost 原值", NULL);
+  if (write_text_file(node, "12\n")) return 2;
+  boost_off_node(node, 99, 47);
+  sf_check(read_num(node) == 99 && g_boost_owned, "GED 写 99 取消 boost 请求", NULL);
+  if (write_text_file(node, "32\n")) return 2;
+  boost_off_restore();
+  sf_check(read_num(node) == 32 && !g_boost_owned, "不覆盖厂商接管后的 boost 值", NULL);
+
   long quiet = 0;
   sf_check(!lim_should_trim(&quiet, 1000, 15, 0) && !lim_should_trim(&quiet, 3700, 15, 0) &&
            lim_should_trim(&quiet, 4000, 15, 0), "连续低载 3 秒才收紧", NULL);
@@ -830,6 +859,19 @@ static int sf_beta9_checks(const char *dir) {
   long total[MAX_CORES] = {200, 200, 0}, idle[MAX_CORES] = {105, 195, 0};
   long pt[MAX_CORES] = {100, 100, 0}, pi[MAX_CORES] = {100, 100, 0};
   sf_check(lim_policy_load(map, total, idle, pt, pi) == 95, "单核高载不被簇平均稀释", NULL);
+  cfg.limiter_sample = 1;
+  sf_check(lim_policy_load(map, total, idle, pt, pi) == 50, "系统统计取整簇平均", NULL);
+  cfg.limiter_sample = 2;
+  sf_check(lim_policy_load(map, total, idle, pt, pi) == 95, "最忙单核取峰值", NULL);
+  cfg.limiter_sample = 3;
+  struct lim_pmu_sample old = {1000, 1000000000, 1000000000};
+  struct lim_pmu_sample next = {501001000, 2000000000, 1980000000};
+  sf_check(lim_pmu_load(old, next, 1000, 2000000) == 26,
+           "perf 周期计数按运行比例和实际封顶换算", NULL);
+  next.running = 1200000000;
+  sf_check(lim_pmu_load(old, next, 1000, 2000000) < 0 &&
+           lim_policy_load(map, total, idle, pt, pi) == 95,
+           "perf 覆盖不足使用最忙单核兜底", NULL);
   total[2] = 30;
   sf_check(lim_policy_load(map, total, idle, pt, pi) < 0 &&
            lim_core_load(210, 95, 200, 100) < 0, "新在线或计数回退不收紧", NULL);
@@ -850,9 +892,44 @@ static int sf_beta9_checks(const char *dir) {
   for (int i = 0; i < 16; i++) smart_tick_ex(20, 10, -1, 1, 0, 0, 1);
   sf_check(g_sm.fsm == SMART_MODERATE, "单核仍忙时不在中载与空闲之间抖动", NULL);
 
+  cfg.fsm_temp_in = 54;
+  cfg.fsm_temp_out = 48;
+  cfg.fsm_thermal_hold_s = 16;
+  cfg.fsm_dwell_sustain_s = 8;
+  g_sm.fsm = g_sm.fsm_pending = SMART_MODERATE;
+  g_sm.session_tick = -100;
+  g_fsm_disputed = 1;
+  for (int i = 0; i < 3; i++) smart_tick_ex(95, 10, smart_thermal_c(70, 42), 1, 0, 0, 1);
+  sf_check(g_sm.fsm == SMART_SUSTAINED && smart_thermal_c(70, -1) == 70 &&
+           smart_thermal_c(96, 25) == 96, "有效温度进入持续高载；缺皮温及高结温走结温", NULL);
+  for (int i = 0; i < 7; i++) smart_tick_ex(60, 10, 50, 1, 0, 0, 1);
+  sf_check(g_sm.fsm == SMART_SUSTAINED, "温度死区内保持最小驻留", NULL);
+  for (int i = 0; i < 8; i++) smart_tick_ex(60, 10, 50, 1, 0, 0, 1);
+  sf_check(g_sm.fsm == SMART_MODERATE, "超过热保持后不永久卡在持续高载", NULL);
+
+  g_npkg = 1;
+  snprintf(g_pkgs[0], PKG_LEN, "com.test.game");
+  char fg[PKG_LEN]; int live = -1;
+  FILE *w = sf_stream("Display: mDisplayId=0\nmCurrentFocus=Window{f u0 com.chat.app/.Popup}\n"
+                      "mTopFullscreenOpaqueWindowState=Window{g u0 com.test.game/.Main}\n");
+  sf_check(w && !fg_window_parse(w, fg, &live) && live && !strcmp(fg, "com.test.game"),
+           "未持有游戏也可从当前全屏窗口识别被小窗遮住的游戏", NULL);
+  if (w) fclose(w);
+  w = sf_stream("Display: mDisplayId=0\nmCurrentFocus=Window{f u0 com.android.launcher3/.Launcher}\n"
+                "mFocusedApp=ActivityRecord{g u0 com.test.game/.Main}\n"
+                "Display: mDisplayId=1\nmCurrentFocus=Window{g u0 com.test.game/.Mirror}\n");
+  sf_check(w && !fg_window_parse(w, fg, &live) && !live && !is_game(fg),
+           "桌面、历史焦点和虚拟屏不会启动游戏交权", NULL);
+  if (w) fclose(w);
+  w = sf_stream("mFocusedApp=ActivityRecord{g u0 com.test.game/.Main}\n");
+  sf_check(w && !fg_window_parse(w, fg, &live) && !live,
+           "单独历史焦点不是游戏在前台的证据", NULL);
+  if (w) fclose(w);
+  g_npkg = 0;
+
   unlink(node);
   unlink(other);
-  printf("Beta9: 通过 %d，失败 %d\n", sf_passes, sf_fails);
+  printf("V2.5: 通过 %d，失败 %d\n", sf_passes, sf_fails);
   return sf_fails ? 1 : 0;
 }
 
@@ -1289,11 +1366,10 @@ int sf_test_main(void) {
   {
     int save = cfg.probe_cadence;
     cfg.probe_cadence = 0;
-    sf_check(multi_window_ttl_s() == 0, "关掉节流 = 每次都扫（返回 0）", NULL);
+    sf_check(fg_window_ttl_s(1, 1, 0) == 0, "关掉节流 = 每轮复核窗口", NULL);
     cfg.probe_cadence = 1;
-    g_sm.fsm = SMART_HEAVY;
-    sf_check(multi_window_ttl_s() == 8, "重载态 → 8s 档", NULL);
-    g_sm.fsm = SMART_LIGHT_IDLE;
+    sf_check(fg_window_ttl_s(1, 1, 1) == 3 && fg_window_ttl_s(1, 0, 0) == 10,
+             "游戏证据及时复核，窗口探测失败有退避", NULL);
     cfg.probe_cadence = save;
 
     int save_prof = cfg.app_profile;
@@ -2813,9 +2889,30 @@ sf_algo_tests:
 
 #ifdef SF_TEST
 #include "test_ktune.h"
+static int sf_pmu_probe(void) {
+  g_npol = detect_policies(g_pol);
+  lim_build_map();
+  long total[MAX_CORES] = {0}, idle[MAX_CORES] = {0};
+  int loads[MAX_POLICY] = {0};
+  if (!g_npol || core_stat_read(total, idle) <= 0) return 2;
+  for (int i = 0; i < g_npol; i++) g_pol[i].cap = g_pol[i].hw_max;
+  long now = mono_ms();
+  lim_pmu_sample(total, now, 0, loads);
+  int opened = 0;
+  for (int i = 0; i < MAX_CORES; i++) if (g_lim_pmu[i].fd_plus_one) opened++;
+  g_lim_sample_at = now;
+  usleep(300000);
+  int perf = lim_pmu_sample(total, mono_ms(), 1, loads);
+  lim_pmu_close();
+  printf("perf_opened=%d\nsource=%s\n", opened, perf ? "perf" : "perf-fallback");
+  return 0;
+}
+
 int main(int argc, char **argv) {
+  if (argc == 2 && !strcmp(argv[1], "perf")) return sf_pmu_probe();
   if (argc == 3 && !strcmp(argv[1], "ktune")) return sf_ktune_checks(argv[2]);
-  if (argc == 3 && !strcmp(argv[1], "beta9")) return sf_beta9_checks(argv[2]);
+  if (argc == 3 && (!strcmp(argv[1], "v25") || !strcmp(argv[1], "beta9")))
+    return sf_beta9_checks(argv[2]);
   return sf_test_main();
 }
 #endif

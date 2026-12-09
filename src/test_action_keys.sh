@@ -24,7 +24,7 @@ has() { case "$1" in *"$2"*) echo yes ;; *) echo no ;; esac; }
 M="$T/mod"; D="$T/data"
 mkdir -p "$M/webroot" "$D/run"
 cp "$MOD/action.sh" "$M/action.sh"
-cp "$MOD/webroot/api.sh" "$M/webroot/api.sh"
+cp "$MOD/api.sh" "$M/api.sh"
 cp "$MOD/socfreq.conf" "$D/socfreq.conf"
 cp "$MOD/games.txt" "$D/games.txt"
 # 守护桩：action.sh 会直接执行 "$DAEMON probe"，也要能答 export/status/restart
@@ -211,7 +211,7 @@ echo "== 1b 相对路径调用也要能进菜单 =="
 # ${0%/*} 剥不出目录 → api.sh 判成"读不到" → 留下一句"缺少 getevent"的假话。
 USE_PATH="$B:$ORIG_PATH"
 T0="$T/relcase"; mkdir -p "$T0/webroot"
-cp "$M/action.sh" "$T0/"; cp "$MOD/webroot/api.sh" "$T0/webroot/"
+cp "$M/action.sh" "$T0/"; cp "$MOD/api.sh" "$T0/"
 cp "$M/socfreqd" "$T0/" 2>/dev/null
 : > "$T/seq"; echo 0 > "$T/cnt"; echo 0 > "$T/tnow"
 env SOCFREQ_DATA_DIR="$D" T="$T" SEQ="$SEQ" PATH="$B:$ORIG_PATH" \

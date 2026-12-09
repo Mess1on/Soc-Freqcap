@@ -93,12 +93,13 @@ run/                   journal 与运行时文件
 ```sh
 node src/test_ui_parity.js
 python3 src/test_parity_api.py
-bash src/test_api.sh
+bash src/test_v25_api.sh
+bash src/test_deep_sleep.sh
 # App 构建完成后检查实际 APK，而不是只看 Gradle 声明
 python3 src/test_apk_parity.py app/app/build/outputs/apk/release/app-release.apk
 ```
 
-针对 Beta9：`bash src/test_install_merge.sh --beta9` 检查新装及升级保留封顶/调优设置。用 Android NDK 加 `-DSF_TEST -static` 编译原生自检版后，可在设备临时目录运行 `test_real beta9 <临时目录>`；该入口不启动守护、不写实际频率节点。
+V2.5：`bash src/test_install_merge.sh --beta9` 检查新装及升级保留封顶/调优设置。用 Android NDK 加 `-DSF_TEST -static` 编译自检版，在设备临时目录运行 `test_real v25 <临时目录>`；不启动守护、不写实际频率节点。`test_real perf` 可只读验证硬件计数器是否可用。
 
 内核调优专项：以相同参数构建自检版，在设备空的临时目录运行 `test_real ktune <临时目录>`。测试使用模拟 policy 与调速器节点，不启动线上守护。只读实机诊断使用 `socfreqd ktune_info`。
 

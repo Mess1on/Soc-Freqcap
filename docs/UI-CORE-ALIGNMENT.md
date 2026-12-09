@@ -83,13 +83,12 @@ FSM_SKIN_HI/LO / FSM_ADPF_HI / FSM_HR_SOFT / FSM_HR_HARD
 | UI | 键 |
 |---|---|
 | 智能模式 | `STRATEGY` |
-| 主动调频 | `FSM_BOUNDS` |
+| CPU 频阶包络 | `FSM_BOUNDS` |
+| 学习关闭时的固定偏向 | `FSM_ALPHA` |
 | 低温性能 | `COOL_PERF` |
 | 充电时也省电 | `CHARGE_SAVER` |
 | 学习强度 | `FSM_LEARN_RATE` |
-| 智能省电偏向 | `FSM_ALPHA` |
 | 高耗电判定 | `DRAIN_HIGH` |
-| 决策周期 | `FSM_TICK_S` |
 | 开始降温温度 | `TH_HIGH` |
 | 热保护温度 | `TH_PROTECT` |
 | 压频起始 / 松手 | `FSM_TEMP_IN` / `FSM_TEMP_OUT` |
@@ -197,4 +196,4 @@ zip -qr soc_module.zip module.prop service.sh customize.sh uninstall.sh \
 cd app && ./gradlew assembleRelease
 ```
 
-**App 与模块的关系**：仓库根 `webroot/` 是唯一界面来源，`:app:syncWebUi` 只同步页面和图片。App 调用已安装模块的同一份 `webroot/api.sh`，不附带核心或安装脚本，也不在启动时解除暂停。模块 ZIP 与 APK 应从同一提交构建。用 `src/test_apk_parity.py` 验证 APK 内的页面哈希。
+**App 与模块的关系**：仓库根 `webroot/` 是唯一界面来源，`:app:syncWebUi` 只同步页面和图片。App 调用已安装模块根目录的 `api.sh`，不附带核心或安装脚本，也不在启动时解除暂停。模块 ZIP 与 APK 应同步构建；用 `src/test_apk_parity.py` 验证 APK 内的页面字节。

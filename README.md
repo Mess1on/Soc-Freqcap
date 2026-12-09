@@ -5,7 +5,7 @@
 **按百分比给 CPU / GPU 封顶，进游戏自动交还系统**
 
 [![License](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/Version-V2.5%20Beta9-2f6bff.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-V2.5-2f6bff.svg)](CHANGELOG.md)
 [![Platform](https://img.shields.io/badge/Platform-Android%20%C2%B7%20arm64--v8a-3ddc84.svg)](#安装)
 [![Root](https://img.shields.io/badge/Root-KernelSU%20%7C%20Magisk%20%7C%20APatch-orange.svg)](#安装)
 
@@ -30,15 +30,15 @@
 |---|---|
 | 按簇自动分档 | 读每个 `policy*` 的频率表自动分档，不写死 CPU 编号；封顶值向下吸附到频点，绝不超过设定百分比 |
 | 芯片预设 | 全新安装按对应 SoC 套用省电预设；可选省电 / 均衡；升级保留用户设置 |
-| GPU Boost | 默认允许厂商 GPU 抬频；保留单一开关，不需要手动设置底层参数 |
+| 禁止 GPU Boost | 默认关闭；只取消支持的 GPU 抬频请求，不改变频率上限、下限或调速器 |
 | 超大核离线 | 常态关掉最高频簇；游戏、满血应用、开机满血窗口先拉回在线（最多 2.5 秒）再交还，熄屏保持离线；开机完成前不执行，退出 / 停用按账本还原 |
 | 应用分类 | 视频 / 社交 / 阅读自动归类，可手动调整；每类可按 BIG / MID2 / MID / LITTLE 分别设 CPU 上限，GPU 0 = 跟随当前封顶。分类只收紧，不会抬高当前上限 |
-| 智能调度 | 「限频 / 智能」随时切换；智能按六态给目标，PSI、皮肤温、ADPF 只作辅助输入；可逐状态调 CPU / GPU 上限、阈值与驻留 |
+| 智能调度 | 按六态负载、热样本和学习结果实时调整上限；可查看实际状态与采样 |
 | 游戏与分应用放开 | `games.txt` 识别游戏，归还模块持有的上限与调优参数，保留厂商限制；`app_modes.conf` 支持 `full` / `keep` / 单独数值 |
-| 日用内核调优 | 默认省电，也可选均衡或关闭；只调当前系统支持的 CPU 升降频间隔 |
-| 辅助调速器 | 默认关闭。亮屏日用固定封顶时可选：低载只收一个频点且不超过原帽的 10%，单核忙或切前台时退出 |
+| 日用内核调优 | 可选关闭、均衡、省电和自定义；只写当前系统支持的参数 |
+| 辅助调速器 | 亮屏日用固定封顶可选整簇平均、最忙单核或 perf 事件。默认关闭，低载稳定后才浅收一个频点 |
 | GPU 多后端 | 高通 KGSL、MTK Mali devfreq、天玑 `gpufreqv2 limit_table`，以及老 MTK 的 `gpufreq_opp_dump` + GED `custom_upbound_gpu_freq` |
-| 深度睡眠 | 熄屏后 Doze 收口（force-idle + 白名单），可配豁免与唤醒榜 |
+| 深度睡眠 | 使用 Beta5 深睡实现，保留 Doze、白名单、唤醒统计与恢复路径 |
 | 参数导入 / 导出 | 一键导出 `socfreq.conf`，粘贴导入；逐项校验、原子替换，失败不留半份配置 |
 
 ## 模块与 App
@@ -52,14 +52,14 @@
 | 安装 / 卸载 | 模块管理器 | 由管理器负责，App 不代劳 |
 | 数据 | `/data/adb/soc_freqcap` | 调用模块 API 读取、修改同一份配置 |
 
-- **先刷模块，再装 App。** 没刷模块时 App 只显示演示数据，不执行任何调频命令。
+- **刷模块时自动安装配套 App**，不再等待音量键。包管理器未就绪会在开机后重试；没装模块时 App 只展示演示界面。
 - 装全新的 APK **不会**更新模块核心；核心只随模块 ZIP 发布。
 - 模块与 APK 建议使用同一版本，避免新页面调用旧后端不存在的接口。
 - App 可选用 Android 无障碍入口，将前台包名提交给守护。
 
 ## 安装
 
-需要 root（KernelSU / Magisk / APatch）。CPU / GPU 封顶不挑 Android 版本；深睡的 60 秒收口依赖 Android 12+ 的 DeviceIdleController shell 接口。
+需要 root（KernelSU / Magisk / APatch）。禁止 GPU Boost 和 perf 采样是否可用，以内核实际提供的节点或计数器为准。
 
 | 管理器 | 安装 |
 |---|---|
@@ -79,7 +79,7 @@
 
 管理器通过 `module.prop` 里的 `updateJson` 读 [update.json](update.json)，线上 `versionCode` 更大时在模块卡片标出新版。
 
-**Beta9 安装包：** [模块 ZIP](releases/Soc-Freqcap_V2.5_Beta9.zip) · [控制端 APK](Soc智能限频_V2.5_Beta9.apk)。管理器使用 `update.json` 的地址；也可以下载 ZIP 后从管理器手动安装。
+**V2.5 安装包：** [夸克网盘](https://pan.quark.cn/s/e746e5bdbb76)（模块 ZIP + 控制端 APK）。管理器使用 `update.json` 的地址；也可以下载 ZIP 后从管理器手动安装。
 
 更早版本仍可在 [releases/](releases/) 查找。发版流程见 [docs/cli.md](docs/cli.md) 的「版本检查」一节。
 

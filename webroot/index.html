@@ -496,7 +496,7 @@ main{ padding:0 16px calc(var(--tabbar-h) + var(--safe-b) + 32px); }
 /* APK 内嵌：原生顶栏与原生玻璃底栏接管，WebUI 隐藏自己的标题与 tabbar */
 [data-embed="app"] .appbar{ display:none; }
 [data-embed="app"] .tabbar{ display:none; }
-[data-embed="app"] main{ padding-top:calc(var(--sf-top, 96px) + 10px); padding-bottom:110px; }
+[data-embed="app"] main{ padding-top:10px; padding-bottom:20px; }
 [data-embed="app"][data-theme="light"]{ --bg:#E9EDF3; }
 [data-embed="app"] #uninstallBtn{ display:none; }
 
@@ -721,8 +721,6 @@ body{
 /* 这台机器的 WebView 里 dvh/vh 解析为 0，这里写死 !important 会把内联 px 高度
    覆盖成 0，弹层就完全不可见（导出/导入/日志"点了没反应"就是这个）。
    高度交给 JS 按 innerHeight/屏幕折算后写成 px。 */
-#sfSheet{ height:auto !important; }
-#sfSheet>div{ max-height:none !important; }
 
 @media (prefers-reduced-transparency:reduce){
   .card,.tile,.tabbar,.toast,.appbar{ background:var(--surface);
@@ -795,7 +793,7 @@ window.addEventListener('error', function (e) {
     <h1 id="pageTitle">Soc智能限频</h1>
     <div class="appbar-s" id="pageSub">
       <span>梦笙Mess1on &amp; Ktwo ·</span>
-      <span class="verpill capsule" id="verPill">V2.5 Beta9</span>
+      <span class="verpill capsule" id="verPill">V2.5</span>
     </div>
   </div>
   <button class="iconbtn" id="themeBtn" type="button" aria-label="切换主题">
@@ -993,16 +991,6 @@ window.addEventListener('error', function (e) {
 
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
-<div class="sheet-wrap" id="sheetWrap" hidden>
-  <div class="sheet-mask" data-close="1"></div>
-  <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheetTitle">
-    <div class="sheet-grab" aria-hidden="true"></div>
-    <h2 id="sheetTitle">标题</h2>
-    <div class="sheet-body" id="sheetBody"></div>
-    <div class="sheet-acts" id="sheetActs"></div>
-  </div>
-</div>
-
 </div>
 <script>
 /* ═══════════════════════════════════════════════════════════
@@ -1019,7 +1007,8 @@ window.addEventListener('error', function (e) {
    真实元素照常返回，功能不受影响。 */
 var __noopEl = new Proxy({}, {
   get: function (t, k) {
-    if (k === 'style' || k === 'dataset') return {};
+    if (k === 'style') return { setProperty: function () {}, removeProperty: function () {}, getPropertyValue: function () { return ''; } };
+    if (k === 'dataset') return {};
     if (k === 'classList') return { add: function(){}, remove: function(){}, toggle: function(){}, contains: function(){ return false; } };
     if (k === 'children' || k === 'childNodes') return [];
     return function () { return null; };
@@ -1069,6 +1058,9 @@ function humanize(err) {
     'NO_CONF': '找不到配置文件',
     'NO_BIN': '找不到守护程序',
     'WRITE': '写入失败',
+    'BUSY': '模块正在保存其他设置，请稍后重试',
+    'E/UNKNOWN': '请同时更新模块和控制端',
+    'VERIFY': '保存后回读不一致，请重试',
     'E/DISABLED': '模块已被禁用或标记删除',
     'E/SAFE_MODE': '当前为安全模式，请先退出安全模式',
     'E/PAUSED': '模块已暂停，请先在概览点「恢复」',
@@ -1243,12 +1235,12 @@ function applyLocal(patch) {
 
 function commit(patch, opts) {
   opts = opts || {};
-  if (configAction || (!store.ready && !DEMO)) { toast('配置尚不可写，请稍后重试', { bad: true }); return; }
+  if (configAction || (!store.ready && !DEMO)) { toast('配置尚不可写，请稍后重试', { bad: true }); return Promise.resolve(false); }
   if (DEMO) {
     applyLocal(patch);
     renderAll();
     toast('预览模式：未写入模块');
-    return;
+    return Promise.resolve(false);
   }
   for (var k in patch) pending[k] = String(patch[k]);
   applyLocal(patch);
@@ -1284,6 +1276,7 @@ function reconcileUncertain() {
 }
 
 function flush() {
+  clearTimeout(saveTimer);
   if (saving || uncertain || configAction || !Object.keys(pending).length) return;
   var patch = inFlight = pending;
   pending = {};
@@ -1304,10 +1297,8 @@ function flush() {
     store.conf = Object.assign({}, confirmed, pending);
     toast('已保存', Object.keys(old).length === Object.keys(patch).length ?
       { undo: function () { commit(old); } } : {});
-    renderScene();
-    renderStrength();
-    if (Object.prototype.hasOwnProperty.call(patch, 'STRATEGY')) renderAll();
-  }).catch(function (e) {
+    return true;
+  }, function (e) {
     inFlight = {};
     var msg = String(e && e.message || e || '');
     if (/timeout|超时|timed out|ECONN|network|无响应|E_BRIDGE/i.test(msg)) {
@@ -1320,8 +1311,15 @@ function flush() {
       store.conf = Object.assign({}, confirmed, pending);
     }).then(function () {
       toast(humanize(e), { bad: true });
-      renderAll();
+      return true;
     });
+  }).then(function (redraw) {
+    if (!redraw) return;
+    if (patch.STRATEGY != null) { renderAll(); pollStatus(); }
+    else { renderScene(); renderStrength(); }
+  }).catch(function (e) {
+    console.warn('配置界面刷新失败', e);
+    toast('暂未能刷新界面，请点右上角刷新');
   }).then(function () {
     saving = false;
     flush();
@@ -1352,6 +1350,7 @@ function runConfigAction(args, message, after) {
 
 function setK(k, v) {
   var p = {};
+  if (/^(CPU_PCT_(BIG|MID2|MID|LITTLE)|GPU_PCT)$/.test(k)) p.PERF_STRENGTH = 0;
   p[k] = v;
   return commit(p);
 }
@@ -1375,69 +1374,61 @@ function toast(msg, opts) {
 }
 function hideToast() { toastEl.classList.remove('on'); }
 
-var sheetWrap = $('#sheetWrap');
-/* 弹层原本嵌在带裁剪的滚动容器里，position:fixed 被祖先的 transform/clip 收窄，
-   结果只露出底部按钮那一条（导出配置看着"没内容"就是这个）。挂到 body 上脱离裁剪。 */
-/* 旧的 #sheetWrap 彻底摘掉：它带 position:fixed;inset:0，历史上被写成 display:flex
-   之后 closeSheet 只设 hidden，内联 display 覆盖了 [hidden]，于是一层透明全屏层
-   一直压在页面上，把下半部分的点击全吃了。新弹层自己造节点，不再需要它。 */
-try { if (sheetWrap && sheetWrap.parentNode) sheetWrap.parentNode.removeChild(sheetWrap); } catch (e) {}
-/* 弹层自己造一层，不再复用 #sheetWrap：
-   那套结构在 WebView 里高度会塌，且被历史样式/动画牵着走，改一处漏一处。
-   这里每次打开都新建一个 fixed 层，位置、高度、滚动全部内联写死。 */
 var g_sheet = null;
 
-/* 视口高度：vh 在这个 WebView 里不可靠（会被算成 0），一律用实测像素。 */
-function vpHeight() {
-  var h = 0;
-  try { if (window.visualViewport && window.visualViewport.height) h = window.visualViewport.height; } catch (e) {}
-  if (!h) { try { h = window.innerHeight || 0; } catch (e) {} }
-  if (!h) { try { h = document.documentElement.clientHeight || 0; } catch (e) {} }
-  if (!h) {
-    /* 最后兜底：屏幕物理高度按 dpr 折成 CSS 像素，别直接用 3168 这种值 */
-    try {
-      var dpr = window.devicePixelRatio || 1;
-      h = Math.round(((window.screen && window.screen.height) || 800) / dpr);
-    } catch (e) { h = 800; }
-  }
-  /* 夹在合理区间：太小看不见、太大把页面撑开 */
-  return Math.max(320, Math.min(Math.round(h), 1200));
+function sheetViewport() {
+  var v = window.visualViewport;
+  var visible = v && isFinite(v.height) && v.height > 0;
+  return {
+    // screen.height 已经是 CSS 像素，不再除 dpr；键盘缩小视口时不设虚假的高度下限。
+    height: Math.max(1, Math.floor(visible ? v.height :
+      window.innerHeight || document.documentElement.clientHeight || (window.screen && window.screen.height) || 760)),
+    top: visible && isFinite(v.offsetTop) ? Math.max(0, v.offsetTop) : 0
+  };
 }
+function vpHeight() { return sheetViewport().height; }
 
 function openSheet(title, bodyNode, actions) {
   closeSheet();
-  var H = vpHeight();
-
-  /* WebView 里 innerHeight/visualViewport 高度都是 0，测量值不可用。
-     按屏幕物理高 / dpr 折算，并强制一个下限，弹层才有高度。 */
-  if (!isFinite(H) || H < 200) {
-    var dpr0 = window.devicePixelRatio || 3;
-    H = Math.round(((window.screen && window.screen.height) || 2340) / dpr0);
-    if (!isFinite(H) || H < 200) H = 760;
-  }
-
+  var previousFocus = document.activeElement;
   var mask = document.createElement('div');
   mask.id = 'sfSheet';
-  mask.style.cssText = 'position:fixed;left:0;right:0;bottom:0;width:100%;' +
-    'z-index:9999;background:rgba(0,0,0,.38);display:flex;align-items:flex-end';
+  mask.style.cssText = 'position:fixed;left:0;right:0;z-index:9999;background:transparent;display:flex;align-items:flex-end';
 
   var box = document.createElement('div');
-  box.style.cssText = 'width:100%;max-height:' + Math.round(H * 0.86) + 'px;' +
-    'background:var(--surface,#fff);border-radius:34px 34px 0 0;corner-shape:squircle;' +
-    'padding:14px 16px 20px;box-sizing:border-box;display:flex;flex-direction:column;gap:10px;' +
-    'box-shadow:0 -12px 40px rgba(0,0,0,.18)';
+  box.setAttribute('role', 'dialog');
+  box.setAttribute('aria-modal', 'true');
+  box.setAttribute('aria-labelledby', 'sfSheetTitle');
+  box.style.cssText = 'width:100%;background:var(--surface,#fff);border-radius:34px 34px 0 0;corner-shape:squircle;' +
+    'padding:10px 16px 14px;box-sizing:border-box;display:flex;flex-direction:column;gap:8px;overflow:auto';
+  function fit() {
+    var view = sheetViewport();
+    mask.style.top = view.top + 'px';
+    mask.style.height = view.height + 'px';
+    // 不把 dvh 再叠进实测像素限高；WebView 误报时会把整个面板压成抓手一条。
+    box.style.maxHeight = Math.max(1, Math.floor(view.height * (view.height < 360 ? 1 : 0.9))) + 'px';
+  }
 
   var grab = document.createElement('div');
   grab.style.cssText = 'width:36px;height:4px;border-radius:2px;background:#D6DAE3;margin:0 auto 4px;flex:0 0 auto';
   box.appendChild(grab);
 
-  var h = document.createElement('div');
-  h.textContent = title;
-  h.style.cssText = 'font-size:17px;font-weight:700;color:var(--text,#111);flex:0 0 auto';
-  box.appendChild(h);
+  var head = el('div');
+  head.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:8px;flex:0 0 auto';
+  var h = el('h2', null, title);
+  h.id = 'sfSheetTitle';
+  h.style.cssText = 'margin:0;font-size:17px;font-weight:700;color:var(--text,#111)';
+  var exit = el('button', 'btn ghost sm', '关闭');
+  exit.type = 'button';
+  exit.setAttribute('aria-label', '关闭' + title);
+  exit.style.flexShrink = '0';
+  exit.onclick = closeSheet;
+  head.appendChild(h);
+  head.appendChild(exit);
+  box.appendChild(head);
 
   var body = document.createElement('div');
-  body.style.cssText = 'flex:0 1 auto;min-height:0;overflow:auto';
+  body.style.cssText = 'flex:0 1 auto;min-height:0;overflow:auto;overscroll-behavior:contain';
   if (typeof bodyNode === 'string') body.innerHTML = bodyNode;
   else if (bodyNode) body.appendChild(bodyNode);
   box.appendChild(body);
@@ -1448,45 +1439,56 @@ function openSheet(title, bodyNode, actions) {
     var b = document.createElement('button');
     b.type = 'button';
     b.textContent = a.label;
+    b.disabled = !!a.disabled;
     b.style.cssText = 'flex:1;height:46px;border-radius:13px;font-size:15px;font-weight:600;' +
       'border:1px solid var(--line,#E3E6EE);background:var(--surface-2,#F4F6FA);color:var(--text,#111)';
     if (a.cls === 'primary') b.style.cssText += ';background:#2f6bff;border-color:#2f6bff;color:#fff';
     if (a.cls === 'danger') b.style.cssText += ';background:#ff4d4f;border-color:#ff4d4f;color:#fff';
-    b.onclick = function () { if (a.run) a.run(); if (a.keep !== true) closeSheet(); };
+    b.onclick = function () { if (a.run) a.run(b); if (a.keep !== true) closeSheet(); };
     acts.appendChild(b);
   });
   box.appendChild(acts);
 
   mask.appendChild(box);
-  /* 暂不绑定遮罩点击关闭：WebView 会在同一触摸后再派发一次 click，
-     落到新遮罩上直接把面板关掉（表现为“点了没反应”）。 */
+  var outsideDown = false;
+  mask.onpointerdown = function (e) { outsideDown = e.target === mask; };
+  mask.onclick = function (e) { if (outsideDown && e.target === mask) closeSheet(); outsideDown = false; };
   document.body.appendChild(mask);
   g_sheet = mask;
+  fit();
+  var viewport = window.visualViewport;
+  window.addEventListener('resize', fit);
+  if (viewport) { viewport.addEventListener('resize', fit); viewport.addEventListener('scroll', fit); }
+  mask.sfDispose = function () {
+    window.removeEventListener('resize', fit);
+    if (viewport) { viewport.removeEventListener('resize', fit); viewport.removeEventListener('scroll', fit); }
+    if (previousFocus && previousFocus.isConnected && previousFocus.focus)
+      previousFocus.focus({ preventScroll: true });
+  };
   scheduleCapsules();
-  return { body: body, height: H };
+  return { body: body, root: mask, actions: acts };
 }
 
 /* 文本面板：高度按实测像素给，不用 50vh（vh=0 会压成一条） */
 function showTextPanel(title, text, actions) {
-  var h = Math.round(vpHeight() * 0.52);
-  var box = document.createElement('div');
-  box.textContent = text || '（空）';
-  box.style.cssText = 'height:' + h + 'px;overflow:auto;white-space:pre-wrap;word-break:break-all;' +
+  var content = el('div', null, text || '（空）');
+  content.style.cssText = 'min-height:72px;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text;' +
     'font-family:ui-monospace,monospace;font-size:12px;line-height:1.65;' +
-    'background:#f7f7f9;color:#111;border-radius:12px;padding:12px;box-sizing:border-box';
-  openSheet(title, box, actions || [{ label: '关闭' }]);
+    'background:var(--surface-2,#f7f7f9);color:var(--text,#111);border-radius:12px;padding:12px';
+  var sheet = openSheet(title, content, actions);
+  sheet.content = content;
+  return sheet;
 }
 
 function closeSheet() {
-  if (g_sheet && g_sheet.parentNode) g_sheet.parentNode.removeChild(g_sheet);
+  if (!g_sheet) return;
+  var mask = g_sheet;
   g_sheet = null;
-  if (sheetWrap) sheetWrap.hidden = true;
+  if (mask.parentNode) mask.parentNode.removeChild(mask);
+  if (mask.sfDispose) mask.sfDispose();
 }
-sheetWrap.addEventListener('click', function (e) {
-  if (e.target && e.target.getAttribute('data-close')) closeSheet();
-});
 document.addEventListener('keydown', function (e) {
-  if (e.key === 'Escape' && (g_sheet || !sheetWrap.hidden)) closeSheet();
+  if (e.key === 'Escape' && g_sheet) { e.preventDefault(); closeSheet(); }
 });
 
 /* @@PART2@@ */
@@ -1672,10 +1674,10 @@ function renderScene() {
 function applyScene(scene) {
   if (scene !== 'sav' && scene !== 'bal') return;
   var message = scene === 'sav' ? '已切到省电' : '已切到均衡';
-  function applied() { store.sceneDirty = false; strVal = scene === 'sav' ? 30 : 60; }
+  function applied() { strDragging = false; }
   if (store.preset.none !== '1') return runConfigAction(['preset_apply', scene], message, applied);
   if (scene === 'bal') { toast('本机没有均衡预设', { bad: true }); return; }
-  var args = ['conf_set_many', 'STRATEGY=cap'];
+  var args = ['conf_set_many', 'STRATEGY=cap', 'PERF_STRENGTH=30'];
   SCENE_KEYS.forEach(function (p) {
     var k = 'CPU_PCT_' + p[0];
     args.push(k + '=' + Math.max(1, Math.round(num(store.conf[k], 60) * 0.78)));
@@ -1686,6 +1688,12 @@ function applyScene(scene) {
 
 /* ── 强度滑杆 ───────────────────────────────────────────── */
 var strVal = 60;
+var strDragging = false;
+
+function savedStrength() {
+  var v = num(store.conf.PERF_STRENGTH, 0);
+  return v >= 30 && v <= 100 ? v : 0;
+}
 
 function strengthPct(s, key) {
   var sav = presetNum('sav', key);
@@ -1701,7 +1709,7 @@ function strengthPct(s, key) {
 /* 强度标签：场景没被改动时跟"使用场景"一致，一旦拖过滑杆就按百分比算。
    两处（滑杆 input / 整页渲染）共用这一份，避免各写一套阈值导致标签打架。 */
 function strengthTag() {
-  if (!store.sceneDirty) {
+  if (!strDragging && !savedStrength()) {
     var sc = sceneOf();
     return sc === 'sav' ? '省电' : sc === 'bal' ? '均衡' : '自定义';
   }
@@ -1711,8 +1719,8 @@ function strengthTag() {
 function renderStrength() {
   if (!store.conf || !Object.keys(store.conf).length) return;
   var inp = $('#strSlider');
-  var scenario = sceneOf();
-  if (!store.sceneDirty && scenario !== 'custom') strVal = scenario === 'sav' ? 30 : 60;
+  if (inp === __noopEl) return;
+  if (!strDragging) strVal = savedStrength() || (sceneOf() === 'sav' ? 30 : 60);
   inp.disabled = store.conf.STRATEGY === 'smart';
   inp.value = strVal;
   inp.style.setProperty('--p', ((strVal - 30) / 70 * 100) + '%');
@@ -1795,7 +1803,7 @@ function renderClusterSliders() {
 
 function applyStrength(v) {
   var hz = clusterHzMap(store.status || {});
-  var patch = {};
+  var patch = { PERF_STRENGTH: v };
   if (store.conf.STRATEGY === 'smart') return;
   var known = Object.keys(hz).length > 0;
   SCENE_KEYS.forEach(function (p) {
@@ -1803,7 +1811,7 @@ function applyStrength(v) {
     if (!known || hz[k]) patch[k] = strengthPct(v, p[1]);
   });
   patch.GPU_PCT = strengthPct(v, 'gpu');
-  commit(patch);
+  commit(patch, { now: true });
 }
 
 /* ── 调控页 ─────────────────────────────────────────────── */
@@ -1820,7 +1828,7 @@ function renderFuncGrid() {
       ['smart', 'tune2', '智能设置', '开关、学习、温度控制']
     ]},
     { title: '限频模式', items: [
-      ['capstrategy', 'wrench', '限频策略', '强度、GPU Boost、熄屏、核心控制'],
+      ['capstrategy', 'wrench', '限频策略', '强度、禁止 GPU Boost、熄屏、核心控制'],
       ['ktune', 'tune2', '内核参数调优', '一键选择均衡或省电']
     ]},
     { title: '其他', items: [
@@ -1881,14 +1889,18 @@ function renderMonitor() {
   var box = $('#monitorBody');
   if (!box) return;
   var s = store.status || {};
-  var names = ['空闲', '低负载', '中负载', '重负载', '持续高负载', '游戏'];
-  var f = num(s.fsm, -1);
+  var names = ['空闲', '低负载', '中负载', '重负载', '持续高负载', '高 GPU 负载'];
+  var live = s.alive === '1' && s.strat === '1' && s.state === 'normal';
+  var handoff = s.alive === '1' && (s.state === 'game' || s.state === 'full');
+  var f = live ? num(s.fsm, -1) : -1;
+  function sample(key, unit) { return live && num(s[key], -1) >= 0 ? s[key] + unit : '—'; }
   box.innerHTML = '';
 
   // 实时状态
   var hero = el('div', 'card monhero');
-  hero.appendChild(el('div', 'monlabel', '实时状态（主动调频）'));
-  hero.appendChild(el('div', 'montitle', f >= 0 && f < names.length ? names[f] : '智能整档'));
+  hero.appendChild(el('div', 'monlabel', '实时状态'));
+  hero.appendChild(el('div', 'montitle', handoff ? '系统接管' :
+    f >= 0 && f < names.length ? names[f] : s.alive !== '1' ? '守护未运行' : '等待智能模式生效'));
   hero.appendChild(el('div', 'monsub', capLine(s)));
   box.appendChild(hero);
 
@@ -1896,9 +1908,9 @@ function renderMonitor() {
   box.appendChild(el('div', 'secttl', '状态'));
   var stateCard = el('div', 'card');
   var grid = el('div', 'stategrid');
-  var chips = ['智能整档'].concat(names);
+  var chips = names;
   chips.forEach(function (n, i) {
-    var on = (i === 0 && f < 0) || (i > 0 && i - 1 === f);
+    var on = i === f;
     grid.appendChild(el('span', 'statechip' + (on ? ' on' : ''), n));
   });
   stateCard.appendChild(grid);
@@ -1908,21 +1920,17 @@ function renderMonitor() {
   box.appendChild(el('div', 'secttl', 'AI 学习'));
   var ai = el('div', 'card list');
   var alpha = num(s.alpha, 0);
-  var learn = num(s.learn, -1);
-  ai.appendChild(aiRow('学习时段', '—'));
   ai.appendChild(aiBar('省电倾向', alpha, 1000, '越高越省电'));
-  ai.appendChild(aiBar('学习程度', learn >= 0 ? learn : 0, 1000, '学得越久越准 · 当前时段'));
-  ai.appendChild(aiRow('睡眠时段', '—'));
+  ai.appendChild(aiRow('当前时段学习置信度', sample('acnf', '')));
   box.appendChild(ai);
 
   // 实时指标
   box.appendChild(el('div', 'secttl', '实时指标'));
   var m = el('div', 'card list');
-  m.appendChild(aiRow('温度', num(s.temp, -1) >= 0 ? s.temp + '℃' : '—'));
+  m.appendChild(aiRow('决策温度', sample('smart_temp', '℃')));
   m.appendChild(aiRow('电量', num(s.batt, -1) >= 0 ? s.batt + '%' : '—'));
-  m.appendChild(aiRow('GPU 占用', s.gpu_pct !== undefined ? s.gpu_pct + '%' : '—'));
-  m.appendChild(aiRow('CPU 占用', s.cpu_pct !== undefined ? s.cpu_pct + '%' : '—'));
-  m.appendChild(aiRow('系统负载', s.loadavg !== undefined ? s.loadavg : '—'));
+  m.appendChild(aiRow('GPU 占用', sample('smart_gpu', '%')));
+  m.appendChild(aiRow('CPU 占用', sample('smart_cpu', '%')));
   m.appendChild(aiRow('电流', s.cur && s.cur !== '-1' ? '放电 ' + s.cur + ' mA' : '—'));
   m.appendChild(aiRow('屏幕', s.screen === 'off' ? '熄屏' : '亮屏'));
   box.appendChild(m);
@@ -2023,8 +2031,9 @@ function renderSmartStrategy(body) {
 
   // 状态频率策略
   body.appendChild(el('div', 'secttl', '状态频率策略'));
-  body.appendChild(el('p', 'seghint', '六个负载状态各自的频率上限（百分比）。智能模式按学习结果在这些上限内浮动，改过即固定。'));
+  body.appendChild(el('p', 'seghint', '按负载调整上限；CPU 包络开启时跟随曲线，GPU 设为 0 时跟随内置档。'));
   var states = el('div', 'card list');
+  var bounds = conf.FSM_BOUNDS !== '0';
   names.forEach(function (n, idx) {
     var big = num(conf['FSM_CPU_' + n[0] + '_BIG'], 0);
     var other = num(conf['FSM_CPU_' + n[0] + '_OTHER'], 0);
@@ -2032,9 +2041,10 @@ function renderSmartStrategy(body) {
     var row = el('div', 'row statrow');
     var l = el('div', 'lbl');
     l.appendChild(el('b', null, n[1]));
-    l.appendChild(el('span', null, idx === curFsm ? '当前' : (big || other ? '自定义' : '智能曲线')));
+    l.appendChild(el('span', null, idx === curFsm ? '当前' : (bounds ? '智能曲线' : '百分比档')));
     row.appendChild(l);
-    var val = el('span', 'statval', (big || other ? '~' + big + '% / ' + other + '%' : '跟随曲线') + ' · GPU ' + (gpu || 0) + '%');
+    var val = el('span', 'statval', (bounds ? '跟随曲线' : (big + '% / ' + other + '%')) +
+      ' · GPU ' + (gpu ? gpu + '%' : '默认'));
     row.appendChild(val);
     row.appendChild(el('i', 'chev', '›'));
     var openWrap = null;
@@ -2053,7 +2063,7 @@ function renderSmartStrategy(body) {
         var key = cl[0] === 'big' ? 'FSM_CPU_' + n[0] + '_BIG' : 'FSM_CPU_' + n[0] + '_OTHER';
         var val = cl[0] === 'big' ? big : other;
         openWrap.appendChild(advSlider(cl[0] === 'big' ? '超大核上限' : '其余核心上限',
-          key, val, 0, 100, null, conf.STRATEGY !== 'smart'));
+          key, val, 0, 100, null, bounds || conf.STRATEGY !== 'smart'));
       });
       openWrap.appendChild(advSlider('GPU 上限', 'FSM_GPU_' + n[0], gpu, 0, 100, null, conf.STRATEGY !== 'smart'));
       openWrap.appendChild(el('p', 'seghint', '核心按「超大核 / 其余核心」两档包络，大核、中核、小核共用同一上限。'));
@@ -2068,7 +2078,15 @@ function renderSmartStrategy(body) {
   body.appendChild(el('div', 'secttl', '应用分类策略'));
   body.appendChild(el('p', 'seghint', '分类与应用策略一致：在应用里选 游戏/视频/社交/阅读，智能模式按分类再封顶（只压不抬）。'));
   var catCard = el('div', 'card list');
-  catCard.appendChild(el('p', 'seghint', '分类封顶统一在「应用策略」设置，超大核离线统一在「限频策略」设置。'));
+  catCard.id = 'smartCategoryCard';
+  renderCategoryCard(catCard);
+  body.appendChild(catCard);
+}
+
+var catPolicyBusy = false, catPolicyError = false;
+function renderCategoryCard(catCard) {
+  catCard.innerHTML = '';
+  catCard.appendChild(el('p', 'seghint', '点分类可编辑上限；在「应用」页指定每个应用所属的分类。'));
   [['game', '游戏', '不限制'], ['video', '视频', catLine('video')], ['social', '社交', catLine('social')],
    ['reading', '阅读', catLine('reading')], ['music', '音乐', '未支持'], ['other', '未分类', '未设置']].forEach(function (c) {
     var row = el('div', 'row statrow');
@@ -2082,7 +2100,6 @@ function renderSmartStrategy(body) {
     }
     catCard.appendChild(row);
   });
-  body.appendChild(catCard);
 }
 
 function cfgSection(body, title) { body.appendChild(el('div', 'secttl', title)); }
@@ -2141,18 +2158,19 @@ function renderSmartSettings(body) {
   cfgSwitch(c0, '智能模式', 'STRATEGY', {
     get: function (c) { return c.STRATEGY === 'smart'; },
     patch: function (on) { return { STRATEGY: on ? 'smart' : 'cap' }; }
-  }, '开启后按学习结果在省电/均衡/性能之间自动切换', true);
-  c0.appendChild(el('p', 'seghint', '下面的开关用来微调它的脾气；关掉即固定按比例封顶。'));
+  }, '按负载和温度切换六个状态；游戏名单仍交还系统调度', true);
+  var modeStatus = el('p', 'seghint'); modeStatus.id = 'smartModeStatus';
+  c0.appendChild(modeStatus);
+  renderModeStatus();
 
   cfgSection(body, '智能 / 自适应');
   var c1 = cfgCard(body);
-  cfgSwitch(c1, '主动调频', 'FSM_BOUNDS', 1, '按负载实时调整 CPU/GPU 上限', smart);
+  cfgSwitch(c1, 'CPU 频阶包络', 'FSM_BOUNDS', 1, '关闭后改用各状态的百分比曲线', smart);
   cfgSwitch(c1, '低温性能', 'COOL_PERF', 1, '凉快且轻载时放开一点', smart);
   cfgSwitch(c1, '充电时也省电', 'CHARGE_SAVER', 0, '充电时也把策略往省电推', smart);
   cfgSlider(c1, '学习强度', 'FSM_LEARN_RATE', 10, 1000, 100, '', '学习量越大，影响越大', smart);
-  cfgSlider(c1, '智能省电偏向', 'FSM_ALPHA', 0, 1000, 0, '', '整体往省电推，仅影响智能档', smart);
+  cfgSlider(c1, '固定省电偏向', 'FSM_ALPHA', 0, 1000, 0, '', '仅关闭学习时生效', smart && store.conf.FSM_LEARN === '0');
   cfgSlider(c1, '高耗电判定', 'DRAIN_HIGH', 5, 40, 14, '%/h', '掉电超过该速率视为耗电偏高', smart);
-  cfgSlider(c1, '决策周期', 'FSM_TICK_S', 1, 60, 2, ' s', '智能模式多久重新决策一次', smart);
 }
 
 
@@ -2339,10 +2357,11 @@ function renderCapStrategy(body) {
 
   cfgSection(body, '核心控制');
   var c3 = cfgCard(body);
-  cfgSwitch(c3, 'GPU Boost', 'GPU_BOOST_OFF', {
-    get: function (c) { return c.GPU_BOOST_OFF !== '1'; },
-    patch: function (on) { return { GPU_BOOST_OFF: on ? 0 : 1 }; }
-  }, '日用 GPU 调频；无需手动填写档位', !smart);
+  cfgSwitch(c3, '禁止 GPU Boost', 'GPU_BOOST_OFF', 0,
+    '只关闭支持的 GPU 抬频源，不锁频；游戏时还原', !smart);
+  var boostInfo = el('p', 'seghint'); boostInfo.id = 'gpuBoostStatus';
+  c3.appendChild(boostInfo);
+  renderModeStatus();
   cfgSwitch(c3, '超大核离线', 'BIG_OFFLINE', 0, '常态关闭最高频簇，游戏时自动拉回', !smart);
   cfgSwitch(c3, '超大核最低频', 'BIG_MIN', 0, '不关核，只压到最低频点', !smart);
   cfgSwitch(c3, 'CPU 下限锁', 'CPU_MIN_LOCK', 0, '各簇最低频压到硬件最低', !smart);
@@ -2364,6 +2383,7 @@ function renderGlobalSettings(body) {
     b.type = 'button';
     b.setAttribute('role', 'tab');
     if (sampleCur === it[0]) b.classList.add('on');
+    b.setAttribute('aria-selected', sampleCur === it[0] ? 'true' : 'false');
     b.onclick = function () {
       setK('LIMITER_SAMPLE', it[0]).then(function () {
         if (route.tab === 'adv' && route.adv) renderAdvGroup(route.adv);
@@ -2373,6 +2393,9 @@ function renderGlobalSettings(body) {
   });
   lg.appendChild(segS);
   lg.appendChild(el('p', 'seghint', '系统统计取整簇平均；最忙单核取峰值；perf 事件按 CPU 周期计数（不可用时回退最忙单核）。'));
+  var sampleInfo = el('p', 'seghint'); sampleInfo.id = 'limiterSource';
+  lg.appendChild(sampleInfo);
+  renderModeStatus();
 
   cfgSection(body, '低电与夜间');
   var g3 = cfgCard(body);
@@ -2394,13 +2417,19 @@ function renderGlobalSettings(body) {
 
 }
 
-function catLine(cat) {
+function categoryCaps(cat) {
   var c = appData.cat || {};
-  var little = num(c[cat + '_cpu_little'], num(c[cat + '_cpu'], 0));
-  var big = num(c[cat + '_cpu_big'], num(c[cat + '_cpu'], 0));
-  var gpu = num(c[cat + '_gpu'], 0);
+  var shared = c[cat + '_cpu'];
+  var raw = [c[cat + '_cpu_little'] || shared, c[cat + '_cpu_big'] || shared, c[cat + '_gpu']];
+  if (!raw.every(function (v) { return /^\d{1,3}$/.test(v) && Number(v) <= 100; })) return null;
+  return raw.map(Number);
+}
+function catLine(cat) {
+  if (catPolicyBusy) return '正在读取…';
+  var caps = categoryCaps(cat);
+  if (catPolicyError || !caps) return '未读到上限 · 点此重试';
   function pct(n) { return n ? n + '%' : '不限'; }
-  return '小核 ' + pct(little) + ' · 大核 ' + pct(big) + ' · GPU ' + pct(gpu);
+  return '小核 ' + pct(caps[0]) + ' · 大核 ' + pct(caps[1]) + ' · GPU ' + pct(caps[2]);
 }
 
 function advSlider(label, key, value, lo, hi, onCommit, disabled) {
@@ -2435,34 +2464,55 @@ function advSlider(label, key, value, lo, hi, onCommit, disabled) {
 }
 
 function openCatEdit(cat, name) {
-  var c = appData.cat || {};
-  var body = el('div');
+  if (catPolicyBusy) return;
+  var caps = categoryCaps(cat);
+  if (catPolicyError || !caps) {
+    if (!DEMO) refreshCategoryPolicy();
+    return;
+  }
   var wrap = el('div', 'card list');
-  wrap.appendChild(advSlider('小核上限', null, num(c[cat + '_cpu_little'], num(c[cat + '_cpu'], 0)), 0, 100, null));
-  wrap.appendChild(advSlider('大核上限', null, num(c[cat + '_cpu_big'], num(c[cat + '_cpu'], 0)), 0, 100, null));
-  wrap.appendChild(advSlider('GPU 上限', null, num(c[cat + '_gpu'], 0), 0, 100, null));
-  body.appendChild(wrap);
-  var save = el('button', 'btn primary', '保存');
-  save.style.width = '100%';
-  save.onclick = function () {
-    var vals = wrap.querySelectorAll('input[type=range]');
-    var little = vals[0].value, big = vals[1].value, gpu = vals[2].value;
-    api('cat_set', cat, 'cpu_little', little).then(function () {
-      return api('cat_set', cat, 'cpu_big', big);
-    }).then(function () {
-      return api('cat_set', cat, 'gpu', gpu);
-    }).then(function () {
-      toast(name + ' 已保存');
-      closeSheet();
-      return loadCat().then(renderSmartStrategyRefresh);
-    }).catch(function (e) { toast(humanize(e), { bad: true }); });
-  };
-  openSheet(name + '分类', body, [{ label: '取消' }]);
-  $('#sheetBody').appendChild(save);
+  wrap.appendChild(advSlider('小核上限', null, caps[0], 0, 100, null));
+  wrap.appendChild(advSlider('大核上限', null, caps[1], 0, 100, null));
+  wrap.appendChild(advSlider('GPU 上限', null, caps[2], 0, 100, null));
+  openSheet(name + '分类', wrap, [{ label: '取消' }, {
+    label: '保存', cls: 'primary', keep: true, run: function (button) {
+      var sheet = g_sheet;
+      var vals = wrap.querySelectorAll('input[type=range]');
+      var little = vals[0].value, big = vals[1].value, gpu = vals[2].value;
+      button.disabled = true;
+      api('cat_set_many', cat, little, big, gpu).then(function () {
+        return loadCat();
+      }).then(function () {
+        var saved = appData.cat;
+        if (saved[cat + '_cpu_little'] !== little || saved[cat + '_cpu_big'] !== big ||
+            saved[cat + '_gpu'] !== gpu) throw new Error('E/VERIFY');
+        toast(name + ' 已保存');
+        if (g_sheet === sheet) closeSheet();
+        renderSmartStrategyRefresh();
+      }).catch(function (e) {
+        toast(humanize(e), { bad: true });
+        button.disabled = false;
+      });
+    }
+  }]);
 }
 
 function renderSmartStrategyRefresh() {
-  if (route.tab === 'adv' && route.adv === 'fsm') renderAdvGroup('fsm');
+  if (route.tab !== 'adv' || route.adv !== 'fsm') return;
+  var card = document.getElementById('smartCategoryCard');
+  if (card) renderCategoryCard(card);
+}
+
+function refreshCategoryPolicy() {
+  if (DEMO || catPolicyBusy) return Promise.resolve();
+  catPolicyBusy = true;
+  renderSmartStrategyRefresh();
+  return loadCat().then(function () { catPolicyError = false; }, function () {
+    catPolicyError = true;
+  }).then(function () {
+    catPolicyBusy = false;
+    renderSmartStrategyRefresh();
+  });
 }
 
 var lastPolicySig = '';
@@ -2486,7 +2536,7 @@ function renderPolicy() {
   var c = store.conf || {}, s = store.status || {};
   /* 每 2 秒轮询都会重跑这里。整块重建会让四个标签每拍"闪一次"，
      用户看到的就是隔几秒弹一下。值没变就不动 DOM。 */
-  var sig = [c.STRATEGY || '', s.fgsrc || '', c.GPU_BOOST_OFF || '', s.ver || ''].join('|');
+  var sig = [c.STRATEGY || '', s.fgsrc || '', c.GPU_BOOST_OFF || '', s.gbo || '', s.ver || ''].join('|');
   if (box.childElementCount && sig === lastPolicySig) return;
   lastPolicySig = sig;
   box.innerHTML = '';
@@ -2496,9 +2546,29 @@ function renderPolicy() {
   }
   item('调度策略', c.STRATEGY === 'smart' ? '智能' : '固定封顶');
   item('前台来源', s.fgsrc && s.fgsrc !== 'none' ? s.fgsrc : '未上报', 'off');
-  item('GPU Boost', c.GPU_BOOST_OFF === '1' ? '已关闭' : '已开启',
-    c.GPU_BOOST_OFF === '1' ? 'off' : '');
+  item('禁止 GPU Boost', boostStatus(), s.gbo === 'active' ? '' : 'off');
   item('守护', s.ver ? 'V' + s.ver : '—', 'off');
+}
+
+function boostStatus() {
+  var s = store.status || {};
+  if (s.gbo === 'restore-pending') return '等待还原';
+  if (store.conf.GPU_BOOST_OFF !== '1') return '未开启';
+  return ({ active: '已禁止', unsupported: '内核未提供节点', unavailable: '节点未生效' })[s.gbo] || '待生效';
+}
+
+function renderModeStatus() {
+  var s = store.status || {}, c = store.conf || {};
+  var n = document.getElementById('limiterSource');
+  var names = { 'stat-avg': '系统统计', 'stat-peak': '最忙单核', perf: 'perf 事件',
+    'perf-fallback': '最忙单核（perf 不可用或样本无效）', warmup: '建立采样基线' };
+  if (n) n.textContent = '实际采样：' + (s.alive === '1' && names[s.lmsrc] || '未运行');
+  n = document.getElementById('gpuBoostStatus');
+  if (n) n.textContent = '当前状态：' + boostStatus();
+  n = document.getElementById('smartModeStatus');
+  if (n) n.textContent = s.alive !== '1' ? '守护未运行，设置仍会保存' :
+    c.STRATEGY !== 'smart' ? '当前设置：固定封顶' : s.strat !== '1' ? '已保存，等待守护载入' :
+    s.state === 'game' || s.state === 'full' ? '系统接管中，退出后恢复智能模式' : '智能模式已载入';
 }
 
 /* ── 应用页 ─────────────────────────────────────────────── */
@@ -2552,8 +2622,8 @@ function loadApps() {
     });
     list.sort(function (a, b) { return a.pkg < b.pkg ? -1 : 1; });
     appData.apps = list;
-    var pkgs = list.map(function (a) { return a.pkg; });
-    return Promise.all([loadIcons(pkgs), loadLabels(pkgs)]);
+    // 可见行分别排队取图，不让应用列表等待整份图标数据。
+    return loadLabels(list.map(function (a) { return a.pkg; }));
   });
 }
 
@@ -2581,7 +2651,7 @@ function loadDoze() {
       .filter(function (x) { return x.indexOf('white=') === 0; })
       .map(function (x) { return x.slice(6); });
     appData.doze = d;
-    return Promise.all([loadIcons(d.whitelist), loadLabels(d.whitelist)]);
+    return loadLabels(d.whitelist);
   });
 }
 
@@ -2678,24 +2748,13 @@ function flushIcons() {
   iconTimer = null;
   if (!iconQueue.length) return;
   iconsBusy = true;
-  var batch = iconQueue.splice(0, 12).filter(function (p) { return !store.icons[p] && !ensureNativeIcon(p); });
+  var batch = iconQueue.splice(0, 12).filter(function (p) { return !store.icons[p]; });
   var work = batch.length ? loadIcons(batch) : Promise.resolve();
   work.then(function () {
     patchIcons();
     iconsBusy = false;
     if (iconQueue.length) iconTimer = setTimeout(flushIcons, 60);
   });
-}
-
-function ensureNativeIcon(pkg) {
-  if (!pkg || store.icons[pkg]) return false;
-  if (typeof SOC_APP_NATIVE === 'undefined' || !SOC_APP_NATIVE ||
-      typeof SOC_APP_NATIVE.iconOf !== 'function') return false;
-  try {
-    var u = SOC_APP_NATIVE.iconOf(pkg);
-    if (u && u.indexOf('data:image/') === 0) { store.icons[pkg] = u; return true; }
-  } catch (e) {}
-  return false;
 }
 
 function appIcon(pkg) {
@@ -2730,6 +2789,7 @@ function renderApps() {
     b.setAttribute('aria-selected', on ? 'true' : 'false');
   });
   var box = $('#appList');
+  if (iconObserver) iconObserver.disconnect();
   box.innerHTML = '';
   var empty = $('#appEmpty');
   var emptyText = $('#appEmptyText');
@@ -2860,13 +2920,13 @@ function renderApps() {
   var card = el('div', 'card');
   var state = d.enable == null ? '正在读取' : !on ? '未启用' : d.paused === '1' ? '已暂停' :
     d.noactive === '1' ? '由 NoActive 接管' : d.alive !== '1' ? '进程未运行' :
-    d.dsactive === '1' ? '正在深睡' : '等待息屏';
+    d.dsactive === '1' ? '深睡流程运行中' : '等待息屏';
   var dsControl = makeSwitch(on, function (v) {
     if (dsWriting) return;
     dsWriting = true;
     dsControl.querySelector('input').disabled = true;
     api('ds_set', 'enable', v ? 1 : 0).then(function () {
-      toast(v ? '已启用深睡设置' : '已关闭深度睡眠');
+      toast(v ? '已启用深度睡眠' : '已关闭深度睡眠');
     }).catch(function (e) { toast(humanize(e), { bad: true }); }).then(function () {
       return loadDoze().catch(function () {});
     }).then(function () {
@@ -2874,15 +2934,13 @@ function renderApps() {
       if (route.tab === 'apps') renderApps();
     });
   }, d.enable == null || DEMO || dsWriting, '深度睡眠');
-  card.appendChild(makeRow('深度睡眠', state + ' · 息屏低功耗，按白名单放行通知', dsControl));
+  card.appendChild(makeRow('深度睡眠', state + ' · 息屏空闲与通知白名单', dsControl));
   box.appendChild(card);
 
   var wl = (d.whitelist || []).filter(function (p) { return matchesApp(p, store.labels[p], appQuery); });
   if (wl.length) {
     var listCard = el('div', 'card list');
-    var gotIconD = false;
     wl.forEach(function (pkg) {
-      if (ensureNativeIcon(pkg)) gotIconD = true;
       var row = el('div', 'row');
       var l = el('div', 'lbl');
       l.appendChild(el('b', null, appName(pkg)));
@@ -2924,7 +2982,6 @@ function renderApps() {
     if (add.parentNode) add.parentNode.insertBefore(seed, add.nextSibling);
   }
   if (seed) seed.hidden = !on;
-  if (gotIconD) setTimeout(renderApps, 0);
 }
 
 function pickAppMode(a) {
@@ -3153,7 +3210,7 @@ function reportTab(tab) {
 }
 
 window.sfBack = function () {
-  if (g_sheet || (sheetWrap && !sheetWrap.hidden)) { closeSheet(); return true; }
+  if (g_sheet) { closeSheet(); return true; }
   var parent = route.adv ? route.advParent : subParents[route.tab];
   if (!parent) return false;
   go(parent, { replace: true });
@@ -3161,6 +3218,7 @@ window.sfBack = function () {
 };
 
 function go(tab, opts) {
+  closeSheet();
   opts = opts || {};
   route.tab = tab;
   route.adv = null;
@@ -3195,10 +3253,12 @@ function go(tab, opts) {
 }
 
 function openAdv(id, replace, parent) {
+  closeSheet();
   route.tab = 'adv';
   route.adv = id;
   route.advParent = parent || 'tune';
   renderAdvGroup(id);
+  if (id === 'fsm') refreshCategoryPolicy();
   var sec = $('#p-adv');
   var label = '高级';
   for (var i = 0; i < ADV_ENTRIES.length; i++) if (ADV_ENTRIES[i].id === id) label = ADV_ENTRIES[i].label;
@@ -3237,24 +3297,29 @@ function showLogs() {
   }).catch(function (e) { box.textContent = humanize(e); });
 }
 
-/* 独立的全屏文本面板：不依赖 .sheet 那套布局（它的高度会塌成一条，
-   导出配置只看到"复制/关闭"就是这个原因）。自己铺满、自己滚动。 */
 function exportConf() {
-  api('conf_export').then(function (t) {
-    showTextPanel('导出配置', t, [
-      { label: '复制', cls: 'primary', keep: true, run: function () { copyText(t); } },
-      { label: '关闭' }
-    ]);
-  }).catch(function (e) { toast(humanize(e), { bad: true }); });
+  var exported = '';
+  var sheet = showTextPanel('导出配置', '正在读取模块配置…', [
+    { label: '复制', cls: 'primary', disabled: true, keep: true, run: function () { copyText(exported); } },
+    { label: '关闭' }
+  ]);
+  return api('conf_export').then(function (t) {
+    if (g_sheet !== sheet.root) return;  // 关掉或切页后，不再弹出迟到的结果。
+    exported = t;
+    sheet.content.textContent = t || '（没有可导出的配置）';
+    sheet.actions.firstChild.disabled = !t;
+  }).catch(function (e) {
+    if (g_sheet === sheet.root) sheet.content.textContent = humanize(e);
+  });
 }
 
 function importConf() {
   var ta = document.createElement('textarea');
-  ta.style.cssText = 'width:100%;height:' + Math.round(vpHeight() * 0.42) + 'px;padding:12px;' +
+  ta.style.cssText = 'width:100%;height:' + Math.max(64, Math.round(vpHeight() * 0.42)) + 'px;padding:12px;display:block;' +
     'border-radius:12px;border:1px solid var(--line,#E3E6EE);background:var(--surface-2,#F4F6FA);' +
-    'font-family:ui-monospace,monospace;font-size:12px;line-height:1.6;box-sizing:border-box';
+    'font-family:ui-monospace,monospace;font-size:14px;line-height:1.6;box-sizing:border-box';
   ta.placeholder = 'KEY=VALUE，一行一个';
-  openSheet('导入配置', ta, [
+  var sheet = openSheet('导入配置', ta, [
     {
       label: '导入', cls: 'primary', keep: true, run: function () {
         var lines = String(ta.value || '').split('\n').map(function (x) { return x.trim(); })
@@ -3263,11 +3328,14 @@ function importConf() {
               (!/=$/.test(x) || /^(CPU_GOVERNOR|SCREEN_STATE_PATH|BATT_CURRENT_PATH|CAMERA_HOLD_PKGS)=$/.test(x));
           });
         if (!lines.length) return toast('没有可导入的行', { bad: true });
-        return runConfigAction(['conf_import_many'].concat(lines), '已导入 ' + lines.length + ' 项', closeSheet);
+        return runConfigAction(['conf_import_many'].concat(lines), '已导入 ' + lines.length + ' 项', function () {
+          if (g_sheet === sheet.root) closeSheet();
+        });
       }
     },
     { label: '取消' }
   ]);
+  return sheet;
 }
 
 function openSponsor() {
@@ -3409,11 +3477,10 @@ function refreshDozeState() {
 function refreshApps(force) {
   if (DEMO) return Promise.resolve();
   if (appsRefresh) return force ? appsRefresh.then(function () { return refreshApps(); }) : appsRefresh;
-  appsRefresh = Promise.all([loadApps(), loadAllApps(), loadCat(), loadDoze()]).then(function () {
+  appsRefresh = (appTab === 'doze' ? loadDoze() : Promise.all([loadAllApps(), loadApps(), loadCat()])).then(function () {
     if (route.tab === 'apps') renderApps();
-    // 模块管理器没有 PackageManager 名称桥，也要支持按名称搜索普通应用。
-    loadLabels(appData.all.map(function (a) { return a.pkg; }), function () {
-      if (route.tab === 'apps' && appTab === 'apps') renderApps();
+    return loadLabels(appData.all.map(function (a) { return a.pkg; })).then(function () {
+      if (route.tab === 'apps' && appTab === 'apps' && appQuery) renderApps();
     });
   }).catch(function (e) {
     if (route.tab === 'apps') toast(humanize(e), { bad: true });
@@ -3447,6 +3514,7 @@ function pollStatus() {
     renderStatus();
     renderMeter();
     renderPolicy();
+    renderModeStatus();
     renderDevice();
     if (route.tab === 'monitor') renderMonitor();
   }).catch(function () {}).then(function () { pollBusy = false; });
@@ -3547,7 +3615,7 @@ function bindEvents() {
   var sl = $('#strSlider');
   sl.addEventListener('input', function () {
     strVal = num(sl.value, 60);
-    store.sceneDirty = true;          /* 拖过滑杆就不是预设了 */
+    strDragging = true;
     sl.style.setProperty('--p', ((strVal - 30) / 70 * 100) + '%');
     $('#strVal').textContent = strVal;
     var tg = strengthTag();
@@ -3555,7 +3623,11 @@ function bindEvents() {
     $('#strLbl').textContent = '性能强度 · ' + tg;
     renderStrengthPreview();
   });
-  sl.addEventListener('change', function () { applyStrength(num(sl.value, 60)); });
+  sl.addEventListener('change', function () {
+    strDragging = false;
+    applyStrength(num(sl.value, 60));
+  });
+  sl.addEventListener('pointercancel', function () { strDragging = false; renderStrength(); });
 
   $('#pauseBtn').addEventListener('click', function () {
     if (store.status.safemode === '1') runLifecycle('safemode_off', '已退出安全模式');
@@ -3612,11 +3684,14 @@ function bindEvents() {
     pollStatus(); pollLive();
   });
   if (window.matchMedia) {
-    window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', function () {
+    var colorQuery = window.matchMedia('(prefers-color-scheme: dark)');
+    var colorChanged = function () {
       var saved = 'auto';
       try { saved = localStorage.getItem(THEME_KEY) || 'auto'; } catch (e) {}
       if (saved === 'auto') applyTheme('auto');
-    });
+    };
+    if (colorQuery.addEventListener) colorQuery.addEventListener('change', colorChanged);
+    else if (colorQuery.addListener) colorQuery.addListener(colorChanged);
   }
 }
 
@@ -3720,7 +3795,7 @@ function seedDemo() {
     'com.tencent.mobileqq': 'QQ'
   };
   appData.modes = [{ pkg: 'com.ss.android.ugc.aweme', mode: 'full' }];
-  appData.cat = { video_cpu: '60', social_cpu: '55', reading_cpu: '45' };
+  appData.cat = { video_cpu: '60', video_gpu: '0', social_cpu: '55', social_gpu: '0', reading_cpu: '45', reading_gpu: '0' };
   appData.doze = { enable: '1', whitelist: ['com.tencent.mm', 'com.tencent.mobileqq'] };
   liveHz = 1420000;
   strVal = 60;
@@ -3831,6 +3906,21 @@ window.__sfTab = function (tab) { if (['home','tune','apps','me'].indexOf(tab) >
 window.__sfAction = function (action) {
   if (action === 'restart') restartDaemon();
   else if (action === 'logs') showLogs();
+  else if (action === 'refresh') {
+    if (!store.ready || DEMO) return false;
+    flush();
+    if (uncertain) reconcileUncertain();
+    else if (!saving && !configAction) refreshConf().then(renderAll).catch(function (e) {
+      toast(humanize(e), { bad: true });
+    });
+    pollStatus(); pollLive();
+    if (route.tab === 'apps') {
+      if (appTab === 'doze') refreshDozeState();
+      else refreshApps();
+    }
+    else if (route.tab === 'adv' && route.adv === 'fsm') refreshCategoryPolicy();
+    return true;
+  }
 };
 
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);

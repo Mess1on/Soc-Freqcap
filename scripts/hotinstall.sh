@@ -29,6 +29,9 @@ if [ -f "$MODDIR/disable" ]; then
   say "模块处于停用状态，跳过启动"
   exit 0
 fi
+if [ -f "$MODDIR/.apk_pending" ]; then
+  sh "$MODDIR/scripts/install_app.sh" "$MODDIR"
+fi
 if [ -f "$DATA/safemode" ]; then
   say "模块处于安全模式，跳过启动（删除 $DATA/safemode 后重启恢复）"
   exit 0
@@ -92,5 +95,5 @@ if [ -f "$DS_SH" ] && [ ! -f "$PAUSE" ]; then
   fi
 fi
 
-say "热安装完成：WebUI / action.sh / 模块信息已生效，无需重启"
+say "热安装脚本已完成，请打开 Soc智能限频 App 检查守护状态"
 exit 0

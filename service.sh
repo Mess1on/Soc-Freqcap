@@ -1,14 +1,6 @@
 #!/system/bin/sh
 # Soc智能限频 · 启动入口
 MODDIR=${0%/*}
-# 安装期 pm 不可用/失败时，这里补装一次；成功就删掉排队标记。
-if [ -f "$MODDIR/.apk_pending" ] && [ -f "$MODDIR/soc_freqcap_pending.apk" ]; then
-  _sz=$(wc -c < "$MODDIR/soc_freqcap_pending.apk" 2>/dev/null)
-  _r=$(pm install -r -d -S "$_sz" < "$MODDIR/soc_freqcap_pending.apk" 2>&1)
-  case "$_r" in
-    *Success*) rm -f "$MODDIR/.apk_pending" "$MODDIR/soc_freqcap_pending.apk" ;;
-  esac
-fi
 
 DAEMON="$MODDIR/socfreqd"
 
@@ -210,6 +202,9 @@ ds_start() {
     i=$((i + 1))
   done
   "$SLEEP" 5
+  # 等包管理器就绪再补装。旧包的数据不会被卸载或清除。
+  [ ! -f "$MODDIR/remove" ] && [ ! -f "$MODDIR/disable" ] &&
+    [ -f "$MODDIR/.apk_pending" ] && sh "$MODDIR/scripts/install_app.sh" "$MODDIR"
 
   # 深睡关闭时，永久豁免/push/IM 仍要落到系统 Doze 白名单。
   # 旧迁移撤掉了微信/QQ，white= 只在 ds_enter 里加；不补这一步，

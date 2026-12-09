@@ -83,8 +83,7 @@ class GameWatchService : AccessibilityService() {
             if (interactive()) {
                 // 先重新枚举窗口：切换瞬间的事件可能被系统丢掉
                 val cur = mainAppFromWindows()
-                if (cur != null && cur != lastPkg) write(cur, false)
-                else lastPkg?.let { write(it, true) }
+                if (cur != null) write(cur, true)
             }
             ui.postDelayed(this, HEARTBEAT_MS)
         }
@@ -96,6 +95,8 @@ class GameWatchService : AccessibilityService() {
         ignore.add("com.oplus.systemui")
         ignore.add("com.coloros.systemui")
         ignore.add("android")
+        ignore.add("com.android.incallui")
+        ignore.add("com.android.phone")
         ignore.add("com.android.intentresolver")
         try {
             val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
@@ -139,7 +140,7 @@ class GameWatchService : AccessibilityService() {
 
     private fun shouldIgnore(pkg: String?): Boolean {
         if (pkg.isNullOrEmpty() || pkg.indexOf('.') < 0) return true
-        if (pkg == packageName) return true
+        if (pkg.contains("gamespace") || pkg.contains("gameassist")) return true
         return ignore.contains(pkg)
     }
 
@@ -171,13 +172,13 @@ class GameWatchService : AccessibilityService() {
 
     override fun onDestroy() {
         ui.removeCallbacks(heartbeat)
+        File(filesDir, FILE_NAME).delete()
         super.onDestroy()
     }
 
     private fun write(pkg: String?, heartbeatOnly: Boolean) {
         if (pkg.isNullOrEmpty()) return
         if (!heartbeatOnly && pkg == lastPkg) return
-        lastPkg = pkg
         var out: FileOutputStream? = null
         try {
             // 先写临时文件再 rename：守护是另一个进程，直接截断重写会让它读到 0 字节
@@ -190,6 +191,8 @@ class GameWatchService : AccessibilityService() {
             out = null
             if (!tmp.renameTo(File(dir, FILE_NAME))) {
                 Log.w(TAG, "rename fg_acc 失败")
+            } else {
+                lastPkg = pkg
             }
         } catch (e: Exception) {
             Log.w(TAG, "写前台包名失败", e)

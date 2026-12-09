@@ -35,7 +35,7 @@
 | `FSM_ALPHA` | 0 | 包络混合 0~1000：0 均衡、1000 省电 |
 | `FSM_CUR_HEAVY` / `FSM_CUR_MOD` | 150 / 120 | 放电电流闸门（mA），充电或读不到时旁路 |
 | `FSM_GAME_HINT` | 1 | 前台命中游戏名单时可直接判游戏档 |
-| `GPU_BOOST_OFF` | 0 | 0 = 允许 GPU Boost；1 = 禁止：同时把下限压回最低档、关掉抬频源头（`dcvs_boost` / `touch_wake` / `force_no_nap` / `devfreq_boost` / 天玑 OPP boost 档），并把高通 KGSL `idle_timer` 从 80ms 收到 48ms（只降不升）；交权态自动还原。旧键 `GPU_MIN_LOCK` 已并入本开关 |
+| `GPU_BOOST_OFF` | 0 | 1 = 取消支持的 GPU Boost 请求，关闭或交权后还原；不改频率帽、下限或调速器 |
 | `BG_LIGHT` | 0 | 常驻后台分组调节默认关闭 |
 | `BIG_MIN` | 0 | 1 = 超大核压到最低可用频点（不关核）；游戏/满血/熄屏交还仍放开 |
 | `BIG_OFFLINE` | 0 | 1 = 常态把最高频簇写 `online=0` 真离线；游戏、满血应用、开机满血窗口会先拉回在线（最多等 2.5 秒）再交还，熄屏保持离线。开机完成且满血窗口结束后才执行 |
@@ -466,7 +466,7 @@ APK label 解析不出来（引用型 label / 资源被裁）的包，用 `scrip
 命令行同理（走的是同一个 `api.sh`，所以校验也一样）：
 
 ```sh
-A=/data/adb/modules/soc_freqcap/webroot/api.sh
+A=/data/adb/modules/soc_freqcap/api.sh
 sh $A modes_list                          # 看现在设了哪些
 sh $A modes_set com.android.camera full   # 相机满血
 sh $A modes_set com.autonavi.minimap 80   # 地图按 80% 封
@@ -579,8 +579,8 @@ MediaProvider 的一套权限，root 写进去的文件应用侧未必读得到�
 
 ### 日用内核调优（`KERNEL_TUNE`）
 
-仅在日用亮屏固定限频时生效。`0` 关闭，`1` 均衡，`2` 省电（默认）。
-使用内置升／降频节奏预设，只有当前调速器暴露对应节点才写入。旧自定义档会按省电使用。
+仅在日用亮屏固定限频时生效。`0` 关闭，`1` 均衡，`2` 省电（默认），`3` 自定义。
+只有当前调速器暴露对应节点才写入；预设和自定义值随配置保存。
 参见 [日用内核调优](kernel-tune.md)。
 
 ### 辅助调速器（`LIMITER`）
@@ -589,9 +589,10 @@ MediaProvider 的一套权限，root 写进去的文件应用侧未必读得到�
 |---|---|---|
 | `LIMITER` | 0 | 总开关，默认不增加采样 |
 | `LIMITER_APPS` | 1 | 总开关开启后允许在普通日用应用生效；旧配置的显式 `0` 仍保留 |
+| `LIMITER_SAMPLE` | 3 | 1 = 整簇平均，2 = 最忙单核，3 = perf 周期计数；不可用时回退 2 |
 
-固定限频、亮屏、未插电的普通应用才使用 `/proc/stat`，以簇内最忙在线核为准。低于 35% 持续 3 秒才尝试下一个真实频点，额外压幅不超过原封顶的 10%，并给系统最低频留出余量；频表太疏、没有模块持有的上限时不动。任何核达到 55%、样本失效或切换前台时撤掉额外收紧。智能、游戏、满血、熄屏不运行这层辅助调速器。
-旧 `LIMITER_GAMES`、`LIMITER_SAMPLE`、`LIMITER_MARGIN`、`LIMITER_SMOOTH` 和 `LIMITER_PREFER` 可留在配置里，不再参与决策。
+固定限频、亮屏、未插电的普通应用才采样。低载持续 3 秒才尝试下一个真实频点，额外压幅不超过原封顶的 10%，并给系统最低频留出余量。高载、无效样本或切换前台就撤掉额外收紧。`lmsrc` 显示实际来源。
+旧 `LIMITER_GAMES`、`LIMITER_MARGIN`、`LIMITER_SMOOTH` 和 `LIMITER_PREFER` 可留在配置里。不对游戏、智能模式、满血或熄屏运行辅助调速器。
 
 **与其它功能的边界**（避免互相拉锯的规则）：
 
@@ -766,24 +767,9 @@ GPU 生效封顶 = 设定值（全局 GPU_PCT 或应用 GPU 档）− 温控压�
 
 ### 禁止 GPU Boost（默认关）
 
-`GPU_BOOST_OFF=1` 不是再压一道上限，而是把厂商抬频的源头关掉：
+`GPU_BOOST_OFF=1` 只取消受支持的抬频请求：天玑 GED 的 `custom_boost_gpu_freq` 写 `99`，高通 KGSL 的 `dcvs_boost` 写 `0`。不写 `max_pwrlevel`、`idle_timer` 或 GPU 频率上下限。显式旧键 `GPU_MIN_LOCK` 仍独立生效。
 
-- 高通：`dcvs_boost`（DCVS 抬频）、`touch_wake`（触摸唤醒抬频）、
-  `force_no_nap`、`devfreq_boost` 模块的输入 / 唤醒 boost 时长；
-  KGSL `idle_timer` 从默认 80ms 收到 48ms（只降不升，原值本来就短就不动）。
-  48ms 高于 30fps 的单帧间隔（33.3ms），连续渲染不会被误判为空闲，
-  间歇渲染（刷信息流、聊天）能砍掉一截停止渲染后的尾部空转。
-- 天玑：`/sys/kernel/ged/hal/custom_boost_gpu_freq`。这个节点是 **OPP 索引**，
-  不是频率；0 通常是最高频档，写 0 反而会把 boost 锁到最高。模块从
-  `stack_working_opp_table`（或 `gpufreq_opp_dump`）里按频率找最低频那一档的真实索引，
-  再写进去；表读不到就不动，不猜。
-  只动 boost 目标，不改 `custom_upbound_gpu_freq`（上限）、不关 `fpsgo` / `gpu_dvfs_enable`。
-
-节点存在才写，原值记进账本：游戏、满血、熄屏交还时自动还原；
-关掉开关或在页面上取消，也会立刻还原。不需要重启。
-这个开关同时做两层：先关"因"（不再产生抬频请求），再把"果"压回最低档
-（`scaling_min_freq`/devfreq 下限）。旧键 `GPU_MIN_LOCK` 已并入，不再单独控制。
-某些内核上没有这些节点，开关会静默空转，不报错。
+只操作可读取、可写入的节点；关闭或交还调度时撤掉模块写入的值。未提供节点或回读不符时，控制台显示无法生效。
 
 ### CPU 下限锁到底（`CPU_MIN_LOCK`，默认关）
 

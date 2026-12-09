@@ -2,8 +2,8 @@
 #define KT_PATH_LEN 320
 #define KT_RETRY_SEC 30
 
-enum kt_param { KT_UP, KT_DOWN, KT_COUNT };
-static const char *const kt_params[KT_COUNT] = {"up_rate_limit_us", "down_rate_limit_us"};
+enum kt_param { KT_UP, KT_DOWN, KT_HS, KT_COUNT };
+static const char *const kt_params[KT_COUNT] = {"up_rate_limit_us", "down_rate_limit_us", "hispeed_load"};
 struct kt_node {
   char path[KT_PATH_LEN];
   dev_t dev;
@@ -46,10 +46,21 @@ static int kt_allowed_gov(const char *name) {
    均衡 500µs 全档；省电 超大 1000 / 大 1250 / 中 1500 / 小 1500；降频一律 0。 */
 static long ktune_preset_rate(int style, int tier, int param, long current) {
   if (style != 1 && style != 2) return current;
+  if (param == KT_HS) return style == 2 ? 90 : 95;
   if (param == KT_DOWN) return 0;
   if (style == 1) return 500;
   static const long sav_up[4] = {1000, 1250, 1500, 1500};  /* big/mid2/mid/little */
   return sav_up[tier & 3];
+}
+
+static long ktune_requested(int style, int tier, int rank, int param, long current) {
+  if (!style) return current;
+  if (param == KT_HS && cfg.kt_hispeed >= 0) return cfg.kt_hispeed;
+  if (style == 3 && param != KT_HS) {
+    int value = param == KT_UP ? cfg.kt_up[rank] : cfg.kt_dn[rank];
+    if (value >= 0) return value;
+  }
+  return ktune_preset_rate(style == 3 ? 1 : style, tier, param, current);
 }
 
 static int kt_find_param(const char *root, const struct policy *p, const char *gov,
@@ -90,6 +101,9 @@ static void kt_build_plan(struct kt_plan *plan, const struct policy *pol, int n,
   for (int i = 0; i < n; i++) {
     struct kt_row *row = &plan->rows[i];
     int tier = tier_key_of(ladder, tiers, pol[i].hw_max);
+    /* Custom keys are indexed by the UI's descending cluster order, not tier enum. */
+    int rank = 0;
+    for (int j = 0; j < tiers && rank < 3; j++) if (ladder[j] > pol[i].hw_max) rank++;
     for (int k = 0; k < KT_COUNT; k++) row->node[k] = -1;
     char path[KT_PATH_LEN];
     snprintf(path, sizeof path, "%s/scaling_governor", pol[i].dir);
@@ -122,10 +136,10 @@ static void kt_build_plan(struct kt_plan *plan, const struct policy *pol, int n,
       }
       row->node[k] = j;
       node->global |= global;
-      long want = ktune_preset_rate(style, tier, k, node->base);
+      long want = ktune_requested(style, tier, rank, k, node->base);
       if (!node->refs) node->want = want;
       else if (node->param != k) node->conflict = 1;
-      else if (k == KT_UP && want < node->want) node->want = want;
+      else if ((k == KT_UP || k == KT_HS) && want < node->want) node->want = want;
       else if (k == KT_DOWN && want > node->want) node->want = want;
       node->refs++;
     }

@@ -92,17 +92,26 @@ static int ktune_commit(const char *journal, struct ktune_node *nodes, int n) {
 static int kt_check_ownership_at(const char *journal) {
   FILE *f = fopen(journal, "r");
   if (!f) return 0;
-  char line[400], path[KT_PATH_LEN];
-  long before, want;
-  int still_owned = 0;
+  char line[400];
+  struct ktune_node saved[MAX_POLICY * KT_COUNT];
+  int n = 0, owned = 0, changed = 0, bad = 0;
   while (fgets(line, sizeof line, f)) {
-    if (sscanf(line, "%319s %ld %ld", path, &before, &want) != 3) continue;
-    long cur = kt_read(path);
-    if (cur == want) still_owned++;
-    else if (cur >= 0) kt_mark_yielded(path);
+    struct ktune_node row;
+    int end = 0;
+    if (sscanf(line, "%319s %ld %ld%n", row.path, &row.before, &row.want, &end) != 3 ||
+        line[end] != '\n' || n >= MAX_POLICY * KT_COUNT) { bad = 1; break; }
+    long cur = kt_read(row.path);
+    if (cur >= 0 && cur != row.want) { kt_mark_yielded(row.path); changed = 1; continue; }
+    saved[n++] = row;
+    if (cur == row.want) owned++;
   }
+  if (ferror(f)) bad = 1;
   fclose(f);
-  return still_owned;
+  if (bad || (changed && ktune_save(journal, saved, n))) {
+    log("WARN 内核调优让位记录未更新，保留账本");
+    return -1;
+  }
+  return owned;
 }
 
 static int kt_target_style(void) {
@@ -116,6 +125,7 @@ static void ktune_apply(int style) {
   g_kt_check_at = now + KT_RETRY_SEC;
   if (g_ktune_written > 0) {
     int active = kt_check_ownership_at(KTUNE_JOURNAL);
+    if (active < 0) return;
     if (!changed && active > 0) {
       g_ktune_written = active;
       return;
@@ -146,7 +156,7 @@ static void ktune_apply(int style) {
   if (wrote < 0) log("WARN 内核调优账本无法建立，未写节点");
   else if (wrote) {
     g_ktune_written = wrote;
-    log("内核调优：%s，已确认 %d 个节点", style == 1 ? "均衡" : "省电", wrote);
+    log("内核调优：%s，已确认 %d 个节点", style == 1 ? "均衡" : style == 2 ? "省电" : "自定义", wrote);
   }
 }
 

@@ -8,7 +8,7 @@ TMP=$(mktemp -d) || exit 1
 trap 'rm -rf "$TMP"' EXIT
 
 mkdir -p "$TMP/webroot"
-cp "$MOD/webroot/api.sh" "$TMP/webroot/api.sh"
+cp "$MOD/api.sh" "$TMP/webroot/api.sh"
 cp "$MOD/socfreq.conf"  "$TMP/socfreq.conf"
 cp "$MOD/games.txt"     "$TMP/games.txt"
 # 名单筛选的用例需要一个"一定在名单里"的包名做锚点。
@@ -310,7 +310,7 @@ ok "$(SA games_list all | grep -c .)" "$(grep -vc '^[[:space:]]*\(#.*\)\?$' "$SE
 # 后面二十几条用例依赖的那份 socfreq.conf 搬走，表现是一堆莫名其妙的红。
 FRESH="$TMP/fresh"; mkdir -p "$FRESH"
 FR="$TMP/freshroot"; mkdir -p "$FR/webroot"
-cp "$MOD/webroot/api.sh" "$FR/webroot/api.sh"
+cp "$MOD/api.sh" "$FR/webroot/api.sh"
 cp "$MOD/socfreq.conf" "$FR/socfreq.conf"
 ok "$( (cd "$FR" && SOCFREQ_DATA_DIR="$FRESH" sh webroot/api.sh conf_get 2>&1) | grep -c '^INTERVAL=' )" "1" \
    "数据目录空时自动从模块目录搬一次，而不是报 E/NO_CONF"
@@ -385,7 +385,7 @@ ok "$OUT" "data:image/png;base64,PNGPAYLOAD" "icon 返回完整 data URI（自�
 
 # 缓存键必须带 mtime 和取图算法版本：前者让应用换图标后自动失效，
 # 后者让"改了选图规则"之后老缓存里选错的那张也自动失效。
-IALGO=$(sed -n 's/^ICON_ALGO=//p' "$MOD/webroot/api.sh" | head -n 1)
+IALGO=$(sed -n 's/^ICON_ALGO=//p' "$MOD/api.sh" | head -n 1)
 ok "$(ls "$TMP/data/local/tmp/sficon" 2>/dev/null \
       | grep -c "^com\\.example\\.game\\.1700000000\\.${IALGO}\\.b64$")" \
    "1" "缓存键带 APK mtime 与算法版本（换图标/改算法都会自动失效）"
@@ -784,7 +784,7 @@ echo "== 末行不带换行时的追加分支 =="
 # 守护的 cfg_get 和 api.sh 的 conf_read 都按行首找键，
 # 粘进去的那个键从此读不到——页面显示默认值，用户以为"改了没保存"。
 NL="$TMP/nlcase"; mkdir -p "$NL/webroot"
-cp "$MOD/webroot/api.sh" "$NL/webroot/api.sh"
+cp "$MOD/api.sh" "$NL/webroot/api.sh"
 printf 'INTERVAL=5\nGPU_PCT=30\nCPU_GOVERNOR=""' > "$NL/socfreq.conf"
 printf 'com.a.game\ncom.b.game' > "$NL/games.txt"
 NA() { ( cd "$NL" && SOCFREQ_DATA_DIR="$NL" sh webroot/api.sh "$@" ); }
@@ -936,7 +936,7 @@ cp games.keep2 games.txt
 echo "== apps_list（深睡豁免的选择器数据源；档位用 mode_apps）=="
 # 只看第三方包：系统包几百个，全列出来没人挑，而且首屏会被撑爆。
 AL="$TMP/applist"; mkdir -p "$AL/webroot" "$AL/bin"
-cp "$MOD/webroot/api.sh" "$AL/webroot/"
+cp "$MOD/api.sh" "$AL/webroot/"
 cp "$MOD/socfreq.conf" "$AL/" 2>/dev/null
 AA() { ( cd "$AL" && PATH="$AL/bin:$ORIG_PATH" SOCFREQ_DATA_DIR="$AL" sh webroot/api.sh "$@" ); }
 cat > "$AL/bin/pm" <<'EOF'
@@ -1049,7 +1049,7 @@ VS="$TMP/vs"; mkdir -p "$VS"
 cp "$MOD/vendors.txt" "$VS/vendors.txt"
 printf '# 名单\ncom.tencent.tmgp.sgame\ncom.kurogames.exist\n' > "$VS/games.txt"
 cp "$MOD/socfreq.conf" "$VS/socfreq.conf"
-mkdir -p "$VS/webroot"; cp "$MOD/webroot/api.sh" "$VS/webroot/api.sh"
+mkdir -p "$VS/webroot"; cp "$MOD/api.sh" "$VS/webroot/api.sh"
 mkdir -p "$VS/bin"
 cat > "$VS/bin/pm" <<'EOF'
 #!/bin/sh
@@ -1124,7 +1124,7 @@ echo "== conf_read 会剥掉成对的首尾引号 =="
 # 但 WebUI 的下拉框拿到两个引号就匹配不到任何 option，
 # 显示成"谁都没选"，而实际生效的默认值恰恰就是"不干预"。
 GQ="$TMP/gq"; mkdir -p "$GQ/webroot"
-cp "$MOD/webroot/api.sh" "$GQ/webroot/"
+cp "$MOD/api.sh" "$GQ/webroot/"
 sed 's/^CPU_GOVERNOR=.*/CPU_GOVERNOR=""/' "$MOD/socfreq.conf" > "$GQ/socfreq.conf"
 cp "$MOD/games.txt" "$GQ/games.txt" 2>/dev/null
 AGQ() { ( cd "$GQ" && PATH="$ORIG_PATH" SOCFREQ_DATA_DIR="$GQ" sh webroot/api.sh "$@" ); }
@@ -1152,7 +1152,7 @@ echo "== labels（应用名批量 + 缓存）=="
 # 所以这一列的协议是"前端点名 → shell 查缓存 → 没缓存的那批一次交守护"。
 # 这里验的是这三段的接线和缓存语义；读 APK 本身在 tools/test_appinfo.js 里对着 aapt2 验。
 LB="$TMP/lbl"; mkdir -p "$LB/webroot" "$LB/bin"
-cp "$MOD/webroot/api.sh" "$LB/webroot/"
+cp "$MOD/api.sh" "$LB/webroot/"
 cp "$MOD/socfreq.conf" "$LB/socfreq.conf"
 cp "$MOD/games.txt" "$LB/games.txt" 2>/dev/null
 # 断言里把 TAB 换成 = 再比：源码里留一个裸制表符，
@@ -1277,7 +1277,7 @@ echo "== 机型适配包（导出 / 覆盖）=="
 # 节点行和现场说明，发回来由作者改好随下一个版本发；模块不再提供导入。
 PK="$TMP/pkg"
 mkdir -p "$PK/webroot" "$PK/data" "$PK/dl"
-cp "$MOD/webroot/api.sh" "$PK/webroot/"
+cp "$MOD/api.sh" "$PK/webroot/"
 cp "$MOD/socfreq.conf" "$PK/socfreq.conf"
 APKG() { ( cd "$PK" && SOCFREQ_DATA_DIR="$PK/data" SOCFREQ_PKG_DIR="$PK/dl" \
            sh webroot/api.sh "$@" ); }
@@ -1445,7 +1445,7 @@ ok "$(P preset_get | sed -n 's/^none=//p')" "0" "命中 SoC 时 none=0"
 ok "$(P preset_get | sed -n 's/^big=//p')" "80" "preset_get 带出 BIG"
 ok "$(P preset_get | grep -c '^mid=67$')" "1" "preset_get 带出 MID"
 ok "$(P preset_get | sed -n 's/^title=//p')" "天玑 9400 测试预设" "preset_get 带出标题"
-ok "$(P preset_apply | head -1)" "OK 12" "preset_apply 写入 12 个键（7 个适配值 + 5 个策略键，没有 MID2 就不传）"
+ok "$(P preset_apply | head -1)" "OK 13" "preset_apply 同批保存适配值、策略和性能强度"
 ok "$(grep '^CPU_PCT_BIG=' socfreq.conf)" "CPU_PCT_BIG=80" "预设 BIG 已落盘"
 ok "$(grep '^CPU_PCT_MID=' socfreq.conf)" "CPU_PCT_MID=67" "预设 MID 已落盘"
 ok "$(grep '^GPU_PCT=' socfreq.conf)" "GPU_PCT=35" "预设 GPU 已落盘"

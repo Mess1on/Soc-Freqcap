@@ -10,17 +10,8 @@ DAEMON="$MODDIR/socfreqd"
 # 可变状态位于模块目录之外（见 customize.sh 的迁移段）。
 DATA=/data/adb/soc_freqcap
 
-# 先看有没有账本，再让守护自己恢复（uninstall 成功后会把账本删掉）。
-# 没有账本说明守护可能从没成功跑过，但早期版本也可能留下过节点改动，
-# 最后兜一层"CPU 上限 = 硬件最高"。
-_had_journal=0
-for _b in "$DATA" "$MODDIR"; do
-  { [ -f "$_b/run/nodes.saved" ] || [ -f "$_b/run/perms.saved" ] ||
-    [ -f "$_b/run/govs.saved" ] || [ -f "$_b/run/cpuset.saved" ] ||
-    [ -f "$_b/run/uclamp.saved" ] || [ -f "$_b/run/bgcgroup.saved" ] ||
-    [ -f "$_b/run/bigoffline.saved" ] ||
-    [ -f "$_b/run/ppm.saved" ] || [ -f "$_b/run/msm.saved" ]; } && _had_journal=1
-done
+# 没有写入证据就不猜原值、不拉硬件满频。
+[ ! -d "$MODDIR" ] || touch "$MODDIR/remove" 2>/dev/null
 
 # 停掉所有还会写节点的进程。
 # 光靠下一行 "$DAEMON" uninstall 不够：
@@ -69,7 +60,7 @@ if [ -f "$DS_PID" ]; then
   esac
   rm -f "$DS_PID" 2>/dev/null
 fi
-[ -f "$DS_SH" ] && ( . "$DS_SH" >/dev/null 2>&1; ds_ops_restore_if_any; ds_appops_restore_if_any; ds_freeze_restore_if_any; ds_snap_restore_if_any )
+[ -f "$DS_SH" ] && ( . "$DS_SH" >/dev/null 2>&1; ds_conf_load; ds_snap_restore_if_any; ds_ops_restore_if_any; ds_appops_restore_if_any; ds_freeze_restore_if_any )
 
 # 守护可能已被管理器删掉，或因 ELF 被 loader 拒绝而跑不起来，
 # 此时只剩 run/*.saved 里的原始值，逐条读回作为最后兜底。三本账都要兜：
@@ -84,6 +75,7 @@ restore_from() {
   while read -r NODE VAL MODE; do
     [ -e "$NODE" ] || continue
     case "$VAL" in ''|*[!0-9]*) continue ;; esac
+    case "$NODE" in */scaling_max_freq|*/max_freq|*/max_pwrlevel|*/max_gpuclk|*upbound_gpu_freq|*/gpu_max_clock) continue ;; esac
     chmod 0644 "$NODE" 2>/dev/null
     echo "$VAL" > "$NODE" 2>/dev/null
     _now=$(cat "$NODE" 2>/dev/null | tr -d ' \r\n')
@@ -301,30 +293,30 @@ for BASE in "$DATA" "$MODDIR"; do
   restore_msm "$BASE"
 done
 
-# 账本不在：守护可能从未成功启动，但节点也可能被早期版本写过。
-# 按硬件最高放回去，至少不会是"卸载后还封着"。
-if [ "$_had_journal" = 0 ]; then
-  for _p in /sys/devices/system/cpu/cpufreq/policy*; do
-    [ -r "$_p/cpuinfo_max_freq" ] \
-      && cat "$_p/cpuinfo_max_freq" > "$_p/scaling_max_freq" 2>/dev/null
-  done
-fi
 
 # 深睡快照还在 = 守护没走正常退出（脚本缺失/被杀）。
 # 直接按快照还原 Doze 常量并撤掉本次临时加的白名单，不依赖脚本文件。
 SNAP="$DATA/ds_snap.conf"
-if [ -f "$SNAP" ]; then
+if [ -f "$SNAP" ] && [ ! -f "$DS_SH" ]; then
   _c=$(sed -n 's/^constants=//p' "$SNAP" 2>/dev/null | head -n 1)
-  dumpsys deviceidle unforce >/dev/null 2>&1
-  if [ "$_c" = "@none" ]; then
-    settings delete global device_idle_constants >/dev/null 2>&1
-  elif [ -n "$_c" ]; then
-    settings put global device_idle_constants "$_c" >/dev/null 2>&1
+  _ok=1
+  if grep -qx 'dozed=1' "$SNAP"; then
+    timeout 2 dumpsys deviceidle unforce >/dev/null 2>&1 || _ok=0
   fi
-  sed -n 's/^added=//p' "$SNAP" 2>/dev/null | while read -r _p; do
-    [ -n "$_p" ] && dumpsys deviceidle whitelist "-$_p" >/dev/null 2>&1
-  done
-  rm -f "$SNAP"
+  if [ "$_c" = "@none" ]; then
+    settings delete global device_idle_constants >/dev/null 2>&1 || _ok=0
+  elif [ -n "$_c" ]; then
+    settings put global device_idle_constants "$_c" >/dev/null 2>&1 || _ok=0
+  fi
+  if [ "$_ok" = 1 ]; then
+    while IFS='=' read -r _key _p; do
+      [ "$_key" = added ] || continue
+      case "$_p" in ''|*[!A-Za-z0-9._]*) continue ;; esac
+      grep -Fxq -- "white=$_p" "$DATA/dsleep.conf" 2>/dev/null && continue
+      timeout 2 dumpsys deviceidle whitelist "-$_p" >/dev/null 2>&1 || _ok=0
+    done < "$SNAP"
+  fi
+  [ "$_ok" = 0 ] || rm -f "$SNAP"
 fi
 
 # 调优账本在 tmpfs；守护缺失时只还原仍等于模块写入值的节点。
@@ -345,6 +337,24 @@ if [ -r "$KTUNE" ]; then
     fi
   done < "$KTUNE"
   [ "$_kleft" = 0 ] && rm -f "$KTUNE"
+fi
+
+BOOST=/dev/soc_freqcap/gpu_boost.saved
+if [ -r "$BOOST" ]; then
+  read -r _bn _bb _bw _ba < "$BOOST"
+  case "$_bn" in
+    /sys/kernel/ged/hal/custom_boost_gpu_freq|/sys/class/kgsl/kgsl-3d0/dcvs_boost)
+      case "$_bb" in
+        ''|*[!0-9]*) ;;
+        *) _bc=$(cat "$_bn" 2>/dev/null)
+           if [ -n "$_bc" ]; then
+             if [ "$_bc" = "$_bw" ] || [ "$_bc" = "$_ba" ]; then
+               printf '%s\n' "$_bb" > "$_bn" 2>/dev/null &&
+                 [ "$(cat "$_bn" 2>/dev/null)" = "$_bb" ] && rm -f "$BOOST"
+             else rm -f "$BOOST"; fi
+           fi ;;
+      esac ;;
+  esac
 fi
 
 # MTK GPU limit_table 快照：守护没走正常退出时先写回，再删。
@@ -389,7 +399,7 @@ stop_procs KILL
 _rem=0
 for _j in "$DATA/run/nodes.saved" "$DATA/run/perms.saved" "$DATA/run/govs.saved" \
           "$DATA/run/cpuset.saved" "$DATA/run/uclamp.saved" "$DATA/run/bgcgroup.saved" \
-          "$DATA/run/bigoffline.saved" "$DATA/run/ppm.saved" "$DATA/run/msm.saved" "$GSNAP" \
+          "$DATA/run/bigoffline.saved" "$DATA/run/ppm.saved" "$DATA/run/msm.saved" "$GSNAP" "$SNAP" "$BOOST" /dev/soc_freqcap/caps.saved \
           "$MODDIR/run/nodes.saved" "$MODDIR/run/perms.saved" "$MODDIR/run/govs.saved" \
           "$MODDIR/run/cpuset.saved" "$MODDIR/run/uclamp.saved" "$MODDIR/run/bgcgroup.saved" \
           "$MODDIR/run/bigoffline.saved" "$MODDIR/run/ppm.saved" "$MODDIR/run/msm.saved"; do
@@ -399,6 +409,9 @@ if [ "$_rem" = 1 ]; then
   mkdir -p /data/local/tmp/soc_freqcap_restore 2>/dev/null
   cp -f "$DATA/run"/*.saved /data/local/tmp/soc_freqcap_restore/ 2>/dev/null
   cp -f "$MODDIR/run"/*.saved /data/local/tmp/soc_freqcap_restore/ 2>/dev/null
+  for _file in "$SNAP" "$BOOST" /dev/soc_freqcap/caps.saved; do
+    [ ! -f "$_file" ] || cp -f "$_file" /data/local/tmp/soc_freqcap_restore/ 2>/dev/null
+  done
   echo "警告：还有账本没还原，原始值已备份到 /data/local/tmp/soc_freqcap_restore"
 fi
 

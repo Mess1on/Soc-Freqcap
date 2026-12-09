@@ -13,6 +13,7 @@ const hook = `window.testUI = {
   renderMisc, exportConf, openSheet, store, appData, appScene, renderApps, refreshApps,
   pickBulkMode, getSceneBusy() { return sceneBusy; },
   sceneOf, renderStrength, setAppTab(tab) { appTab = tab; },
+  applyStrength, flush, openCatEdit, importConf, catLine,
   setApi(f) { api = f; }, setDemo() { DEMO = true; },
   setRender(f) { renderAll = f; },
   get uncertain() { return uncertain; }
@@ -31,10 +32,21 @@ function context(extra = {}) {
       },
       setAttribute(k,v) { attrs.set(k, v); }, getAttribute(k) { return attrs.get(k); },
       get isConnected() { return !!this.parentNode; },
+      get firstChild() { return this.children[0]; },
       addEventListener(k,f) { (listeners[k] ??= []).push(f); },
       appendChild(child) { child.parentNode = this; this.children.push(child); return child; },
       removeChild(child) { this.children.splice(this.children.indexOf(child), 1); child.parentNode = null; },
-      querySelector() { return null; }, querySelectorAll() { return []; }
+      querySelector() { return null; }, querySelectorAll(s) {
+        const all = [];
+        function visit(parent) {
+          for (const child of parent.children) {
+            if (s === 'input[type=range]' && child.tagName === 'INPUT' && child.type === 'range') all.push(child);
+            visit(child);
+          }
+        }
+        visit(this);
+        return all;
+      }
     };
   }
   const get = id => nodes[id] ??= node(id);
@@ -55,8 +67,8 @@ function context(extra = {}) {
   };
   const bag = new Map();
   const s = {
-    document: dom, console: { log() {} }, history: { pushState() {}, replaceState() {} },
-    addEventListener() {}, scrollTo() {}, innerHeight: 760,
+    document: dom, console: { log() {}, warn() {} }, history: { pushState() {}, replaceState() {} },
+    addEventListener() {}, removeEventListener() {}, scrollTo() {}, innerHeight: 760,
     localStorage: { getItem: k => bag.get(k), setItem: (k,v) => bag.set(k,v), removeItem: k => bag.delete(k) },
     setTimeout(f, ms) { timers.set(++ticks, { f, ms }); return ticks; },
     clearTimeout(id) { timers.delete(id); }, setInterval() {}, clearInterval() {},
@@ -88,7 +100,7 @@ test('Native bridge returns each callback and removes it on timeout', async () =
 test('Manager resolves only active modules, not pending update paths', async () => {
   const { t } = context({ kernelsu: { exec: cmd => {
     assert(!cmd.includes('/modules_update/'));
-    return { code: 0, stdout: '/data/adb/ap/modules/soc_freqcap\n' };
+    return { code: 0, stdout: cmd.includes('/ap/modules/') ? 'ver=2.5\n' : '' };
   } } });
   assert.equal(await t.findRoot(), '/data/adb/ap/modules/soc_freqcap');
 });
@@ -170,7 +182,7 @@ test('Timeout reconciles without resending the lost batch or freezing newer chan
 
 test('String-only and native bridges use the real shell exit code', async () => {
   const { t } = context({ magisk: { exec: cmd => cmd.includes('__SOCFREQ_RC__')
-    ? 'E/STOP\n\n__SOCFREQ_RC__=7\n' : '/data/adb/modules/soc_freqcap\n' } });
+    ? 'E/STOP\n\n__SOCFREQ_RC__=7\n' : 'ver=2.5\n' } });
   await assert.rejects(t.api('pause'), /E\/STOP/);
 });
 
@@ -225,6 +237,154 @@ test('Pause marker alone does not claim that the core already stopped', () => {
   assert.equal(t.stateInfo({paused:'1',alive:'1'}).t, '正在停止');
   assert.equal(t.stateInfo({paused:'1',alive:'0'}).t, '已暂停');
   assert.equal(t.stateInfo({disabled:'1',paused:'0',alive:'1'}).t, '模块已停用');
+});
+
+test('Non-preset strength persists with caps and survives refresh and a fresh page', async () => {
+  const { t, s, get } = context();
+  const conf = { STRATEGY: 'cap', CPU_PCT_BIG: '45', GPU_PCT: '36' };
+  const calls = [];
+  const api = (cmd, ...args) => {
+    if (cmd === 'conf_set_many') {
+      calls.push(args);
+      for (const item of args) { const [k, v] = item.split('='); conf[k] = v; }
+    }
+    return Promise.resolve(Object.entries(conf).map(x => x.join('=')).join('\n'));
+  };
+  t.store.ready = true;
+  t.setApi(api);
+  await t.refreshConf();
+  t.applyStrength(76);
+  assert.equal(s.__sfAction('refresh'), true); // still saving; not a new page
+  await tick();
+  assert.equal(calls.length, 1);
+  assert(calls[0].includes('PERF_STRENGTH=76'));
+  assert(calls[0].some(x => x.startsWith('GPU_PCT=')));
+  assert.equal(get('strSlider').value, 76);
+  const next = context();
+  next.t.setApi(api);
+  await next.t.refreshConf();
+  next.t.renderStrength();
+  assert.equal(next.get('strSlider').value, 76);
+});
+
+test('Category save is a visible sheet action, written as one mutation and verified', async () => {
+  const { t, s } = context();
+  const calls = [];
+  t.appData.cat = { video_cpu_little: '80', video_cpu_big: '45', video_gpu: '22' };
+  t.setApi((cmd, ...args) => {
+    calls.push([cmd, ...args]);
+    return Promise.resolve(cmd === 'cat_get' ? 'video_cpu_little=72\nvideo_cpu_big=50\nvideo_gpu=0\n' : 'OK');
+  });
+  t.openCatEdit('video', '视频');
+  const sheet = s.document.body.children.find(n => n.id === 'sfSheet');
+  const [little, big, gpu] = sheet.querySelectorAll('input[type=range]');
+  little.value = '72'; big.value = '50'; gpu.value = '0';
+  const save = sheet.children[0].children.at(-1).children.find(x => x.textContent === '保存');
+  assert(save);
+  save.onclick();
+  await tick();
+  assert.deepEqual(calls, [['cat_set_many', 'video', '72', '50', '0'], ['cat_get']]);
+  assert.equal(t.appData.cat.video_gpu, '0');
+  assert(!s.document.body.children.includes(sheet));
+});
+
+test('A successful smart toggle still unlocks writes if page rendering fails', async () => {
+  const { t } = context();
+  const calls = [];
+  t.store.ready = true;
+  t.setRender(() => { throw new Error('test render failure'); });
+  t.setApi((cmd, ...args) => { calls.push([cmd,...args]); return Promise.resolve('OK'); });
+  t.commit({STRATEGY: 'smart'}, {now: true});
+  await tick();
+  assert.equal(t.store.conf.STRATEGY, 'smart');
+  assert.equal(t.uncertain, null);
+  t.commit({STRATEGY: 'cap'}, {now: true});
+  await tick();
+  assert.deepEqual(calls.filter(x => x[0] === 'conf_set_many'), [
+    ['conf_set_many','STRATEGY=smart'], ['conf_set_many','STRATEGY=cap']
+  ]);
+});
+
+test('Import sheet keeps pixel bounds and a close control as keyboard resizes', () => {
+  const listeners = new Map();
+  const viewport = { height: 620, offsetTop: 0,
+    addEventListener(k,f) { listeners.set(k, f); },
+    removeEventListener(k,f) { if (listeners.get(k) === f) listeners.delete(k); }
+  };
+  const { t, s } = context({ visualViewport: viewport });
+  const sheet = t.importConf();
+  assert.equal(sheet.root.style.height, '620px');
+  assert.equal(sheet.root.children[0].style.maxHeight, '558px');
+  assert(!sheet.root.children[0].style.cssText.includes('dvh'));
+  viewport.height = 216; viewport.offsetTop = 36;
+  listeners.get('resize')();
+  assert.equal(sheet.root.style.top, '36px');
+  assert.equal(sheet.root.style.height, '216px');
+  assert.equal(sheet.root.children[0].style.maxHeight, '216px');
+  assert.equal(sheet.body.children[0].tagName, 'TEXTAREA');
+  sheet.root.children[0].children[1].children.find(x => x.textContent === '关闭').onclick();
+  assert(!s.document.body.children.includes(sheet.root));
+  assert.equal(listeners.size, 0);
+});
+
+test('Export can be dismissed while reading; late response never reopens it', async () => {
+  const { t, s } = context({ innerHeight: 0, screen: { height: 480 }, devicePixelRatio: 3 });
+  let reply;
+  t.setApi(cmd => {
+    assert.equal(cmd, 'conf_export');
+    return new Promise(resolve => { reply = resolve; });
+  });
+  const reading = t.exportConf();
+  const sheet = s.document.body.children.find(n => n.id === 'sfSheet');
+  assert.equal(sheet.style.height, '480px');
+  assert.equal(sheet.children[0].children.at(-1).firstChild.disabled, true);
+  t.go('me');
+  reply('GPU_PCT=36');
+  await reading;
+  assert(!s.document.body.children.some(n => n.id === 'sfSheet'));
+  t.setApi(() => Promise.resolve('GPU_PCT=36'));
+  await t.exportConf();
+  const result = s.document.body.children.find(n => n.id === 'sfSheet');
+  assert.equal(result.children[0].children[2].firstChild.textContent, 'GPU_PCT=36');
+  assert.equal(result.children[0].children.at(-1).firstChild.disabled, false);
+  assert.equal(s.sfBack(), true);
+  assert(!s.document.body.children.includes(result));
+});
+
+test('Smart strategy reads saved category caps without visiting the apps tab', async () => {
+  const { t, s } = context();
+  const calls = [];
+  let reply;
+  t.setApi(cmd => { calls.push(cmd); return new Promise(resolve => { reply = resolve; }); });
+  t.openAdv('fsm');
+  assert.deepEqual(calls, ['cat_get']);
+  assert.equal(t.catLine('video'), '正在读取…');
+  t.openCatEdit('video', '视频');
+  assert(!s.document.body.children.some(n => n.id === 'sfSheet'));
+  reply('video_cpu_little=45\nvideo_cpu_big=40\nvideo_gpu=32\n' +
+        'social_cpu=51\nsocial_gpu=0\nreading_cpu_little=39\nreading_cpu_big=33\nreading_gpu=28');
+  await tick();
+  assert.equal(t.catLine('video'), '小核 45% · 大核 40% · GPU 32%');
+  assert.equal(t.catLine('social'), '小核 51% · 大核 51% · GPU 不限');
+  assert.equal(t.catLine('reading'), '小核 39% · 大核 33% · GPU 28%');
+  t.openCatEdit('video', '视频');
+  const sheet = s.document.body.children.find(n => n.id === 'sfSheet');
+  assert.deepEqual(sheet.querySelectorAll('input[type=range]').map(n=>n.value), [45,40,32]);
+});
+
+test('Failed or incomplete category read cannot open a zero-valued editor', async () => {
+  const { t, s } = context();
+  const calls = [];
+  t.setApi(cmd => { calls.push(cmd); return Promise.reject(new Error('E/WRITE')); });
+  t.openAdv('fsm');
+  await tick();
+  assert.match(t.catLine('video'), /未读到/);
+  t.setApi(cmd => { calls.push(cmd); return Promise.resolve('video_cpu_little=45'); });
+  t.openCatEdit('video', '视频');
+  await tick();
+  assert.deepEqual(calls, ['cat_get','cat_get']);
+  assert.match(t.catLine('video'), /未读到/);
+  assert(!s.document.body.children.some(n => n.id === 'sfSheet'));
 });
 
 (async () => {

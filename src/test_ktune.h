@@ -27,16 +27,16 @@ static int sf_ktune_checks(const char *dir) {
       sf_kt_fixture(global, "down_rate_limit_us", "2000\n")) return 2;
 
   struct kt_plan plan;
-  kt_build_plan(&plan, pol, 2, dir, kt_mode(3), NULL);
+  kt_build_plan(&plan, pol, 2, dir, 2, NULL);
   int lo = plan.rows[0].node[KT_UP], hi = plan.rows[1].node[KT_UP];
   int down = plan.rows[0].node[KT_DOWN];
   if (lo < 0 || hi < 0 || down < 0) return 2;
-  sf_check(kt_mode(0) == 0 && kt_mode(1) == 1 && kt_mode(2) == 2 && kt_mode(3) == 2 && kt_mode(-1) == 0,
-           "仅关闭、均衡、省电，旧自定义安全回到省电", NULL);
-  sf_check(plan.supported == 3 && plan.nodes[lo].want == 250 && plan.nodes[hi].want == 1000,
-           "SM8750 的双簇 WALT 无需外置表，保留 Beta9 的升频规则", NULL);
-  sf_check(down == plan.rows[1].node[KT_DOWN] && plan.nodes[down].want == 1000 &&
-           plan.nodes[down].refs == 2, "共享降频节点只规划一次，沿用统一的降频规则", NULL);
+  sf_check(kt_mode(0) == 0 && kt_mode(1) == 1 && kt_mode(2) == 2 && kt_mode(3) == 3 && kt_mode(-1) == 0,
+           "保留四档内核调优选择", NULL);
+  sf_check(plan.supported == 3 && plan.nodes[lo].want == 1500 && plan.nodes[hi].want == 1000,
+           "按用户最新预设对 SM8750 双簇 WALT 应用升频间隔", NULL);
+  sf_check(down == plan.rows[1].node[KT_DOWN] && plan.nodes[down].want == 0 &&
+           plan.nodes[down].refs == 2, "共享降频节点只规划一次，使用预设零值", NULL);
   kt_build_plan(&plan, pol, 2, dir, 0, NULL);
   lo = plan.rows[0].node[KT_UP];
   sf_check(plan.supported == 3 && plan.nodes[lo].base == plan.nodes[lo].want,
@@ -51,6 +51,23 @@ static int sf_ktune_checks(const char *dir) {
   down = plan.rows[0].node[KT_DOWN];
   sf_check(plan.rows[1].node[KT_UP] == -1 && down >= 0 && !plan.nodes[down].writable,
            "跳过厂商 governor，不接管使用者未确认的共享节点", NULL);
+
+  if (sf_kt_fixture(pol[1].dir, "scaling_governor", "walt\n") ||
+      sf_kt_fixture(priv[0], "hispeed_load", "90\n")) return 2;
+  cfg.kt_hispeed = 82;
+  for (int i = 0; i < 4; i++) cfg.kt_up[i] = cfg.kt_dn[i] = -1;
+  cfg.kt_up[0] = 900;
+  kt_build_plan(&plan, pol, 2, dir, 3, NULL);
+  lo = plan.rows[0].node[KT_UP]; hi = plan.rows[1].node[KT_UP];
+  int hs = plan.rows[0].node[KT_HS];
+  sf_check(lo >= 0 && hi >= 0 && hs >= 0 && plan.nodes[lo].want == 500 &&
+           plan.nodes[hi].want == 900 && plan.nodes[hs].want == 82,
+           "自定义升频和 hispeed 按簇规划，未指定项用预设", NULL);
+  cfg.kt_up[1] = 720;
+  kt_build_plan(&plan, pol, 2, dir, 3, NULL);
+  lo = plan.rows[0].node[KT_UP];
+  sf_check(lo >= 0 && plan.nodes[lo].want == 720,
+           "双簇机小核读取界面第二个自定义键", NULL);
 
   if (sf_kt_fixture(priv[0], "up_rate_limit_us", "100\n")) return 2;
   struct ktune_node own = {.before = 100, .want = 250};
