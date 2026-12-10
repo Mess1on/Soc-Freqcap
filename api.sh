@@ -24,6 +24,7 @@ DATA="${SOCFREQ_DATA_DIR:-/data/adb/soc_freqcap}"
 CONF="$DATA/socfreq.conf"
 LIST="$DATA/games.txt"
 MODES="$DATA/app_modes.conf"
+AI_CAPS_FILE="$DATA/ai_app_caps.conf"
 CAT="$DATA/app_categories.conf"
 CAT_DEFAULT="$ROOT/app_categories.conf"
 # 发行商词典。只在 games_suggest 里用；守护完全不读它。
@@ -41,6 +42,12 @@ if [ "${1:-}" = ktune_info ]; then
   [ -x "$BIN" ] || { echo 'E/NO_BIN' >&2; exit 3; }
   exec "$BIN" ktune_info
 fi
+
+# AI operations only work on a configured installation, never trigger migration.
+case "${1:-}" in
+  ai_snapshot|ai_apply|ai_context|ai_mode|ai_app_apply|ai_cap_apply)
+    [ -f "$CONF" ] || { echo 'E/NO_CONF' >&2; exit 4; } ;;
+esac
 
 # 深度睡眠
 DS_CONF="$DATA/dsleep.conf"
@@ -67,8 +74,12 @@ if [ ! -d "$DATA" ] || [ ! -f "$CONF" ]; then
   chmod 0700 "$DATA" 2>/dev/null
 fi
 # run/ 由守护写（journal、status），list_installed 也要在此放临时文件，
-mkdir -p "$RUN" 2>/dev/null
-chmod 0700 "$RUN" 2>/dev/null
+case "${1:-}" in
+  ai_snapshot|ai_context|ai_mode|ai_app_apply|ai_cap_apply) ;;
+  *)
+    mkdir -p "$RUN" 2>/dev/null
+    chmod 0700 "$RUN" 2>/dev/null ;;
+esac
 
 ICON_DIR="${SOCFREQ_ICON_DIR:-$DATA/icon}"
 LABEL_CACHE="$DATA/labels.tsv"
@@ -188,6 +199,17 @@ ensure_final_newline() {
 # 按 KEY=VALUE 更新 conf：命中就整行替换，没命中就追加。
 conf_put() {
   [ -f "$CONF" ] || : > "$CONF" || return 1
+  case "$1" in
+    CPU_PCT_BIG|CPU_PCT_MID2|CPU_PCT_MID|CPU_PCT_LITTLE|GPU_PCT)
+      # An explicit manual edit wins, even if it chooses the original value.
+      awk -v k="$1" -v v="$2" '
+        { line=$0; sub(/^[ \t]+/,"",line);
+          if(index(line,"AI_CAP_" k "=")==1) next;
+          if(index(line,k "=")==1) { if(!seen++) print k "=" v; next }
+          print }
+        END{ if(!seen) print k "=" v }' "$CONF" | write_atomic "$CONF"
+      return $? ;;
+  esac
   if grep -q -F "$1=" "$CONF" 2>/dev/null; then
     # 用 index() 判断行首，保证只在真正的赋值行上替换，
     awk -v k="$1" -v v="$2" \
@@ -2053,7 +2075,7 @@ cmd_reset_all() {
     rm -f "$DATA/.rwinst" "$DATA/.rwnew" 2>/dev/null
   fi
 
-  rm -f "$OVR" 2>/dev/null
+  rm -f "$OVR" "$DATA/ai_app_caps.conf" "$DATA/ai_app_caps_cap.conf" 2>/dev/null
   # 旧版本留下的学习样本；学习模式已移除，恢复默认时一并清掉。
   rm -f "$DATA/learn.tsv" "$DATA/learn_app.tsv" "$DATA/learn.tsv.since" \
         "$DATA/learn_meta.tsv" 2>/dev/null
@@ -2063,10 +2085,535 @@ cmd_reset_all() {
   printf 'OK reset_all\n'
 }
 
+# 按需采样，不读取前台包名或应用清单；GPU 只认已明确为百分比的节点。
+cmd_ai_snapshot() {
+  [ "$#" -eq 0 ] || die "BAD_ARGS"
+  printf 'telemetry_version=1\n'
+  _cpu_first=$(head -n 1 /proc/stat 2>/dev/null)
+  sleep 0.3
+  _cpu_last=$(head -n 1 /proc/stat 2>/dev/null)
+  printf '%s\n%s\n' "$_cpu_first" "$_cpu_last" | awk '
+    $1 == "cpu" && NF >= 9 {
+      total = 0
+      for (i = 2; i <= 9; i++) { if ($i !~ /^[0-9]+$/) exit; total += $i }
+      idle = $5 + $6
+      if (!seen++) { a = total; b = idle; next }
+      if (total > a && idle >= b && idle - b <= total - a)
+        printf "cpuLoadPct=%d\n", 100 * (1 - (idle - b) / (total - a)) + 0.5
+    }'
+  for _node in /sys/class/kgsl/kgsl-3d0/gpu_busy_percentage /sys/kernel/ged/hal/gpu_utilization; do
+    [ -r "$_node" ] || continue
+    _v=$(head -n 1 "$_node" 2>/dev/null | awk '$0 ~ /^[[:space:]]*[0-9][0-9]?[0-9]?([[:space:]]*%)?[[:space:]]*$/ {print int($1)}')
+    is_uint "$_v" && [ "$_v" -le 100 ] || continue
+    printf 'gpuLoadPct=%s\n' "$_v"
+    break
+  done
+  if [ -r /sys/class/power_supply/battery/capacity ]; then
+    _v=$(cat /sys/class/power_supply/battery/capacity 2>/dev/null)
+    is_uint "$_v" && [ "$_v" -le 100 ] && printf 'batteryPct=%s\n' "$_v"
+  fi
+  # 与实时指标一致的 SoC 热读数。-1 / 停止的守护不构成样本。
+  _v=$(st_status 2>/dev/null | awk -F= '$1 == "temp" && $2 ~ /^[0-9]+$/ {v=$2} END { if (v != "" && v <= 125) print int(v) }')
+  is_uint "$_v" && [ "$_v" -le 125 ] && printf 'temperatureC=%s\n' "$_v"
+  return 0
+}
+
+# Parsed under the same cross-process lock used by every normal config writer.
+# KEY=expected:new ; '-' means unset. A preview is never allowed to overwrite a newer manual edit.
+cmd_ai_apply() {
+  [ "$#" -ge 1 ] && [ "$#" -le 3 ] || die "BAD_ARGS"
+  ai_active=$(ai_live_strategy) || return $?
+  [ "$ai_active" = smart ] || die "AI_MODE" 8
+  _pairs= _seen=' '
+  for _item in "$@"; do
+    case "$_item" in *=*:*) ;; *) die "BAD_ARGS" ;; esac
+    _key=${_item%%=*}; _pair=${_item#*=}; _expected=${_pair%%:*}; _new=${_pair#*:}
+    case "$_key" in
+      FSM_ALPHA) _lo=0; _hi=1000 ;;
+      FSM_TICK_S) _lo=1; _hi=10 ;;
+      FSM_LEARN_RATE) _lo=10; _hi=500 ;;
+      *) die "BAD_KEY" ;;
+    esac
+    case "$_seen" in *" $_key "*) die "BAD_ARGS" ;; esac
+    _seen="$_seen$_key "
+    case "$_new" in 0[0-9]*) die "RANGE" ;; esac
+    is_uint "$_new" && [ "$_new" -ge "$_lo" ] && [ "$_new" -le "$_hi" ] || die "RANGE"
+    if [ "$_expected" = '-' ]; then _expected=; else is_uint "$_expected" || die "RANGE"; fi
+    [ "$(conf_read "$_key")" = "$_expected" ] || die "AI_STALE" 8
+    _pairs="$_pairs $_key=$_new"
+  done
+  # Word splitting here is restricted to fixed identifiers and validated decimal integers.
+  # shellcheck disable=SC2086
+  cmd_conf_set_many $_pairs || return $?
+  for _item in $_pairs; do
+    [ "$(conf_read "${_item%%=*}")" = "${_item#*=}" ] || die "VERIFY" 6
+  done
+}
+
+# AI context is a bounded allowlist, not the adaptation/device dump. The root
+# prefix is a trusted host fixture (like SOCFREQ_DATA_DIR), never an API argument.
+AI_ROOT=${SOCFREQ_CONTEXT_ROOT:-}
+
+ai_read_node() {
+  [ -f "$1" ] && head -c 16384 "$1" 2>/dev/null
+}
+
+ai_label() {
+  # Reject whole malformed labels instead of joining or leaking extra lines.
+  LC_ALL=C awk 'NR == 1 { s=$0 } END {
+    if (NR == 1 && length(s) <= 96 && s ~ /^[A-Za-z0-9][A-Za-z0-9 ._(),+\/-]*$/) print s
+  }'
+}
+
+ai_num() {
+  LC_ALL=C awk -v max="$1" 'NR == 1 && NF == 1 && $1 ~ /^[0-9]+$/ &&
+    length($1) <= 10 && $1 > 0 && $1 <= max { value=$1+0 }
+    END { if (NR == 1 && value) printf "%.0f\n", value }'
+}
+
+ai_policy_paths() {
+  for ai_pdir in "$AI_ROOT"/sys/devices/system/cpu/cpufreq/policy*; do
+    [ -d "$ai_pdir" ] || continue
+    ai_id=${ai_pdir##*policy}
+    case "$ai_id" in ''|*[!0-9]*|0[0-9]*) continue ;; esac
+    [ "${#ai_id}" -le 3 ] && printf '%s\n' "$ai_id"
+  done | LC_ALL=C sort -n
+}
+
+ai_core_count() {
+  LC_ALL=C awk '
+    { gsub(/,/, " "); for (i=1; i<=NF; i++) {
+        if ($i !~ /^[0-9]+(-[0-9]+)?$/ || length($i) > 7) { bad=1; continue }
+        n=split($i,r,"-"); first=r[1]+0; last=(n == 2 ? r[2]+0 : first)
+        if (first > last || last > 511) { bad=1; continue }
+        for (c=first; c<=last; c++) if (!seen[c]++) count++
+    }} END { if (!bad && count) print count }'
+}
+
+# Input is the actual kernel frequency table, never scaling limits or generated
+# steps. Sort and deduplicate, then take evenly spaced indices including both ends.
+ai_opps() {
+  LC_ALL=C awk -v div="$1" -v lo="$2" -v hi="$3" '
+    { for (i=1; i<=NF; i++) {
+        if ($i !~ /^[0-9]+$/ || length($i) > 10) continue
+        v=int($i/div); if (v >= lo && v <= hi) print v
+    }}' | LC_ALL=C sort -nu | LC_ALL=C awk '
+    { a[++n]=$1 } END {
+      size=(n > 12 ? 12 : n)
+      for (i=0; i<size; i++) {
+        j=(size == 1 ? 1 : 1+int(i*(n-1)/(size-1)))
+        printf "%s%s", (i ? ":" : ""), a[j]
+      }
+      if (size) print ""
+    }'
+}
+
+ai_cpu_context() (
+  ai_n=0
+  for ai_id in $(ai_policy_paths); do
+    ai_dir="$AI_ROOT/sys/devices/system/cpu/cpufreq/policy$ai_id"
+    ai_lo=$(ai_read_node "$ai_dir/cpuinfo_min_freq" | ai_num 20000000)
+    ai_hi=$(ai_read_node "$ai_dir/cpuinfo_max_freq" | ai_num 20000000)
+    [ -n "$ai_lo" ] && [ -n "$ai_hi" ] && [ "$ai_lo" -le "$ai_hi" ] || continue
+    ai_cores=$(ai_read_node "$ai_dir/related_cpus" | ai_core_count)
+    [ -n "$ai_cores" ] || ai_cores=$(ai_read_node "$ai_dir/affected_cpus" | ai_core_count)
+    [ -n "$ai_cores" ] || continue
+    ai_cap=$(ai_read_node "$ai_dir/scaling_max_freq" | ai_num 20000000)
+    ai_list=$(ai_read_node "$ai_dir/scaling_available_frequencies" | ai_opps 1 "$ai_lo" "$ai_hi")
+    printf 'cpu_%s=%s,%s,%s,%s,%s\n' "$ai_id" "$ai_cores" "$ai_lo" "$ai_hi" "${ai_cap:-0}" "$ai_list"
+    ai_n=$((ai_n+1)); [ "$ai_n" -lt 8 ] || break
+  done
+  return 0
+)
+
+# Same hardware-max ladder used by the daemon to assign BIG/MID2/MID/LITTLE.
+ai_cpu_tiers() (
+  for ai_id in $(ai_policy_paths); do
+    ai_read_node "$AI_ROOT/sys/devices/system/cpu/cpufreq/policy$ai_id/cpuinfo_max_freq" | ai_num 20000000
+  done | LC_ALL=C sort -nu | LC_ALL=C awk 'END { print NR+0 }'
+)
+
+ai_gpu_mtk_rows() {
+  # gpufreqv2 and legacy gpufreq have different separators but both give kHz.
+  ai_read_node "$1" | LC_ALL=C awk '
+    /^[ \t]*\[[0-9]+\][ \t]*freq[ \t]*[:=][ \t]*[0-9]+([, \t]|$)/ {
+      i=$0; sub(/^.*\[/,"",i); sub(/\].*$/,"",i)
+      v=$0; sub(/^[^:=]*[:=][ \t]*/,"",v); sub(/[^0-9].*$/,"",v)
+      if (length(i)<=4 && length(v)<=8 && v+0>=1000 && v+0<=10000000) printf "%d %d\n", i, v
+    }'
+}
+
+ai_gpu_hz_to_mhz() {
+  ai_num 10000000000 | LC_ALL=C awk '$1>=1000000 { print int($1/1000000) }'
+}
+
+ai_gpu_probe() {
+  ai_gpu_kind= ai_gpu_model= ai_gpu_opps= ai_gpu_max= ai_gpu_cap= ai_gpu_control=0 ai_proc_backend=0
+  ai_kgsl="$AI_ROOT/sys/class/kgsl/kgsl-3d0"
+  ai_limit="$AI_ROOT/proc/gpufreqv2/limit_table"
+  ai_rows=$(ai_gpu_mtk_rows "$AI_ROOT/proc/gpufreqv2/stack_working_opp_table")
+  if [ -f "$ai_limit" ] && [ -n "$ai_rows" ]; then
+    ai_gpu_kind=mtk
+    ai_gpu_control=1; ai_proc_backend=1
+    # Individual DEBUG/thermal/PPM rows are not the effective limit. Only use
+    # an explicitly identified current ceiling; otherwise leave cap unknown.
+    ai_idx=$(ai_read_node "$ai_limit" | LC_ALL=C awk '
+      tolower($0) ~ /^[ \t]*current[ _]+ceiling[ \t]*[:=][ \t]*[0-9]+[ \t]*$/ {
+        sub(/^[^:=]*[:=][ \t]*/, ""); print $1+0; exit
+      }')
+  elif [ -d "$ai_kgsl" ]; then
+    ai_gpu_kind=kgsl
+    ai_gpu_model=$(ai_read_node "$ai_kgsl/gpu_model" | ai_label)
+    # The KGSL hw table can contain entries missing from the devfreq table.
+    ai_gpu_opps=$(ai_read_node "$ai_kgsl/gpu_available_frequencies" | ai_opps 1000000 1 10000)
+    ai_dev="$ai_kgsl/devfreq"
+    if [ ! -d "$ai_dev" ]; then
+      for ai_d in "$AI_ROOT"/sys/class/devfreq/*kgsl-3d0; do
+        [ -d "$ai_d" ] || continue
+        # Trust a class alias only if it resolves under this KGSL instance.
+        ai_resolved=$(readlink -f "$ai_d" 2>/dev/null)
+        ai_parent=$(readlink -f "$ai_kgsl" 2>/dev/null)
+        case "$ai_resolved" in "$ai_parent"/*) ai_dev=$ai_d; break ;; esac
+      done
+    fi
+    [ -n "$ai_gpu_opps" ] || ai_gpu_opps=$(ai_read_node "$ai_dev/available_frequencies" | ai_opps 1000000 1 10000)
+    [ -n "$ai_gpu_opps" ] || ai_gpu_opps=$(ai_read_node "$ai_kgsl/freq_table_mhz" | ai_opps 1 1 10000)
+    ai_gpu_cap=$(ai_read_node "$ai_dev/max_freq" | ai_gpu_hz_to_mhz)
+    [ -n "$ai_gpu_cap" ] || ai_gpu_cap=$(ai_read_node "$ai_kgsl/max_gpuclk" | ai_gpu_hz_to_mhz)
+    [ -n "$ai_gpu_cap" ] || ai_gpu_cap=$(ai_read_node "$ai_kgsl/max_clock_mhz" | ai_num 10000)
+    [ -z "$ai_gpu_cap" ] || ai_gpu_control=1
+  else
+    ai_ged="$AI_ROOT/sys/kernel/ged/hal/custom_upbound_gpu_freq"
+    ai_rows=$(ai_gpu_mtk_rows "$AI_ROOT/proc/gpufreq/gpufreq_opp_dump")
+    ai_idx=
+    for ai_d in "$AI_ROOT"/sys/class/misc/mali0/device/devfreq \
+        "$AI_ROOT"/sys/class/misc/mali0/device/devfreq/* \
+        "$AI_ROOT"/sys/class/devfreq/*mali* "$AI_ROOT"/sys/class/devfreq/gpufreq; do
+      [ -d "$ai_d" ] || continue
+      ai_table=$(ai_read_node "$ai_d/available_frequencies" | ai_opps 1000000 1 10000)
+      ai_freq=$(ai_read_node "$ai_d/max_freq" | ai_gpu_hz_to_mhz)
+      [ -n "$ai_table$ai_freq" ] || continue
+      ai_gpu_kind=mali
+      case "${ai_d##*/}" in gpufreq|mtk-mali*) ai_gpu_kind=mtk ;; esac
+      ai_gpu_opps=$ai_table; ai_gpu_cap=$ai_freq
+      [ -z "$ai_gpu_cap" ] || ai_gpu_control=1
+      break
+    done
+    if [ -z "$ai_gpu_kind" ] && [ -n "$ai_rows" ] && [ -f "$ai_ged" ]; then
+      ai_gpu_kind=mtk
+      ai_gpu_control=1; ai_proc_backend=1
+      # Legacy GED is an index, not MHz; use only the table belonging to it.
+      ai_idx=$(ai_read_node "$ai_ged" | LC_ALL=C awk '
+        NR == 1 && NF == 1 && $1 ~ /^[0-9]+$/ && length($1) <= 4 { i=$1+0; ok=1 }
+        END { if (NR == 1 && ok) print i }')
+    fi
+  fi
+  if [ "$ai_proc_backend" -eq 1 ]; then
+    ai_gpu_opps=$(printf '%s\n' "$ai_rows" | LC_ALL=C awk '{print $2}' | ai_opps 1000 1 10000)
+    if [ -n "$ai_idx" ]; then
+      ai_gpu_cap=$(printf '%s\n' "$ai_rows" | LC_ALL=C awk -v idx="$ai_idx" '$1 == idx {print int($2/1000); exit}')
+    fi
+  fi
+  ai_gpu_max=${ai_gpu_opps##*:}
+  # A cap without the same device's hardware table does not establish support.
+  [ -n "$ai_gpu_max" ] || ai_gpu_control=0
+}
+
+ai_pct() {
+  case "$1" in ''|*[!0-9]*|0[0-9]*) return 1 ;; esac
+  [ "${#1}" -le 3 ] && [ "$1" -ge "$2" ] && [ "$1" -le 100 ]
+}
+
+ai_caps_valid() (
+  case "$1" in *:*:*) ;; *) return 1 ;; esac
+  ai_big=${1%%:*}; ai_tail=${1#*:}; ai_other=${ai_tail%%:*}; ai_gpu=${ai_tail#*:}
+  { [ "$ai_big" = 0 ] || ai_pct "$ai_big" 35; } &&
+  { [ "$ai_other" = 0 ] || ai_pct "$ai_other" 35; } &&
+  { [ "$ai_gpu" = 0 ] || ai_pct "$ai_gpu" 30; }
+)
+
+ai_token_valid() {
+  case "$1" in *[!0-9a-f]*) return 1 ;; esac
+  [ "${#1}" -eq 64 ]
+}
+
+ai_strategy() {
+  case "$(conf_read STRATEGY)" in
+    smart) printf 'smart\n' ;;
+    cap) printf 'cap\n' ;;
+    *) return 1 ;;
+  esac
+}
+
+ai_package_installed() (
+  LC_ALL=C; export LC_ALL
+  [ "${#1}" -le 255 ] && is_package "$1" || die BAD_PKG
+  ai_user=$(am get-current-user 2>/dev/null) || ai_user=
+  case "$ai_user" in
+    ''|*[!0-9]*)
+      # Older hosts only need a pm fixture; on Android never fall back to user 0.
+      if [ -n "$AI_ROOT" ]; then set -- "$1"; else set -- --user current "$1"; fi ;;
+    *) set -- --user "$ai_user" "$1" ;;
+  esac
+  ai_pm=$(pm path "$@" 2>/dev/null) || die NOT_INSTALLED 4
+  printf '%s\n' "$ai_pm" | awk '/^package:\/[^[:cntrl:]]+/ {found=1} END {exit !found}' || die NOT_INSTALLED 4
+)
+
+ai_plain_path() {
+  [ ! -L "$1" ] && { [ ! -e "$1" ] || [ -f "$1" ]; }
+}
+
+ai_caps_read() {
+  ai_plain_path "$1" || return 1
+  [ -f "$1" ] || { printf '0:0:0\n'; return; }
+  LC_ALL=C awk -v p="$2=" 'index($0,p)==1 { sub(/\r$/, ""); v=substr($0,length(p)+1); n++ }
+    END { if (n > 1 || (n && !length(v))) exit 1; print (n ? v : "0:0:0") }' "$1"
+}
+
+ai_app_state() {
+  ai_pkg=$1
+  ai_state_strategy=$2
+  case "$2" in cap) ai_file="$DATA/ai_app_caps_cap.conf" ;; *) ai_file=$AI_CAPS_FILE ;; esac
+  ai_category=other
+  if [ -f "$LIST" ] && LC_ALL=C awk -v p="$ai_pkg" '
+      { gsub(/^[[:space:]]+|[[:space:]]+$/, ""); if ($0 == p) found=1 }
+      END {exit !found}' "$LIST"; then
+    ai_category=game
+  else
+    ai_cat=$CAT
+    [ -f "$ai_cat" ] || ai_cat=$CAT_DEFAULT
+    if [ -f "$ai_cat" ]; then
+      ai_category=$(LC_ALL=C awk -v p="$ai_pkg" '
+        function clean(s) {gsub(/^[[:space:]]+|[[:space:]]+$/, "", s); return s}
+        {i=index($0,"="); k=tolower(clean(substr($0,1,i-1)))
+          if (i && k ~ /^(video|social|reading|tool)$/ && clean(substr($0,i+1)) == p) {print k; exit}}' "$ai_cat")
+      ai_category=${ai_category:-other}
+    fi
+  fi
+  ai_manual=
+  if [ -f "$MODES" ]; then
+    ai_manual=$(LC_ALL=C awk -v p="$ai_pkg" '
+      function clean(s) {gsub(/^[[:space:]]+|[[:space:]]+$/, "", s); return s}
+      function pct(s) {return s ~ /^[0-9]+$/ && s+0 >= 1 && s+0 <= 100}
+      function valid(s, a,b,n) {
+        n=split(s,a,":"); if (n>2 || (n==2 && a[2]!="" && !pct(a[2]))) return 0
+        if (index(a[1],"/")) return split(a[1],b,"/")==2 && pct(b[1]) && pct(b[2])
+        if (a[1]=="") return n==2 && a[2]!=""
+        return pct(a[1])
+      }
+      {i=index($0,"="); if (!i || clean(substr($0,1,i-1)) != p) next
+       v=substr($0,i+1); sub(/#.*/, "",v); v=clean(v)
+       gsub(/[ \t]*\/[ \t]*/, "/", v); gsub(/[ \t]*:[ \t]*/, ":", v)
+       if (v=="") next
+       raw=v
+       if (tolower(v) ~ /^(full|keep|soff)$/) mode=tolower(v)
+       else if (valid(v)) mode=v
+      }
+      END { print (mode != "" ? mode : raw) }' "$MODES") || die READ 4
+  fi
+  case "$ai_manual" in
+    '') ai_mode=default ;;
+    full|keep|soff) ai_mode=$ai_manual ;;
+    *) ai_mode=custom ;;
+  esac
+  ai_caps=$(ai_caps_read "$ai_file" "$ai_pkg") && ai_caps_valid "$ai_caps" || die AI_CAPS 5
+  # Only the hash leaves this function. Length-tag the opaque manual value so
+  # even hand-edited input never changes the interpretation of adjacent fields.
+  ai_digest=$(printf '%s\n' "$ai_state_strategy" "$ai_pkg" "$ai_category" "${#ai_manual}:$ai_manual" "$ai_caps" | sha256sum 2>/dev/null) || ai_digest=
+  ai_token=${ai_digest%% *}
+  ai_token_valid "$ai_token" || ai_token=
+}
+
+# Check the actual running executable and status, not just the file shown in the UI.
+# Fixture roots use their own binary and lock/status supplied by host tests.
+ai_live_strategy() {
+  ai_live_conf=$(ai_strategy) || die AI_MODE 8
+  if [ -n "$AI_ROOT" ]; then
+    ai_live_mode=${SOCFREQ_CONTEXT_FIXTURE_MODE:-$ai_live_conf}
+  else
+    [ ! -e "$PAUSE" ] && [ ! -e "$SAFEMODE" ] && ! module_disabled || die AI_INACTIVE 8
+    [ "$("$BIN" ai-context-version 2>/dev/null)" = 2 ] || die AI_UPGRADE 8
+    ai_live_mode=$("$BIN" ai-active-mode 2>/dev/null) || die AI_INACTIVE 8
+  fi
+  [ "$ai_live_mode" = "$ai_live_conf" ] || die AI_MODE 8
+  printf '%s\n' "$ai_live_mode"
+}
+
+# Core indexes the first existing assignment; trust only canonical manual integers.
+# Legacy defaults apply when the key was not set. Inactive AI values are never returned as current.
+ai_cap_values() (
+  ai_manual_v=$(LC_ALL=C awk -v wanted="$1" '
+    {l=$0; sub(/^[[:space:]]+/,"",l); i=index(l,"="); if(i && substr(l,1,i-1)==wanted) {print substr(l,i+1); exit} }' "$CONF")
+  if [ -z "$ai_manual_v" ]; then
+    case "$1" in CPU_PCT_BIG) ai_manual_v=45 ;; GPU_PCT) ai_manual_v=36 ;; *) ai_manual_v=51 ;; esac
+  fi
+  ai_manual_v=$(printf '%s\n' "$ai_manual_v" | LC_ALL=C awk '$0 ~ /^[ \t]*[0-9]+([ \t]*#.*)?[ \t]*$/ { print int($1) }')
+  ai_pct "$ai_manual_v" 1 || return 1
+  ai_value_scoped=$(conf_read "AI_CAP_$1")
+  ai_effective=$ai_manual_v
+  if [ "${ai_value_scoped%%:*}" = "$ai_manual_v" ] && ai_pct "${ai_value_scoped#*:}" "$2"; then ai_effective=${ai_value_scoped#*:}; fi
+  printf '%s:%s\n' "$ai_manual_v" "$ai_effective"
+)
+
+cmd_ai_context() (
+  LC_ALL=C; export LC_ALL
+  [ "$#" -le 1 ] || die BAD_ARGS
+  ai_active=$(ai_live_strategy) || exit $?
+  if [ "$#" -eq 1 ]; then
+    ai_package_installed "$1" || exit $?
+    ai_app_state "$1" "$ai_active"
+  fi
+  printf 'context_version=2\nstrategy=%s\n' "$ai_active"
+  if [ "$ai_active" = cap ]; then
+    for ai_k in CPU_PCT_BIG CPU_PCT_MID2 CPU_PCT_MID CPU_PCT_LITTLE GPU_PCT; do
+      ai_range=35; [ "$ai_k" != GPU_PCT ] || ai_range=30
+      ai_v=$(ai_cap_values "$ai_k" "$ai_range") || continue
+      printf 'active_%s=%s\n' "$ai_k" "${ai_v#*:}"
+    done
+  fi
+  ai_model=$(getprop ro.product.model 2>/dev/null | ai_label)
+  ai_soc=$(getprop ro.soc.model 2>/dev/null | ai_label)
+  [ -n "$ai_soc" ] || ai_soc=$(getprop ro.board.platform 2>/dev/null | ai_label)
+  ai_sdk=$(getprop ro.build.version.sdk 2>/dev/null | ai_num 1000)
+  ai_ram=$(ai_read_node "$AI_ROOT/proc/meminfo" | awk '
+    $1=="MemTotal:" && $2 ~ /^[0-9]+$/ && $3=="kB" && NF==3 && $2>=1024 && $2<=1073741824 {printf "%d\n",int($2/1024); exit}')
+  [ -z "$ai_model" ] || printf 'device_model=%s\n' "$ai_model"
+  [ -z "$ai_soc" ] || printf 'device_soc=%s\n' "$ai_soc"
+  [ -z "$ai_sdk" ] || printf 'android_sdk=%s\n' "$ai_sdk"
+  [ -z "$ai_ram" ] || printf 'ram_mib=%s\n' "$ai_ram"
+  ai_cpu_context
+  ai_gpu_probe
+  [ -z "$ai_gpu_kind" ] || printf 'gpu_kind=%s\n' "$ai_gpu_kind"
+  [ "$ai_gpu_control" -ne 1 ] || printf 'gpu_tunable=1\n'
+  [ -z "$ai_gpu_model" ] || printf 'gpu_model=%s\n' "$ai_gpu_model"
+  [ -z "$ai_gpu_max" ] || printf 'gpu_max_mhz=%s\n' "$ai_gpu_max"
+  [ -z "$ai_gpu_cap" ] || printf 'gpu_cap_mhz=%s\n' "$ai_gpu_cap"
+  [ -z "$ai_gpu_opps" ] || printf 'gpu_opps_mhz=%s\n' "$ai_gpu_opps"
+  if [ "$#" -eq 1 ]; then
+    printf 'app_package=%s\napp_category=%s\napp_mode=%s\napp_caps=%s\n' "$ai_pkg" "$ai_category" "$ai_mode" "$ai_caps"
+    [ -z "$ai_token" ] || printf 'app_state_token=%s\n' "$ai_token"
+  fi
+)
+
+# Use a unique private sibling and never open the destination for writing.
+# Retain blank lines, CRLF and an unterminated unrelated final line where possible.
+ai_caps_commit() (
+  ai_dst=$1; ai_key=$2; ai_new=$3
+  [ ! -L "$DATA" ] && ai_plain_path "$ai_dst" || return 1
+  ai_src=/dev/null; ai_lf=1
+  if [ -f "$ai_dst" ]; then
+    ai_src=$ai_dst
+    ai_lf=$(tail -c 1 "$ai_src" | od -An -tu1 | tr -d '[:space:]')
+    if [ -z "$ai_lf" ] || [ "$ai_lf" = 10 ]; then ai_lf=1; else ai_lf=0; fi
+  elif [ "$ai_new" = 0:0:0 ]; then
+    return 0
+  fi
+  umask 077
+  ai_tmp=$(mktemp "$DATA/.ai-app-caps.XXXXXX") || return 1
+  trap 'rm -f -- "$ai_tmp"' EXIT
+  trap 'exit 1' HUP INT TERM
+  LC_ALL=C awk -v prefix="$ai_key=" -v cap="$ai_new" -v lf="$ai_lf" '
+    function keep(s) { if (kept) print prev; prev=s; pos=NR; kept=1 }
+    index($0,prefix)==1 { found=1; if (cap != "0:0:0") keep(prefix cap ($0 ~ /\r$/ ? "\r" : "")); next }
+    { keep($0) }
+    END {
+      append=(!found && cap != "0:0:0")
+      if (kept) printf "%s%s",prev,(pos < NR || lf || append ? "\n" : "")
+      if (append) print prefix cap
+    }' "$ai_src" > "$ai_tmp" || return 1
+  if [ "$ai_src" = "$ai_dst" ] && cmp -s "$ai_src" "$ai_tmp"; then return 0; fi
+  ai_plain_path "$ai_dst" && mv -fT -- "$ai_tmp" "$ai_dst"
+)
+
+cmd_ai_app_apply() {
+  [ "$#" -eq 4 ] || die BAD_ARGS
+  case "$2" in smart|cap) ;; *) die BAD_ARGS ;; esac
+  ai_active=$(ai_live_strategy) || return $?
+  [ "$ai_active" = "$2" ] || die AI_MODE 8
+  ai_token_valid "$3" || die BAD_ARGS
+  ai_caps_valid "$4" || die RANGE
+  ai_package_installed "$1" || return $?
+  ai_app_state "$1" "$2"
+  [ "$ai_token" = "$3" ] || die AI_STALE 8
+  case "$ai_category:$ai_mode" in game:*|*:full|*:keep|*:soff) die AI_POLICY 8 ;; esac
+  ai_big=${4%%:*}; ai_tail=${4#*:}; ai_other=${ai_tail%%:*}
+  if [ "$ai_big:$ai_other" != 0:0 ]; then
+    ai_tiers=$(ai_cpu_tiers)
+    [ "$ai_tiers" -ge 1 ] || die AI_CPU 8
+    [ "$ai_other" = 0 ] || [ "$ai_tiers" -ge 2 ] || die AI_CPU 8
+  fi
+  if [ "${ai_tail#*:}" != 0 ]; then
+    ai_gpu_probe
+    [ "$ai_gpu_control" -eq 1 ] || die AI_GPU 8
+  fi
+  ai_caps_commit "$ai_file" "$ai_pkg" "$4" || die WRITE 5
+  [ "$(ai_caps_read "$ai_file" "$ai_pkg")" = "$4" ] || die VERIFY 6
+  printf 'OK %s=%s\n' "$ai_pkg" "$4"
+}
+
+# Internal keys are deliberately absent from the general conf_set allowlist.
+# Write the mode-scoped plan in one same-directory rename; cfg stamp observes it.
+ai_commit_fixed() (
+  umask 077
+  tmp=$(mktemp "$DATA/.ai-fixed.XXXXXX") || die WRITE 5
+  trap 'rm -f -- "$tmp"' EXIT
+  trap 'exit 1' HUP INT TERM
+  LC_ALL=C awk -v pairs="$*" '
+    BEGIN { n=split(pairs,a," "); for(i=1;i<=n;i++){ q=index(a[i],"="); k[i]=substr(a[i],1,q-1); if(q) val[k[i]]=a[i] } }
+    {line=$0; sub(/^[ \t]+/,"",line); j=index(line,"="); field=substr(line,1,j-1)
+      if(j && field in val){if(!seen[field]++) print val[field]; next} print }
+    END {for(i=1;i<=n;i++) if((k[i] in val)&&!seen[k[i]]) print val[k[i]]}' "$CONF" > "$tmp" || die WRITE 5
+  ai_plain_path "$CONF" && mv -fT -- "$tmp" "$CONF" || die WRITE 5
+)
+
+cmd_ai_cap_apply() {
+  [ "$#" -ge 1 ] && [ "$#" -le 5 ] || die BAD_ARGS
+  ai_active=$(ai_live_strategy) || return $?
+  [ "$ai_active" = cap ] || die AI_MODE 8
+  [ ! -L "$DATA" ] && ai_plain_path "$CONF" || die WRITE 5
+  ai_pairs= ai_seen=' ' ai_tiers=$(ai_cpu_tiers)
+  for ai_item in "$@"; do
+    case "$ai_item" in *=*:*) ;; *) die BAD_ARGS ;; esac
+    ai_key=${ai_item%%=*}; ai_pair=${ai_item#*=}
+    ai_expected=${ai_pair%%:*}; ai_new=${ai_pair#*:}; ai_lo=35; ai_min_tiers=1
+    case "$ai_key" in
+      CPU_PCT_BIG) ;;
+      CPU_PCT_LITTLE) ai_min_tiers=2 ;;
+      CPU_PCT_MID) ai_min_tiers=3 ;;
+      CPU_PCT_MID2) ai_min_tiers=4 ;;
+      GPU_PCT) ai_lo=30; ai_min_tiers=0 ;;
+      *) die BAD_KEY ;;
+    esac
+    case "$ai_seen" in *" $ai_key "*) die BAD_ARGS ;; esac
+    ai_seen="$ai_seen$ai_key "
+    ai_pct "$ai_new" "$ai_lo" || die RANGE
+    ai_pct "$ai_expected" 1 || die RANGE
+    ai_old=$(ai_cap_values "$ai_key" "$ai_lo") || die AI_STALE 8
+    [ "${ai_old#*:}" = "$ai_expected" ] || die AI_STALE 8
+    if [ "$ai_min_tiers" -eq 0 ]; then
+      ai_gpu_probe; [ "$ai_gpu_control" -eq 1 ] || die AI_GPU 8
+    else
+      [ "$ai_tiers" -ge "$ai_min_tiers" ] || die AI_CPU 8
+    fi
+    ai_pairs="$ai_pairs AI_CAP_$ai_key=${ai_old%%:*}:$ai_new"
+  done
+  # Only validated fixed identifiers and canonical integers are split here.
+  # shellcheck disable=SC2086
+  ai_commit_fixed $ai_pairs || return $?
+  for ai_item in $ai_pairs; do
+    [ "$(conf_read "${ai_item%%=*}")" = "${ai_item#*=}" ] || die VERIFY 6
+  done
+  printf 'OK %s\n' "$#"
+}
+
 # 分发
+case "${1:-}" in
+  ai_apply|ai_app_apply|ai_cap_apply)
+    [ ! -L "$DATA" ] && [ ! -L "$WRITE_LOCK" ] && ai_plain_path "$CONF" || die WRITE 5 ;;
+esac
 # 所有会改配置/名单/系统状态的入口共用一把锁，覆盖整个读改写过程。
 case "${1:-}" in
-  conf_sync|conf_set|conf_set_many|conf_import_many|preset_apply|games_add|games_del|\
+  conf_sync|conf_set|conf_set_many|conf_import_many|ai_apply|ai_app_apply|ai_cap_apply|preset_apply|games_add|games_del|\
   modes_set|modes_del|cat_set|cat_set_many|cat_move|app_scene_set|reset_all|pkg|ovr_clear|ds_set|\
   ds_white_add|ds_white_del|ds_seed_builtin|start|stop|restart|pause|resume|safemode_off)
     api_write_lock ;;
@@ -2090,6 +2637,12 @@ case "${1:-}" in
       *) cfg_set "${2:-}" "${3:-}" ;;
     esac ;;
   conf_set_many) shift; cmd_conf_set_many "$@" ;;
+  ai_snapshot) shift; cmd_ai_snapshot "$@" ;;
+  ai_apply) shift; cmd_ai_apply "$@" ;;
+  ai_context) shift; cmd_ai_context "$@" ;;
+  ai_mode) [ "$#" -eq 1 ] || die BAD_ARGS; ai_live_strategy ;;
+  ai_app_apply) shift; cmd_ai_app_apply "$@" ;;
+  ai_cap_apply) shift; cmd_ai_cap_apply "$@" ;;
   conf_import_many) shift; cmd_conf_import_many "$@" ;;
   # 默认只列"这台机上真装了的"。要用全量预设名单时传 all。
   games_list) [ "${2:-}" = all ] && list_all || list_installed ;;

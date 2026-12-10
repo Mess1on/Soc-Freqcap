@@ -7,8 +7,20 @@ plugins {
 def moduleDir = project.findProperty('moduleDir')
         ? project.file(project.property('moduleDir')) : project.rootDir.parentFile
 def webUiDir = new File(moduleDir, 'webroot')
-def webUiAssets = ['index.html', 'icon.png', 'reward-wechat.webp', 'reward-alipay.webp']
+def webUiAssets = ['index.html', 'soc-features.js', 'soc-context.js', 'soc-ai-prompts.js', 'soc-ai-panel.js', 'soc-features.css', 'icon.png', 'reward-wechat.webp', 'reward-alipay.webp']
 def webUiOutput = layout.buildDirectory.dir('generated/webUiAssets')
+
+// Build-time public endpoint only. Do not put keys in an APK build property.
+def socApiBase = (project.findProperty('socApiBase') ?: '').toString().trim().replaceFirst('/$', '')
+if (socApiBase && !(socApiBase ==~ /https:\/\/[a-zA-Z0-9](?:[a-zA-Z0-9.-]*[a-zA-Z0-9])?(?::[0-9]{1,5})?\/socfreq\/v1/)) {
+    throw new GradleException('socApiBase must be an HTTPS host and /socfreq/v1')
+}
+if (socApiBase) {
+    def endpoint = new URI(socApiBase)
+    if (!endpoint.host || endpoint.port == 0 || endpoint.port > 65535) {
+        throw new GradleException('socApiBase has an invalid host or port')
+    }
+}
 
 def verifyWebUiSource = tasks.register('verifyWebUiSource') {
     doLast {
@@ -38,6 +50,16 @@ android {
         // App 版本；设备页另从已安装模块读取核心版本。
         versionCode 26001
         versionName 'V2.6 Beta1'
+        def preview = project.findProperty('socPreview') == 'true'
+        if (preview) {
+            applicationIdSuffix '.ktwo.preview'
+            versionCode 26002
+            versionNameSuffix ' V2.6 KTU-AI Preview'
+        }
+        manifestPlaceholders['watchEnabled'] = preview ? 'false' : 'true'
+        manifestPlaceholders['launcherLabel'] = preview ? 'Soc 限频 · KTU 测试' : '@string/app_name'
+        buildConfigField 'boolean', 'SOC_PREVIEW', preview ? 'true' : 'false'
+        buildConfigField 'String', 'SOC_API_BASE', '"' + socApiBase + '"'
     }
 
     sourceSets {
@@ -96,7 +118,8 @@ tasks.named('preBuild') { dependsOn syncWebUi }
 // 导出的 APK 文件名由 versionName 生成，例如 Soc智能限频_V2.6_Beta1.apk。
 // 桌面显示名不带版本（strings.xml 的 app_name），版本只体现在这里和「关于」页，
 // 免得桌面图标下面挂一长串版本号。
-def friendlyApk = "Soc智能限频_" + android.defaultConfig.versionName.replace(' ', '_') + ".apk"
+def friendlyApk = "Soc智能限频_" + android.defaultConfig.versionName.replace(' ', '_') +
+        (project.findProperty('socPreview') == 'true' ? '_KTU-AI_Preview_3' : '') + '.apk'
 // 用 doLast + Files.copy，而不是 Copy 任务：Copy 会去给目标目录做快照，
 // 目标在工程外的中文路径上会报 "Failed to create MD5 hash for file content"。
 tasks.register('exportApk') {

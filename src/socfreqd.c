@@ -37,6 +37,7 @@ int sf_test_pool_str(const uint8_t *p, size_t n, uint32_t idx,
 #include "daily_energy.h"
 #include <poll.h>
 #include <sys/inotify.h>
+#include "ai_app_caps.h"
 
 #ifndef SF_MODDIR
 #define SF_MODDIR "/data/adb/modules/soc_freqcap"
@@ -174,6 +175,7 @@ struct cfg {
   /* 窗口守护：下限至少比封顶低几个频点（0 = 关）。见 window_floor()。 */
   int min_window;
   int gpu_pct;         /* GPU 封顶百分比 */
+  int ai_fixed_pct[4], ai_fixed_gpu; /* fixed-mode overrides, never base or smart values */
   int gpu_min_lock;    /* 1 = 把 GPU 下限压回最低档（devfreq 一路，非关 boost） */
   int gpu_boost_off;   /* 1 = 关闭已支持的 GPU 驱动抬频开关 */
   int bg_light;        /* 1 = 后台分组常驻轻压制（与动态封顶无关） */
@@ -3238,7 +3240,8 @@ static void assign_pct(struct policy *p, int n) {
     int pct, tierkey;
     tierkey = tier_key_of(ladder, m, p[i].hw_max);
     /* 键到值的下标和 tierkey 一样（cfg.pct 的下标就是 BIG/MID2/MID/LITTLE） */
-    pct = (cfg.strategy == 1) ? smart_pct(tierkey) : cfg.pct[tierkey];
+    pct = cfg.strategy == 1 ? smart_pct(tierkey) :
+          cfg.ai_fixed_pct[tierkey] > 0 ? cfg.ai_fixed_pct[tierkey] : cfg.pct[tierkey];
     /* 超大核压到最低频：不关闭核心，只把 BIG 簇的目标放到 1%。 */
     int big_min_hit = (cfg.big_min && tierkey == 0);
     if (big_min_hit) pct = 1;
@@ -6198,8 +6201,8 @@ static int is_game_overlay(const char *p) {
 
 static int is_game(const char *pkg);
 
-/* 从 dumpsys 输出流里取前台包名。 */
-static int fg_from_stream(FILE *f, char *out) {
+/* Legacy foreground can fall back to stale window records; AI only trusts focus. */
+static int fg_from_stream_ex(FILE *f, char *out, int *focused) {
   char line[2048];
   char focus[PKG_LEN] = {0}, app[PKG_LEN] = {0};
   char resumed[PKG_LEN] = {0}, top[PKG_LEN] = {0};
@@ -6237,10 +6240,15 @@ static int fg_from_stream(FILE *f, char *out) {
   else if (top[0] && !is_game_overlay(top)) pick = top;
   else if (app[0] && !is_game(app) && !is_game_overlay(app)) pick = app;
   else if (!focus[0] || is_game_overlay(focus)) return -1;
+  if (focused) *focused = pick == focus;
   if (!pick || !pick[0]) return -1;
   snprintf(out, PKG_LEN, "%s", pick);
   return 0;
 }
+
+#ifdef SF_TEST
+static int fg_from_stream(FILE *f, char *out) { return fg_from_stream_ex(f, out, NULL); }
+#endif
 
 /* 取前台包名。dumpsys 会卡，套 timeout，否则 pclose 一直等。 */
 /* 只取当前焦点包名（mCurrentFocus）。游戏态专用的一次复核：
@@ -6255,11 +6263,17 @@ static int focus_pkg_now(char *out) {
   return rc;
 }
 
+static struct ai_app_table g_ai_apps;
+enum ai_fg_evidence { AI_FG_UNKNOWN, AI_FG_INFERRED, AI_FG_FOCUSED };
+static enum ai_fg_evidence g_ai_fg_evidence;
+
 static int foreground_pkg(char *out) {
+  g_ai_fg_evidence = AI_FG_UNKNOWN;
   FILE *f = popen("timeout 2 dumpsys window 2>/dev/null", "r");
   if (!f) return -1;
-  int rc = fg_from_stream(f, out);
-  pclose(f);
+  int focus = 0;
+  int rc = fg_from_stream_ex(f, out, &focus);
+  if (pclose(f) == 0 && focus) g_ai_fg_evidence = AI_FG_FOCUSED;
   return rc;
 }
 
@@ -6326,6 +6340,7 @@ static long g_fast_ms;
 static int  g_fast_ready;
 static char g_last_good[PKG_LEN];
 static int  g_fast_black;
+static int  g_ai_fast_mixed;
 static int  g_fast_ambig;
 static long g_last_good_ms;
 
@@ -6434,7 +6449,9 @@ static int fg_top_app_fast(char *out, size_t n) {
   g_fast_ready = 1;
   g_fast_ms = now;
   int black = 0, ambig = 0;
-  if (fg_scan_top_app(g_fast_pkg, sizeof g_fast_pkg, NULL, NULL, &black, &ambig)) {
+  int scan = fg_scan_top_app(g_fast_pkg, sizeof g_fast_pkg, NULL, NULL, &black, &ambig);
+  g_ai_fast_mixed = black;
+  if (scan) {
     g_fast_pkg[0] = 0;
     /* 歧义 ≠ 只有黑名单：歧义要继续走慢探测，黑名单才跳过 */
     g_fast_black = ambig ? 0 : black;
@@ -6489,6 +6506,7 @@ static int fg_from_app(char *out, size_t n) {
 
 /* 带节流的前台探测。语义与 foreground_pkg 相同：0 = 拿到包名，-1 = 没拿到。 */
 static int foreground_pkg_throttled_ex(char *out, int force) {
+  g_ai_fg_evidence = AI_FG_UNKNOWN;
   /* 0) 无障碍给的前台包名优先：它是系统直接给的窗口包名，
         比 top-app cpuset 更接近"用户看到的那个界面"。300ms 缓存，
         避免每个快拍都 fopen 一次。 */
@@ -6515,6 +6533,14 @@ static int foreground_pkg_throttled_ex(char *out, int force) {
         }
         if (!is_game(c_pkg)) return -1;
       }
+      /* The accessibility heartbeat can repeat the previous window. Corroborate
+         only configured candidates using the existing 300 ms top-app cache. */
+      g_ai_fg_evidence = AI_FG_UNKNOWN;
+      if (ai_app_nonzero(ai_app_lookup(&g_ai_apps, c_pkg))) {
+        char fast[PKG_LEN];
+        if (!fg_top_app_fast(fast, sizeof fast) && !g_ai_fast_mixed && !strcmp(fast, c_pkg))
+          g_ai_fg_evidence = AI_FG_INFERRED;
+      }
       snprintf(out, PKG_LEN, "%s", c_pkg);
       snprintf(g_fg_src, sizeof g_fg_src, "acc");
       return 0;
@@ -6531,6 +6557,7 @@ static int foreground_pkg_throttled_ex(char *out, int force) {
       return !strcmp(g_state, "game") ? foreground_pkg(out) : -1;
     }
     if (fr == 0 && fast[0]) {
+      if (!g_ai_fast_mixed) g_ai_fg_evidence = AI_FG_INFERRED;
       /* top-app cpuset 里游戏进程会一直挂着（退到后台也还在 top-app 组），
          直接采信就会永远停在"游戏中"。这种情况下用 dumpsys 复核。 */
       if (is_game(fast)) {
@@ -6605,6 +6632,32 @@ static int foreground_pkg_throttled_ex(char *out, int force) {
 
 static int foreground_pkg_throttled(char *out) {
   return foreground_pkg_throttled_ex(out, 0);
+}
+
+/* Confirm inferred foreground only when it can activate a nonzero AI ceiling. */
+static int ai_app_confirm_foreground(const char *fg) {
+  static char candidate[PKG_LEN];
+  static long verified_at;
+  static int verified;
+  if (!fg || !*fg || g_ai_fg_evidence == AI_FG_UNKNOWN) {
+    if (verified) candidate[0] = 0;
+    verified = 0;
+    return 0;
+  }
+  long now = mono_ms();
+  if (g_ai_fg_evidence == AI_FG_FOCUSED) {
+    verified = 1;
+  } else {
+    if (!strcmp(candidate, fg) && now - verified_at < (verified ? 10000 : 4000))
+      return verified;
+    /* Only while a configured app is a candidate; reuse the game focus probe.
+       No new tick, continuous tracing or unconditional dumpsys. */
+    char actual[PKG_LEN] = {0};
+    verified = !focus_pkg_now(actual) && !strcmp(actual, fg);
+  }
+  snprintf(candidate, sizeof candidate, "%s", fg);
+  verified_at = now;
+  return verified;
 }
 
 /* 多窗口扫描 TTL：重载或 GPU/CPU 已起来 8s，
@@ -6859,10 +6912,70 @@ static int cat_lookup(const char *pkg) {
   return -1;
 }
 
+static struct ai_app_cap g_ai_active;
+static int g_ai_strategy = -1;
+static long g_ai_cpu_floor[MAX_POLICY], g_ai_cpu_opp[MAX_POLICY];
+static unsigned char g_ai_cpu_pct[MAX_POLICY];
+
+static void ai_app_load_strategy(int strategy, const char *smart, const char *cap) {
+  if (strategy != g_ai_strategy) {
+    g_ai_apps.count = 0;
+    g_ai_apps.cached = 0;
+    g_ai_strategy = strategy;
+  }
+  if (strategy == 1 || strategy == 0)
+    ai_app_load(&g_ai_apps, strategy == 1 ? smart : cap);
+}
+
+static struct ai_app_cap ai_app_select(const char *fg, int verified, int blocked) {
+  if (blocked || !verified || !fg || !*fg || cfg.strategy != g_ai_strategy ||
+      fg_blacklisted(fg) || focus_aux(fg) || is_game_overlay(fg) || is_game(fg))
+    return (struct ai_app_cap){0};
+  return ai_app_lookup(&g_ai_apps, fg);
+}
+
+/* Cache real CPU OPPs per policy/percentage. Verify live min on a potentially
+   tighter cap; neither the AI profile nor a missing table may invent a frequency. */
+static void ai_app_prepare_cpu(void) {
+  for (int i = 0; i < g_npol; i++) {
+    const struct policy *p = &g_pol[i];
+    int pct = (p->tier & 3) == 0 ? g_ai_active.big : g_ai_active.other;
+    g_ai_cpu_floor[i] = 0;
+    if (!pct) continue;
+    if (pct != g_ai_cpu_pct[i] || p->offline || g_ai_cpu_opp[i] <= 0) {
+      int valid = 0;
+      long raw = cap_from_pct(p, pct);
+      long opp = snap_freq_chk(p, raw, &valid);
+      g_ai_cpu_opp[i] = valid && opp <= raw && freq_sane(p, opp) ? opp : 0;
+      g_ai_cpu_pct[i] = pct;
+    }
+    if (g_ai_cpu_opp[i] > 0) {
+      char node[224];
+      snprintf(node, sizeof node, "%s/scaling_min_freq", p->dir);
+      g_ai_cpu_floor[i] = read_num(node);
+    }
+  }
+}
+
+static long cap_category_only(const struct policy *p, long want) {
+  if (!g_screen_off && p->cat_cap > 0 && (want <= 0 || p->cat_cap < want)) return p->cat_cap;
+  return want;
+}
+
 static long cap_with_cat(const struct policy *p, long want) {
   if (g_screen_off || p->cap_explicit) return want;
   /* 分类只收紧：分类帽比当前目标高时不要抬帽，否则一换应用就把动态档顶回去 */
   if (p->cat_cap > 0 && (want <= 0 || p->cat_cap < want)) return p->cat_cap;
+  if (p->cat_cap > 0 && (want <= 0 || p->cat_cap < want)) want = p->cat_cap;
+  int pct = (p->tier & 3) == 0 ? g_ai_active.big : g_ai_active.other;
+  if (pct && cfg.strategy == g_ai_strategy) {
+    for (int i = 0; i < g_npol; i++) if (p == &g_pol[i]) {
+      long opp = g_ai_cpu_opp[i];
+      if (g_ai_cpu_pct[i] == pct && opp >= cap_floor_m_for(p) && opp <= cap_from_pct(p, pct))
+        want = ai_app_min_target(want, opp, g_ai_cpu_floor[i]);
+      break;
+    }
+  }
   return want;
 }
 
@@ -6977,6 +7090,7 @@ static void set_caps_tiers(int app_pct, int app_big, int app_little, const char 
     } else {
       if (cfg.strategy == 1) continue; /* preserve the current model for unspecified tiers */
       pct = cfg.pct[t];
+      pct = cfg.ai_fixed_pct[t] > 0 ? cfg.ai_fixed_pct[t] : cfg.pct[t];
     }
     /* 超大核省电：全局 BIG 没被应用单独指定时压到最低频 */
     if (!explicit && cfg.big_min && t == 0) {
@@ -7013,7 +7127,8 @@ static long gpu_target_for(int base_pct, int delta) {
 }
 
 static long gpu_target(void) {
-  int base = g_app_gpu > 0 ? g_app_gpu : cfg.gpu_pct;
+  int base = g_app_gpu > 0 ? g_app_gpu :
+             cfg.strategy == 0 && cfg.ai_fixed_gpu > 0 ? cfg.ai_fixed_gpu : cfg.gpu_pct;
   if (g_app_gpu <= 0 && !g_screen_off && g_cat_gpu_cur > 0 && g_cat_gpu_cur < base) base = g_cat_gpu_cur;
   if (cfg.strategy == 1) {
     int cap = cfg.fsm_gpu[g_sm.fsm] > 0 ? cfg.fsm_gpu[g_sm.fsm]
@@ -7036,7 +7151,27 @@ static long gpu_target(void) {
   if (g_app_gpu <= 0 && !g_screen_off && a.chg_on && a.chg_pct > base && d >= 0)
     base = a.chg_pct;
   g_gpu.requested = g_gpu.max_hz * clampi(base + d, 1, 100, 1) / 100;
-  return gpu_target_for(base, d);
+  long target = gpu_target_for(base, d);
+  int pct = g_ai_active.gpu;
+  if (pct && !g_screen_off && cfg.strategy == g_ai_strategy && g_gpu.ok && g_gpu.ntbl > 0) {
+    long raw = g_gpu.max_hz * pct / 100;
+    long opp = gpu_snap(pct);
+    long floor = g_gpu.min_hz;
+    if (g_gpu.mtk) {
+      int ceiling, index;
+      if (!mtk_read_row(g_gpu.mtk_layer, &ceiling, &index) || index >= g_gpu.ntbl)
+        return target;
+      if (index >= 0 && g_gpu.tbl[index] > floor) floor = g_gpu.tbl[index];
+    }
+    if (g_gpu.min_node[0]) {
+      long live = read_num(g_gpu.min_node);
+      if (live < 0 || (g_gpu.min_is_mhz && live > g_gpu.max_hz / 1000000)) return target;
+      if (g_gpu.min_is_mhz) live *= 1000000;
+      if (live > floor) floor = live;
+    }
+    if (opp <= raw) target = ai_app_min_target(target, opp, floor);
+  }
+  return target;
 }
 
 /* Report the upper-limit node, not the GPU's instantaneous operating clock.
@@ -7452,8 +7587,17 @@ static void suppress_tick(void) {
   /* 天花板写入：只写与当前值不同的拍（level 0 时等价于 1s 巡检压回）。 */
   for (i = 0; i < g_npol; i++) {
     char path[256];
-    long want = cap_with_cat(&g_pol[i], sup_cap_for(&g_pol[i]));
-    snprintf(path, sizeof path, "%s/scaling_max_freq", g_pol[i].dir);
+    struct policy *p = &g_pol[i];
+    long base = sup_cap_for(p);
+    long want = cap_with_cat(p, base);
+    if (!g_screen_off && cfg.strategy == g_ai_strategy &&
+        ((p->tier & 3) == 0 ? g_ai_active.big : g_ai_active.other)) {
+      /* This fast patrol can run several times after the last foreground sample.
+         Do not keep writing the extra cap here or relax it via the legacy direct
+         writer; the next foreground-aware caps_patrol owns that transition. */
+      continue;
+    }
+    snprintf(path, sizeof path, "%s/scaling_max_freq", p->dir);
     long cur = read_num(path);
     /* 回读值不等于当初写不进去的那个值，或已经达到目标：退避前提已消失。 */
     if (g_sup_stuck[i] && cur > 0 &&
@@ -8301,9 +8445,14 @@ static void min_window_guard(void) {
 
 /* 固定封顶（strategy != smart）：V2.0 语义——只压高帽。
    厂商设得更低时不抬高、不重探、不碰下限，避免动态封顶那套把 max 钉死。 */
-static void caps_patrol_v20(int force) {
+static int ai_force_policy(unsigned groups, const struct policy *p) {
+  return (groups & ((p->tier & 3) == 0 ? 1u : 2u)) != 0;
+}
+
+static void caps_patrol_v20(int force, unsigned ai_groups) {
   for (int i = 0; i < g_npol; i++) {
     struct policy *p = &g_pol[i];
+    int force_policy = force || ai_force_policy(ai_groups, p);
     char path[256];
     snprintf(path, sizeof path, "%s/scaling_max_freq", p->dir);
     long want = cap_with_cat(p, p->cap), now = mono_ms();
@@ -8353,7 +8502,7 @@ static void caps_patrol_v20(int force) {
     int rc = cpu_cap_write(p, path, cur, want);
     if (rc == 1) {
       p->unreach_cap = 0;
-      if (force || mono_sec() - g_restore_log_at[i] >= 60) {
+      if (force_policy || mono_sec() - g_restore_log_at[i] >= 60) {
         g_restore_log_at[i] = mono_sec();
         log("%s 上限 %ld -> %ld", p->name, cur, want);
       }
@@ -8365,10 +8514,11 @@ static void caps_patrol_v20(int force) {
     apply_governor(p);
   }
 }
-static void caps_patrol(int force) {
-  if (cfg.strategy != 1) { caps_patrol_v20(force); return; }
+static void caps_patrol_ex(int force, unsigned ai_groups) {
+  if (cfg.strategy != 1) { caps_patrol_v20(force, ai_groups); return; }
   /* 智能调度不叠加辅助调速器。 */
   for (int i = 0; i < g_npol; i++) {
+    int force_policy = force || ai_force_policy(ai_groups, &g_pol[i]);
     char path[256];
     snprintf(path, sizeof path, "%s/scaling_max_freq", g_pol[i].dir);
     long cur = read_num(path);
@@ -8445,7 +8595,7 @@ static void caps_patrol(int force) {
       snprintf(mp0, sizeof mp0, "%s/scaling_min_freq", g_pol[i].dir);
       long f0 = read_num(mp0);
       int squeezed = (f0 > 0 && f0 >= want);
-      if (!force && cur <= want && !squeezed && !(retest && cur < want)) continue;
+      if (!force_policy && cur <= want && !squeezed && !(retest && cur < want)) continue;
     }
     /* force 升帽时先确认当前值就是模块上一轮写的那个。 */
     /* 不把别人的低帽当作可提升的模块帽（包括配置强刷）。 */
@@ -8474,7 +8624,7 @@ static void caps_patrol(int force) {
       long got = read_num(path);
       if (got > 0 && got != want) {
         /* 写下去没动：内核真实下限比读到的 min 更高，记住这对值 */
-        if (force) {
+        if (force_policy) {
           char gov[32] = {0}, gp[256];
           snprintf(gp, sizeof gp, "%s/scaling_governor", g_pol[i].dir);
           if (!read_file(gp, gov, sizeof gov)) trim(gov);
@@ -8513,7 +8663,7 @@ static void caps_patrol(int force) {
       be_apply_max(&g_pol[i], g_pol[i].max_owned);
       g_pol[i].unreach_cap = g_pol[i].unreach_got = g_pol[i].unreach_at = 0;
       g_pol[i].vcap = g_pol[i].vcap_at = g_pol[i].vcap_fails = 0;
-      if (force || now - g_restore_log_at[i] >= 60) {
+      if (force_policy || now - g_restore_log_at[i] >= 60) {
         g_restore_log_at[i] = now;
         log("%s 上限 %ld -> %ld", g_pol[i].name, cur, want);
       }
@@ -8524,7 +8674,9 @@ static void caps_patrol(int force) {
   min_window_guard();
 }
 
-static void apply_normal(int force) {
+static void caps_patrol(int force) { caps_patrol_ex(force, 0); }
+
+static void apply_normal_ex(int force, unsigned ai_groups, int ai_gpu_changed) {
   /* 插电暂停要在压制前判定；否则会先压 cpuset/uclamp，再下一拍还原。 */
   if (suppress_on() && cfg.ad.chg) {
     struct adapt a;
@@ -8573,7 +8725,10 @@ static void apply_normal(int force) {
     gpu_min_to_floor();
     apply_gpu_cap(1);
   }
-  caps_patrol(changed);
+  if (cfg.gpu_boost_off && !cfg.strategy && !g_screen_off) boost_off_apply();
+  else if (g_boost_owned) boost_off_restore();
+  if (!changed && ai_gpu_changed) apply_gpu_cap(1);
+  caps_patrol_ex(changed, ai_groups);
   if (changed) cpu_min_refresh();
   if (!g_screen_off) cpu_min_patrol();
   big_offline_apply();
@@ -8583,6 +8738,8 @@ static void apply_normal(int force) {
   }
 }
 
+
+static void apply_normal(int force) { apply_normal_ex(force, 0, 0); }
 
 /* 交权态（游戏 / 满血 / 熄屏）下不能抢回节点：游戏分支只在包名变化时 */
 static int reclaim_caps_allowed(void) {
@@ -8683,6 +8840,7 @@ static void hand_back_full(const char *why) {
   g_ls.active = 0;
   g_energy_relief = 0;
   g_release_window_until = 0;
+  ai_app_confirm_foreground(NULL);
   dnd_release();
   g_game_release_next = mono_sec() + 1;
   log("→ %s", why);
@@ -8936,6 +9094,9 @@ static void enter_screen_off(void) {
   int global_cap = cfg.screen_policy == SCREEN_CAP && !strcmp(g_state, "normal") &&
                    !soff_full;
   int keep = global_cap || (have_mode && mpct == MODE_KEEP);
+  int ai_was_active = ai_app_nonzero(g_ai_active);
+  ai_app_confirm_foreground(NULL);
+  g_ai_active = (struct ai_app_cap){0};
   g_screen_off = 1;
   ktune_restore();
   if (keep) limiter_release_nodes();
@@ -8975,7 +9136,7 @@ static void enter_screen_off(void) {
     g_app[0] = 0;
     /* 充电地板在熄屏时不参与（eff_pct/gpu_target 已按 g_screen_off 跳过） */
     if (global_cap) assign_pct(g_pol, g_npol);
-    caps_patrol(0);
+    caps_patrol(ai_was_active);
     gpu_patrol();
     log("进入熄屏轻巡检（%d s，保持封顶%s）", cfg.soff_interval,
         global_cap ? "，不吃充电地板" : "");
@@ -8990,6 +9151,10 @@ static void enter_screen_off(void) {
     hand_back_full("熄屏解除限频，交还系统");
     snprintf(g_state, sizeof g_state, "full");
     snprintf(g_reason, sizeof g_reason, "screen");
+  }
+  if (ai_was_active && !strcmp(g_state, "normal")) {
+    caps_patrol(1);
+    apply_gpu_cap(1);
   }
   log("进入熄屏轻巡检（%d s，不查前台/不采样）", cfg.soff_interval);
 }
@@ -9066,6 +9231,16 @@ static int clampi(int v, int lo, int hi, int dflt) {
   return (v < lo || v > hi) ? dflt : v;
 }
 
+/* The shared manual cap is the guard, not the destination. An unmatched manual edit
+ * leaves the scoped override inactive, including after switching back to fixed mode. */
+static int ai_fixed_value(const char *key, int saved, int low) {
+  char text[512];
+  int base, value; char trailing;
+  if (cfg_get(key, text) || sscanf(text,"%d:%d%c",&base,&value,&trailing) != 2 ||
+      base != saved || base < 1 || base > 100 || value < low || value > 100) return 0;
+  return value;
+}
+
 static void load_cfg(void) {
   static const char *keys[4] = {"CPU_PCT_BIG", "CPU_PCT_MID2", "CPU_PCT_MID",
                                 "CPU_PCT_LITTLE"};
@@ -9074,6 +9249,8 @@ static void load_cfg(void) {
   cfg.interval = 5;
   cfg.grace = 30;
   cfg.gpu_pct = 36;
+  memset(cfg.ai_fixed_pct, 0, sizeof cfg.ai_fixed_pct);
+  cfg.ai_fixed_gpu = 0;
   cfg.gpu_min_lock = 0;
   cfg.gpu_boost_off = 0;   /* 默认允许 GPU Boost */
   cfg.bg_light = 0;        /* 默认不收后台分组 */
@@ -9418,6 +9595,11 @@ static void load_cfg(void) {
   for (int i = 0; i < 4; i++)
     if (cfg_get(keys[i], v) == 0)
       cfg.pct[i] = clampi(atoi(v), 1, 100, dflt[i]);
+  if (cfg.strategy == 0) {
+    static const char *const scoped[4] = {"AI_CAP_CPU_PCT_BIG", "AI_CAP_CPU_PCT_MID2", "AI_CAP_CPU_PCT_MID", "AI_CAP_CPU_PCT_LITTLE"};
+    for (int i = 0; i < 4; i++) cfg.ai_fixed_pct[i] = ai_fixed_value(scoped[i], cfg.pct[i], 35);
+    cfg.ai_fixed_gpu = ai_fixed_value("AI_CAP_GPU_PCT", cfg.gpu_pct, 30);
+  }
   {
     static const char *const mkeys[4] = {
       "CPU_MIN_PCT_BIG", "CPU_MIN_PCT_MID2",
@@ -10033,6 +10215,36 @@ int main(int argc, char **argv) {
   ovr_load();   /* 适配覆盖：只给后面"探测不到"那条路用，正常机器读不到这文件 */
   const char *cmd = argc > 1 ? argv[1] : "start";
 
+  if (!strcmp(cmd, "ai-context-version")) { puts("2"); return 0; }
+  if (!strcmp(cmd, "ai-active-mode")) {
+    char pidbuf[32], path[80], statusline[128];
+    struct stat self, running;
+    if (read_file(LOCK_FILE, pidbuf, sizeof pidbuf)) return 1;
+    long pid = atol(pidbuf);
+    if (!pid_is_daemon(pid)) return 1;
+    snprintf(path, sizeof path, "/proc/%ld/exe", pid);
+    if (stat("/proc/self/exe", &self) || stat(path, &running) || self.st_dev != running.st_dev || self.st_ino != running.st_ino) return 1;
+    int fd = open(STATUS_FILE, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return 1;
+    struct stat state;
+    time_t now = time(NULL);
+    if (fstat(fd, &state) || !S_ISREG(state.st_mode) || state.st_size > 8192 ||
+        now < state.st_mtime || now - state.st_mtime > 180) { close(fd); return 1; }
+    FILE *fp = fdopen(fd, "r");
+    if (!fp) { close(fd); return 1; }
+    int mode = -1;
+    long owner = -1;
+    int screen_on = 0;
+    while (fgets(statusline, sizeof statusline, fp)) {
+      if (!strcmp(statusline, "screen=on\n")) screen_on = 1;
+      if (!strcmp(statusline, "strat=0\n")) mode = 0;
+      if (!strcmp(statusline, "strat=1\n")) mode = 1;
+      if (!strncmp(statusline, "pid=", 4)) owner = atol(statusline+4);
+    }
+    fclose(fp);
+    if (pid != owner || mode < 0 || !screen_on) return 1;
+    puts(mode ? "smart" : "cap"); return 0;
+  }
   if (!strcmp(cmd, "version")) {
     printf("socfreqd %s\n", SF_VERSION);
     return 0;
@@ -10533,6 +10745,9 @@ int main(int argc, char **argv) {
   for (; !g_stop;) {
     /* 每轮开头复位：这一轮只要偏移动过，后面几处 apply_normal 就得 force 写 */
     int adapt_changed = 0;
+    /* Never use the previous foreground while this iteration is still settling. */
+    struct ai_app_cap ai_prev = g_ai_active;
+    g_ai_active = (struct ai_app_cap){0};
     /* pause 自查：手工 touch pause 与 WebUI 的"暂停"都在一个巡检周期内生效。 */
     if (!access(PAUSE_FILE, F_OK)) {
       log("检测到 pause，恢复并退出");
@@ -10606,6 +10821,7 @@ int main(int argc, char **argv) {
       int verify = (++g_scr_check >= 60);
       if (verify) g_scr_check = 0;
       if (screen_is_off_now(verify)) {
+        g_ai_active = ai_prev;
         enter_screen_off();
         missing_since = 0;
         publish_status();
@@ -10656,6 +10872,8 @@ int main(int argc, char **argv) {
     char fg[PKG_LEN] = {0};
     load_game_pkgs();
     load_app_modes();
+    ai_app_load_strategy(cfg.strategy, SF_DATADIR "/" AI_APP_CAPS_SMART_NAME,
+                         SF_DATADIR "/" AI_APP_CAPS_CAP_NAME);
     int fg_rc = foreground_pkg_throttled(fg);
     int game = fg_rc == 0 && is_game(fg);
     int held_game = !strcmp(g_state, "game") && !strcmp(g_reason, "game");
@@ -10746,7 +10964,8 @@ int main(int argc, char **argv) {
       if (g_app_pct > 0 || g_app_big > 0 || g_app_little > 0)
         set_caps_tiers(g_app_pct, g_app_big, g_app_little,
                        g_app[0] ? g_app : "应用专属");
-      if (daily && reclaim_caps_allowed()) apply_normal(1);
+      if (daily && !game && reclaim_caps_allowed() && !ai_app_nonzero(ai_prev) &&
+          !(fg_rc == 0 && ai_app_nonzero(ai_app_lookup(&g_ai_apps, fg)))) apply_normal(1);
     }
 
     /* 切应用/冷启动时系统会重新写 input_boost_ms 和抬高 GPU 底频 */
@@ -10846,8 +11065,37 @@ int main(int argc, char **argv) {
       else log("  GPU 回到全局 %d%%", cfg.gpu_pct);
     }
 
+    /* Select only after game/boost/full/grace exit and the existing profile has
+       settled. Unknown panel state is ineligible, even under legacy SCREEN_KEEP. */
+    /* V2.6 dropped the legacy per-app globals; the AI profile only applies when
+       the foreground app has no manual mode and is not a listed game. */
+    int ai_blocked = g_screen_off || g_stop ||
+                     (fg[0] && (is_game(fg) || (mode_lookup(fg, &mpct, &mbig, &mlit, &mgpu) &&
+                                                (mpct == MODE_FULL || mpct == MODE_KEEP ||
+                                                 mpct == MODE_SOFF))));
+    if (!ai_blocked && suppress_on() && cfg.ad.chg) {
+      struct adapt a;
+      adapt_snapshot(&a);
+      ai_blocked = a.chg_on;  /* respect the existing charging pause */
+    }
+    struct ai_app_cap candidate = ai_app_select(fg, fg_rc == 0 &&
+                                                g_ai_fg_evidence != AI_FG_UNKNOWN, ai_blocked);
+    if (ai_app_nonzero(candidate) && screen_sig_read() == 1 &&
+        access(SF_DATADIR "/safemode", F_OK) != 0 && ai_app_confirm_foreground(fg))
+      g_ai_active = candidate;
+    else if (!ai_app_nonzero(candidate) || ai_blocked)
+      ai_app_confirm_foreground(NULL);
+    if (ai_app_nonzero(g_ai_active)) ai_app_prepare_cpu();
+    unsigned ai_groups = (ai_prev.big != g_ai_active.big ? 1u : 0u) |
+                         (ai_prev.other != g_ai_active.other ? 2u : 0u);
+    int ai_gpu_changed = ai_prev.gpu != g_ai_active.gpu;
+    int ai_deferred = (ai_app_nonzero(ai_prev) || ai_app_nonzero(g_ai_active) ||
+                       (fg_rc == 0 && ai_app_nonzero(ai_app_lookup(&g_ai_apps, fg)))) &&
+                      (cfg_changed || smart_changed || cam_changed);
     missing_since = 0;
-    apply_normal(daily_refresh || returning || caps_changed || adapt_changed || cat_changed || gpu_changed);
+    apply_normal_ex(daily_refresh || returning || caps_changed || adapt_changed || cat_changed || ai_deferred,
+                    ai_groups, ai_gpu_changed);
+    if (cat_changed) apply_gpu_cap(1);
     daily_refresh = 0;
     /* Evaluate after game/full handback, including when SCREEN_KEEP keeps caps at screen off. */
     if (cfg.gpu_boost_off && !cfg.strategy && !g_screen_off) {

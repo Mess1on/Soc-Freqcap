@@ -5,6 +5,8 @@ object ModuleBackend {
     private const val ID = "soc_freqcap"
     private val roots = listOf("/data/adb/modules", "/data/adb/ap/modules", "/data/adb/ksu/modules")
     private val endpoints = setOf("api.sh", "app/api.sh", "webroot/api.sh")
+    /** Concrete install paths accepted by the JS bridge when it hands over a target app. */
+    internal val moduleRoots get() = roots.map { "${'$'}it/${'$'}ID" }
 
     data class Connection(
         val module: String? = null, val apiPath: String? = null,

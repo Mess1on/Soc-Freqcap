@@ -75,6 +75,9 @@ ui_print " "
 # 权限
 set_perm_recursive "$MODPATH" 0 0 0755 0644
 set_perm "$MODPATH/socfreqd"       0 0 0755
+[ ! -f "$MODPATH/ktufps" ] || set_perm "$MODPATH/ktufps" 0 0 0755
+[ ! -f "$MODPATH/scripts/fps_probe.sh" ] || set_perm "$MODPATH/scripts/fps_probe.sh" 0 0 0755
+[ ! -f "$MODPATH/scripts/ai_workload.sh" ] || set_perm "$MODPATH/scripts/ai_workload.sh" 0 0 0755
 set_perm "$MODPATH/service.sh"     0 0 0755
 set_perm "$MODPATH/action.sh"      0 0 0755
 set_perm "$MODPATH/post-fs-data.sh" 0 0 0755
@@ -713,10 +716,15 @@ cleanup_legacy() {
 }
 cleanup_legacy
 
-# 管理器 WebUI 已移除：无条件安装配套 App，不再等待按键。
-ui_print "  正在自动安装配套 App…"
-install_msg=$(sh "$MODPATH/scripts/install_app.sh" "$MODPATH" 2>&1)
-ui_print "  $install_msg"
+# Keep upstream's installer when the official package embeds its app. The
+# source-only branch's test bundle does not embed/overwrite any APK.
+if [ -f "$MODPATH/soc_freqcap.apk" ]; then
+  ui_print "  正在自动安装配套 App…"
+  install_msg=$(sh "$MODPATH/scripts/install_app.sh" "$MODPATH" 2>&1)
+  ui_print "  $install_msg"
+else
+  ui_print "  本包只包含模块，控制台 APK 单独安装。"
+fi
 
 # 待更新目录由管理器激活，先保留正在运行的版本。
 case "$MODPATH" in

@@ -28,3 +28,11 @@ app/**/build/
 app/keystore/
 app/keystore.properties
 app/local.properties
+
+# Local cloud data and credentials (never redistribute with preview source).
+server/data/
+server/ai.json
+server/.env*
+*.sqlite3
+*.sqlite3-*
+__pycache__/

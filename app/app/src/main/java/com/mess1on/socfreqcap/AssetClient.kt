@@ -35,10 +35,18 @@ class AssetClient(private val ctx: Context) : WebViewClient() {
         if (u.scheme != "https" || u.host != "appassets.local" || (u.port != -1 && u.port != 443)) return notFound()
         val path = u.path ?: return notFound()
         if (!path.startsWith("/webroot/") || path.split('/').any { it == ".." }) return notFound()
+        if (request.isForMainFrame && path != "/webroot/index.html") return notFound()
         return try {
             val input = ctx.assets.open(path.removePrefix("/"), AssetManager.ACCESS_STREAMING)
-            WebResourceResponse(mimeOf(path), if (path.endsWith(".html")) "utf-8" else null, input).apply {
-                if (path.endsWith(".html")) responseHeaders = mapOf("Cache-Control" to "no-store")
+            val encoding = if (path.endsWith(".html") || path.endsWith(".js") || path.endsWith(".css")) "utf-8" else null
+            WebResourceResponse(mimeOf(path), encoding, input).apply {
+                if (path.endsWith(".html")) responseHeaders = mapOf(
+                    "Cache-Control" to "no-store",
+                    "Content-Security-Policy" to "default-src 'none'; script-src 'self' 'unsafe-inline'; " +
+                        "style-src 'self' 'unsafe-inline'; img-src 'self' data:; " +
+                        "connect-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'; " +
+                        "frame-ancestors 'none'"
+                )
             }
         } catch (_: IOException) {
             notFound()
@@ -54,8 +62,7 @@ class AssetClient(private val ctx: Context) : WebViewClient() {
         openOutside(Uri.parse(url))
 
     /**
-     * 页面里的外链交给系统浏览器：应用没有 INTERNET 权限，WebView 内打开只会白屏；
-     * 关于页的作者卡片是 target="_blank"，不拦会变成"点了没反应"。
+     * 外链交给系统浏览器；带本地桥的 WebView 只装载打包资源，账号网络调用由原生 Transport 发出。
      */
     private fun openOutside(u: Uri?): Boolean {
         if (u == null) return true
