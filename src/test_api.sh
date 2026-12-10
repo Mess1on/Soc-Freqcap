@@ -9,6 +9,8 @@ trap 'rm -rf "$TMP"' EXIT
 
 mkdir -p "$TMP/webroot"
 cp "$MOD/api.sh" "$TMP/webroot/api.sh"
+mkdir -p "$TMP/scripts"
+cp "$MOD/scripts/soc_preset.sh" "$TMP/scripts/"
 cp "$MOD/socfreq.conf"  "$TMP/socfreq.conf"
 cp "$MOD/games.txt"     "$TMP/games.txt"
 # 名单筛选的用例需要一个"一定在名单里"的包名做锚点。

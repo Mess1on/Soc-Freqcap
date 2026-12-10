@@ -73,6 +73,15 @@ class GameWatchService : AccessibilityService() {
 
     private val ui = Handler(Looper.getMainLooper())
     private var lastPkg: String? = null
+    private var lastEvalMs = -300L
+    private var trailingQueued = false
+    private val trailing = Runnable {
+        trailingQueued = false
+        if (interactive()) {
+            lastEvalMs = android.os.SystemClock.uptimeMillis()
+            mainAppFromWindows()?.let { write(it, false) }
+        }
+    }
 
     /** 这些包频繁触发窗口事件却不是「前台应用」，推了会盖掉真实前台。 */
     private val ignore = HashSet<String>()
@@ -105,6 +114,8 @@ class GameWatchService : AccessibilityService() {
         }
         power = getSystemService(Context.POWER_SERVICE) as? PowerManager
         ui.removeCallbacks(heartbeat)
+        ui.removeCallbacks(trailing)
+        trailingQueued = false
         ui.post(heartbeat)
     }
 
@@ -157,6 +168,15 @@ class GameWatchService : AccessibilityService() {
             type != AccessibilityEvent.TYPE_WINDOWS_CHANGED
         ) return
         if (!interactive()) return
+        val now = android.os.SystemClock.uptimeMillis()
+        if (now - lastEvalMs < 300) {
+            if (!trailingQueued) {
+                trailingQueued = true
+                ui.postDelayed(trailing, 300)
+            }
+            return
+        }
+        lastEvalMs = now
         var pkg = mainAppFromWindows()
         if (pkg == null) {
             val p = event.packageName ?: return
@@ -172,6 +192,7 @@ class GameWatchService : AccessibilityService() {
 
     override fun onDestroy() {
         ui.removeCallbacks(heartbeat)
+        ui.removeCallbacks(trailing)
         File(filesDir, FILE_NAME).delete()
         super.onDestroy()
     }
@@ -186,7 +207,7 @@ class GameWatchService : AccessibilityService() {
             val tmp = File(dir, "$FILE_NAME.tmp")
             out = FileOutputStream(tmp)
             out.write((pkg + "\n").toByteArray(Charsets.UTF_8))
-            out.fd.sync()
+            // Volatile hint, not persistent policy; atomic rename is sufficient.
             out.close()
             out = null
             if (!tmp.renameTo(File(dir, FILE_NAME))) {

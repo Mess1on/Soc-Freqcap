@@ -223,7 +223,7 @@ st_status() {
     # export 已由核心查过锁与真实进程，旧 status 文件不能证明 daemon 仍在。
     if printf '%s\n' "$_hw" | grep -Fxq 'alive=0'; then break; fi
     [ -f "$_f" ] || continue
-    _st=$(grep -E '^(state|screen|soff|soff_keep|game_pkg|reason|fg|fgsrc|fgtype|alpha|acnf|abkt|app_mode|app_big|app_little|app_gpu|pid|capbe|dlt|batt|bcut|stall|psib|avg10|psiv|temp|skin|adpf|cur|pw|chg|psi|th|psifrz|strat|ntier|smart|fsm|prime|still|sup|cat|src|gsrc|fsmrs|fsmw|hr|hrv|hrs|hrh|catcpu|catgpu|lrn|lim|lmsrc|limt0|liml0|limt1|liml1|limt2|liml2|supup|supfall|supbusy|suprel|supstuck0|supstuck1|supstuck2|supstuck3|tick|fgprobe|gminw|cminw|cminf|cminpaused|cming|kt_active|kt_writes|lmwant|gbo|handoff_pending|smart_cpu|smart_gpu|smart_temp)=' "$_f" 2>/dev/null)
+    _st=$(grep -E '^(state|screen|soff|soff_keep|game_pkg|reason|fg|fgsrc|fgtype|alpha|acnf|abkt|app_mode|app_big|app_little|app_gpu|pid|capbe|dlt|batt|bcut|stall|psib|avg10|psiv|temp|skin|adpf|cur|pw|chg|psi|th|psifrz|strat|ntier|smart|fsm|prime|still|sup|cat|src|gsrc|fsmrs|fsmw|hr|hrv|hrs|hrh|catcpu|catgpu|lrn|lim|lmsrc|lmwhy|limt0|liml0|limt1|liml1|limt2|liml2|supup|supfall|supbusy|suprel|supstuck0|supstuck1|supstuck2|supstuck3|tick|fgprobe|gminw|cminw|cminf|cminpaused|cming|kt_active|kt_writes|lmwant|gbo|gbo_src|handoff_pending|learn_gen|learn_note|energy_mj|energy_seconds|telemetry_ms|relief|smart_cpu|smart_gpu|smart_temp|cpu_cap[0-9]+|gpu_cap)=' "$_f" 2>/dev/null)
     [ -n "$_st" ] && break
   done
   if [ -n "$_st" ]; then
@@ -648,61 +648,15 @@ _cpu_count() {
     ls -d /sys/devices/system/cpu/cpu[0-9]* 2>/dev/null | wc -l
 }
 
-_soc_norm() {
-  _sv=$(printf '%s' "$1" | tr 'a-z' 'A-Z' | tr -d '\r')
-  _sv=${_sv%% *}
-  _sv=${_sv%%-*}
-  _sv=${_sv%%_*}
-  case "$_sv" in
-    PINEAPPLE|PINEAPPLEP) _sv=SM8650 ;;
-    SM8750P|SM8750S) _sv=SM8750 ;;
-    SM8850P|SM8850S) _sv=SM8850 ;;
-    SM8650P|SM8650S) _sv=SM8650 ;;
-    SM8550P|SM8550S) _sv=SM8550 ;;
-    SM8475P|SM8475S) _sv=SM8475 ;;
-  esac
-  printf '%s' "$_sv"
-}
-
 _preset_match() {
   PRESET_FILE=
+  PRESET_SOC=
   [ -d "$ROOT/adapt" ] || return 1
-  _pb=$(getprop ro.product.brand 2>/dev/null | tr 'a-z' 'A-Z')
-  _pm=$(getprop ro.product.model 2>/dev/null | tr 'a-z' 'A-Z')
-  _ps=$(getprop ro.soc.model 2>/dev/null | tr 'a-z' 'A-Z')
-  [ -z "$_ps" ] && _ps=$(getprop ro.board.platform 2>/dev/null | tr 'a-z' 'A-Z')
-  _ps=$(_soc_norm "$_ps")
-  PRESET_SOC=$_ps
-  _pc=${SF_TEST_CORES:-$(_cpu_count)}
-  _best=
-  _bestn=0
-  for _f in "$ROOT"/adapt/*.conf; do
-    [ -f "$_f" ] || continue
-    _ml=$(grep '^#match ' "$_f" 2>/dev/null)
-    [ -n "$_ml" ] || continue
-    _hit=1
-    _oifs=$IFS; IFS='
-'
-    for _l in $_ml; do
-      case "$_l" in
-        *model=*) [ "$_pm" = "$(printf '%s' "${_l#*model=}" | tr 'a-z' 'A-Z')" ] || _hit=0 ;;
-        *brand=*) [ "$_pb" = "$(printf '%s' "${_l#*brand=}" | tr 'a-z' 'A-Z')" ] || _hit=0 ;;
-        *soc=*)   case "$_ps" in *"$(printf '%s' "${_l#*soc=}" | tr 'a-z' 'A-Z')"*) : ;; *) _hit=0 ;; esac ;;
-        *cores=*) [ "$_pc" = "${_l#*cores=}" ] || _hit=0 ;;
-        *) _hit=0 ;;
-      esac
-    done
-    IFS=$_oifs
-    [ "$_hit" = 1 ] || continue
-    _n=$(printf '%s\n' "$_ml" | grep -c '^#match ')
-    if [ "$_n" -gt "$_bestn" ]; then
-      _best="$_f"
-      _bestn=$_n
-    fi
-  done
-  [ -n "$_best" ] || return 1
-  PRESET_FILE=$_best
-  return 0
+  [ -r "$ROOT/scripts/soc_preset.sh" ] || return 2
+  . "$ROOT/scripts/soc_preset.sh"
+  PRESET_SOC=$(soc_detect)
+  PRESET_FILE=$(soc_preset_file "$ROOT/adapt" "$PRESET_SOC" "${SF_TEST_CORES:-$(_cpu_count)}")
+  [ -n "$PRESET_FILE" ]
 }
 
 _preset_val() {
@@ -722,8 +676,9 @@ _preset_cap() {
 }
 
 preset_get() {
-  if ! _preset_match; then
-    printf 'none=1\nsoc=%s\n' "${PRESET_SOC:-未知}"
+  if _preset_match; then :; else
+    if [ "$?" -eq 2 ]; then printf 'unavailable=1\n';
+    else printf 'none=1\nsoc=%s\n' "${PRESET_SOC:-未知}"; fi
     return 0
   fi
   _title=$(sed -n 's/^# *//p' "$PRESET_FILE" | head -n 1)

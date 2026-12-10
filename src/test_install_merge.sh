@@ -36,13 +36,11 @@ if [ ! -s "$T/block.sh" ]; then
   echo "  FAIL 没能从 customize.sh 里抠出迁移段（起止的那两句被改过了？）"
   exit 1
 fi
-# _soc_norm 在 DATA= 之前定义，迁移段从 DATA= 开始抠；单独把它带进 case.sh，
-# 否则 _adapt_match 调用时会 “not found”，soc 条件静默失配。
-awk '/^_soc_norm\(\)/{f=1} f{print} f&&/^}/{exit}' "$MOD/customize.sh" > "$T/soc_norm.sh"
 # 后面每个场景都要重抠一次：DATA 换成场景自己的目录
 mk_case() {
   sed -e 's#^DATA=/data/adb/soc_freqcap$#DATA="$T/data"#' "$T/block.sh" > "$T/case.sh"
-  cat "$T/soc_norm.sh" "$T/case.sh" > "$T/case2.sh" && mv -f "$T/case2.sh" "$T/case.sh"
+  mkdir -p "$T/mod/scripts"
+  cp "$MOD/scripts/soc_preset.sh" "$T/mod/scripts/"
 }
 runcase() { ( cd "$T" && MODPATH="$T/mod" && . ./case.sh ) >/dev/null 2>&1; }
 
@@ -101,6 +99,15 @@ chk "$(sed -n 's/^GPU_PCT=//p' "$T/data/socfreq.conf")" 40 "升级保留用户 G
 chk "$(sed -n 's/^KERNEL_TUNE=//p' "$T/data/socfreq.conf")" 0 "升级不强开内核调优"
 chk "$(grep -c '^#' "$T/data/games.txt")" "$_c0" "合并没有往名单里追加任何注释行"
 
+echo '== 新适配首装：三簇必须都是省电档 =='
+rm -rf "$T/data" "$T/mod"; mkdir -p "$T/data" "$T/mod/adapt"
+cp "$MOD/socfreq.conf" "$T/mod/socfreq.conf"
+cp "$MOD/adapt/sm8450.conf" "$T/mod/adapt/"
+getprop() { if [ "$1" = ro.soc.model ]; then echo SM8450; fi; }
+mk_case; runcase
+unset -f getprop
+chk "$(sed -n 's/^CPU_PCT_MID=//p' "$T/data/socfreq.conf")" 71 "中簇采用本芯片省电档而非混用均衡"
+chk "$(sed -n 's/^GPU_PCT=//p' "$T/data/socfreq.conf")" 43 "GPU 同步采用本芯片省电档"
 if [ "${1:-}" = "--beta9" ]; then
   printf '\n装机/升级首轮检查：%d 项通过，%d 项失败\n' "$pass" "$fail"
   [ "$fail" -eq 0 ]
@@ -387,6 +394,12 @@ ad_fresh; ad_props OnePlus PJZ110 SM8750P
 printf '#match soc=SM8750\ncpu-dir /sys/x 100\n' > "$T/mod/adapt/p.conf"
 ad_exec
 chk "$(head -n 1 "$OV" 2>/dev/null)" "#from adapt/p.conf" "SM8750P 归一成 SM8750 后命中"
+
+ad_fresh; ad_props Xiaomi Fixture kalama
+cp "$MOD/adapt/sm8550.conf" "$T/mod/adapt/"
+ad_exec
+chk "$(head -n 1 "$T/data/adapt.conf" 2>/dev/null)" "#from adapt/sm8550.conf" "kalama 安装时读取包里现有的 8 Gen 2 预设"
+chk "$(_g "$T/data/socfreq.conf" GPU_PCT)" "44" "kalama 首装省电值使用原预设"
 
 # 5d) 同 SoC 不同核数：cores=7 的专用表要压过通用 SM8750 表
 ad_fresh; ad_props OPPO PKH110 SM8750

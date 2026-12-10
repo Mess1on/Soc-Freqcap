@@ -13,7 +13,9 @@ const hook = `window.testUI = {
   renderMisc, exportConf, openSheet, store, appData, appScene, renderApps, refreshApps,
   pickBulkMode, getSceneBusy() { return sceneBusy; },
   sceneOf, renderStrength, setAppTab(tab) { appTab = tab; },
-  applyStrength, flush, openCatEdit, importConf, catLine,
+  applyStrength, flush, openCatEdit, importConf, catLine, boostStatus,
+  saveSliders, stageSliders, stageCap, discardSliders, refreshPreset, bindEvents,
+  limiterStatus, renderCapStrategy,
   setApi(f) { api = f; }, setDemo() { DEMO = true; },
   setRender(f) { renderAll = f; },
   get uncertain() { return uncertain; }
@@ -83,6 +85,55 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
 const tests = [];
 function test(name, fn) { tests.push([name, fn]); }
 
+test('Game and sampler states distinguish actual handback, pause and missing samples', () => {
+  const {t} = context();
+  assert.match(t.stateInfo({state:'game',reason:'game',handoff_pending:'1'}).t, /正在交还/);
+  assert.match(t.stateInfo({state:'game',reason:'game',handoff_pending:'0'}).t, /已交还/);
+  assert.match(t.stateInfo({state:'game',reason:'game'}).t, /未确认/);
+  const c = {LIMITER:'1',LIMITER_SAMPLE:'3'};
+  for (const [why, label] of [['charging','充电时暂停'],['smart','智能模式下暂停'],['screen-off','熄屏时暂停'],
+    ['handback','系统接管期间暂停'],['dynamic','动态封顶运行中，辅助调速器暂停']])
+    assert.equal(t.limiterStatus({alive:'1',lmwhy:why,lmsrc:'off'},c),label);
+  assert.match(t.limiterStatus({alive:'1',lmwhy:'active',lmsrc:'no-data'},c), /未追加限频/);
+  assert.match(t.limiterStatus({alive:'1',lmwhy:'active',lmsrc:'perf-fallback'},c), /最忙单核/);
+});
+
+test('Fixed-cap page explains grey controls and offers a working strategy switch', async () => {
+  const {t,s} = context();
+  t.store.ready = true;
+  t.store.conf = {STRATEGY:'smart'};
+  t.setRender(() => {});
+  const writes = [];
+  t.setApi((cmd,...args) => { if (cmd === 'conf_set_many') writes.push(args); return Promise.resolve(''); });
+  const page = s.document.createElement('div');
+  t.renderCapStrategy(page);
+  function walk(n) { return [n].concat(n.children.flatMap(walk)); }
+  const btn = walk(page).find(n => n.textContent === '切换到固定封顶');
+  assert(btn);
+  await btn.onclick();
+  assert.deepEqual(writes,[['STRATEGY=cap']]);
+});
+
+test('GPU Boost reports the driver, absence, write failures and system handback separately', () => {
+  const {t} = context();
+  t.store.conf = {GPU_BOOST_OFF: '1', STRATEGY: 'cap'};
+  for (const [gbo, src, label] of [
+    ['active', 'ged', '已禁止（天玑）'], ['active', 'kgsl', '已禁止（高通）'],
+    ['active', undefined, '已禁止'], ['unsupported', 'none', '未找到支持的抬频开关'],
+    ['inaccessible', 'kgsl', '无法访问内核开关'], ['incompatible', 'ged', '内核开关格式不兼容'],
+    ['ineffective', 'ged', '开关写入未生效'], ['external', 'kgsl', '系统已改回，模块不再干预'],
+    ['paused', 'none', '已暂时交回系统'], ['restore-pending', 'none', '等待还原']
+  ]) {
+    t.store.status = {alive: '1', gbo, gbo_src: src};
+    assert.equal(t.boostStatus(), label);
+  }
+  t.store.status = {alive: '0', gbo: 'active', gbo_src: 'ged'};
+  assert.equal(t.boostStatus(), '守护未运行');
+  t.store.status.alive = '1';
+  t.store.conf.STRATEGY = 'smart';
+  assert.equal(t.boostStatus(), '仅固定封顶模式生效');
+});
+
 test('Native bridge returns each callback and removes it on timeout', async () => {
   const callbacks = [];
   const { t, s, timers } = context({ SOC_APP_NATIVE: { execAsync: (cmd, id) => callbacks.push(id) } });
@@ -103,6 +154,25 @@ test('Manager resolves only active modules, not pending update paths', async () 
     return { code: 0, stdout: cmd.includes('/ap/modules/') ? 'ver=2.5\n' : '' };
   } } });
   assert.equal(await t.findRoot(), '/data/adb/ap/modules/soc_freqcap');
+});
+
+test('Native dispatch uses the validated legacy API under a renamed active root', async () => {
+  const root = '/data/adb/ksu/modules/renamed';
+  const native = {moduleRoot: () => root, moduleApi: () => root + '/webroot/api.sh'};
+  const {t, s} = context({SOC_APP_NATIVE: native});
+  native.execAsync = (cmd, id) => {
+    assert(cmd.includes(`sh '${root}/webroot/api.sh' 'status'`));
+    s[`__sfcb_${id}`](JSON.stringify({code: 0, stdout: 'ver=2.5\n__SOCFREQ_RC__=0\n'}));
+  };
+  assert.equal((await t.api('status')).trim(), 'ver=2.5');
+});
+
+test('Failed preset query does not claim the SoC has no preset', async () => {
+  const {t} = context();
+  t.setApi(() => Promise.reject(new Error('timeout')));
+  assert.equal((await t.refreshPreset()).unavailable, '1');
+  t.setApi(() => Promise.resolve('none=1\nsoc=UNKNOWN'));
+  assert.equal((await t.refreshPreset()).none, '1');
 });
 
 test('Native and manager use the same installed package universe', async () => {
@@ -253,18 +323,59 @@ test('Non-preset strength persists with caps and survives refresh and a fresh pa
   t.store.ready = true;
   t.setApi(api);
   await t.refreshConf();
-  t.applyStrength(76);
-  assert.equal(s.__sfAction('refresh'), true); // still saving; not a new page
+  t.bindEvents();
+  const slider = get('strSlider');
+  slider.value = 76;
+  slider.listeners.input[0](); slider.listeners.change[0]();
+  assert.equal(s.__sfAction('refresh'), true);
+  await tick();
+  assert.equal(calls.length, 0);
+  assert.equal(slider.value, 76);
+  assert.equal(get('draftBar').hidden, false);
+  get('draftSave').listeners.click[0]();
   await tick();
   assert.equal(calls.length, 1);
   assert(calls[0].includes('PERF_STRENGTH=76'));
   assert(calls[0].some(x => x.startsWith('GPU_PCT=')));
   assert.equal(get('strSlider').value, 76);
+  assert.equal(get('draftBar').hidden, true);
   const next = context();
   next.t.setApi(api);
   await next.t.refreshConf();
   next.t.renderStrength();
   assert.equal(next.get('strSlider').value, 76);
+});
+
+test('Slide drafts are discardable and remain editable after a rejected or unconfirmed save', async () => {
+  const {t, get} = context();
+  t.store.ready = true;
+  let writes = 0, failure = 'E/RANGE';
+  t.setApi((cmd, ...args) => {
+    if (cmd === 'conf_set_many') {
+      writes++;
+      assert(args.includes('BATT_LOW=21'));
+      return Promise.reject(new Error(failure));
+    }
+    return Promise.resolve('STRATEGY=cap\nBATT_LOW=20\nGPU_PCT=36');
+  });
+  await t.refreshConf();
+  t.stageCap('GPU_PCT', 50, 36);
+  t.stageCap('GPU_PCT', 36, 36);
+  assert.equal(get('draftBar').hidden, true);
+  t.stageSliders({BATT_LOW: 21});
+  await t.saveSliders();
+  assert.equal(writes, 1);
+  assert.equal(get('draftBar').hidden, false);
+  assert.equal(get('draftSave').disabled, false);
+  failure = 'timeout';
+  await t.saveSliders();
+  assert.equal(get('draftSave').disabled, true);
+  await t.reconcileUncertain();
+  assert.equal(writes, 2);
+  assert.equal(get('draftBar').hidden, false);
+  t.discardSliders();
+  assert.equal(get('draftBar').hidden, true);
+  assert.equal(t.store.conf.BATT_LOW, '20');
 });
 
 test('Category save is a visible sheet action, written as one mutation and verified', async () => {

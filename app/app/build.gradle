@@ -36,8 +36,8 @@ android {
         minSdk 23
         targetSdk 34
         // App 版本；设备页另从已安装模块读取核心版本。
-        versionCode 25020
-        versionName 'V2.5'
+        versionCode 26001
+        versionName 'V2.6 Beta1'
     }
 
     sourceSets {
@@ -93,7 +93,7 @@ android {
 
 tasks.named('preBuild') { dependsOn syncWebUi }
 
-// 对外发布用的文件名：Soc智能限频_V2.5_Beta2.apk
+// 导出的 APK 文件名由 versionName 生成，例如 Soc智能限频_V2.6_Beta1.apk。
 // 桌面显示名不带版本（strings.xml 的 app_name），版本只体现在这里和「关于」页，
 // 免得桌面图标下面挂一长串版本号。
 def friendlyApk = "Soc智能限频_" + android.defaultConfig.versionName.replace(' ', '_') + ".apk"

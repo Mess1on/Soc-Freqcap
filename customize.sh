@@ -50,25 +50,9 @@ fi
 
 # 提示
 MODEL="$(getprop ro.product.model 2>/dev/null)"
-# 芯片代号统一转大写（原厂属性为小写），与机型名的显示风格一致。
-_soc_norm() {
-  _sv=$(printf '%s' "$1" | tr 'a-z' 'A-Z' | tr -d '\r')
-  _sv=${_sv%% *}
-  _sv=${_sv%%-*}
-  _sv=${_sv%%_*}
-  case "$_sv" in
-    PINEAPPLE|PINEAPPLEP) _sv=SM8650 ;;
-    SM8750P|SM8750S) _sv=SM8750 ;;
-    SM8850P|SM8850S) _sv=SM8850 ;;
-    SM8650P|SM8650S) _sv=SM8650 ;;
-    SM8550P|SM8550S) _sv=SM8550 ;;
-    SM8475P|SM8475S) _sv=SM8475 ;;
-  esac
-  printf '%s' "$_sv"
-}
-SOC="$(getprop ro.soc.model 2>/dev/null | tr 'a-z' 'A-Z')"
-[ -z "$SOC" ] && SOC="$(getprop ro.board.platform 2>/dev/null | tr 'a-z' 'A-Z')"
-SOC="$(_soc_norm "$SOC")"
+. "$MODPATH/scripts/soc_preset.sh"
+SOC="$(soc_detect)"
+SOC="${SOC:-$(getprop ro.board.platform 2>/dev/null)}"
 
 ui_print "━━━━━━━━━━━━━━━━━━━━"
 ui_print "  Soc智能限频"
@@ -185,43 +169,10 @@ _cpu_count() {
     ls -d /sys/devices/system/cpu/cpu[0-9]* 2>/dev/null | wc -l
 }
 
-# 匹配规则与节点适配表一致：文件里每条 #match 都命中才算命中，
 _adapt_match() {
-  ADAPT_FILE=
-  [ -d "$MODPATH/adapt" ] || return 0
-  _b=$(getprop ro.product.brand 2>/dev/null | tr 'a-z' 'A-Z')
-  _m=$(getprop ro.product.model 2>/dev/null | tr 'a-z' 'A-Z')
-  _s=$(getprop ro.soc.model 2>/dev/null | tr 'a-z' 'A-Z')
-  [ -z "$_s" ] && _s=$(getprop ro.board.platform 2>/dev/null | tr 'a-z' 'A-Z')
-  _s=$(_soc_norm "$_s")
-  _cores=${SF_TEST_CORES:-$(_cpu_count)}
-  _best=
-  _bestn=0
-  for _f in "$MODPATH"/adapt/*.conf; do
-    [ -f "$_f" ] || continue
-    _ml=$(grep '^#match ' "$_f" 2>/dev/null)
-    [ -n "$_ml" ] || continue
-    _hit=1
-    _oifs=$IFS; IFS='
-'
-    for _l in $_ml; do
-      case "$_l" in
-        *model=*) [ "$_m" = "$(printf '%s' "${_l#*model=}" | tr 'a-z' 'A-Z')" ] || _hit=0 ;;
-        *brand=*) [ "$_b" = "$(printf '%s' "${_l#*brand=}" | tr 'a-z' 'A-Z')" ] || _hit=0 ;;
-        *soc=*)   _e=$(_soc_norm "${_l#*soc=}"); case "$_s" in *"$_e"*) : ;; *) _hit=0 ;; esac ;;
-        *cores=*) [ "$_cores" = "${_l#*cores=}" ] || _hit=0 ;;
-        *) _hit=0 ;;
-      esac
-    done
-    IFS=$_oifs
-    [ "$_hit" = 1 ] || continue
-    _n=$(printf '%s\n' "$_ml" | grep -c '^#match ')
-    if [ "$_n" -gt "$_bestn" ]; then
-      _best="$_f"
-      _bestn=$_n
-    fi
-  done
-  ADAPT_FILE=$_best
+  . "$MODPATH/scripts/soc_preset.sh"
+  ADAPT_SOC=$(soc_detect)
+  ADAPT_FILE=$(soc_preset_file "$MODPATH/adapt" "$ADAPT_SOC" "${SF_TEST_CORES:-$(_cpu_count)}")
 }
 
 # 全新安装时把命中文件里的 default_* 套进用户配置。只认白名单键，
@@ -429,14 +380,7 @@ fi
 # 全新安装才应用已有 SoC 省电预设；升级保留用户的封顶与调优选择。
 _sav_from_adapt() {
   _big=45; _lit=51; _gpu=36
-  _f=""
-  _s=$(getprop ro.soc.model 2>/dev/null | tr 'a-z' 'A-Z')
-  [ -z "$_s" ] && _s=$(getprop ro.board.platform 2>/dev/null | tr 'a-z' 'A-Z')
-  for _a in "$MODPATH"/adapt/*.conf; do
-    [ -f "$_a" ] || continue
-    _m=$(sed -n 's/^#match soc=//p' "$_a" | head -1)
-    case " $_m " in *" $_s "*) _f="$_a"; break;; esac
-  done
+  _f="$ADAPT_FILE"
   [ -n "$_f" ] || return 0
   _v=$(sed -n 's/^preset_sav_big=//p' "$_f" | head -1)
   [ -n "$_v" ] && _big=$_v
@@ -444,7 +388,7 @@ _sav_from_adapt() {
   [ -n "$_v" ] && _lit=$_v
   _v=$(sed -n 's/^preset_sav_gpu=//p' "$_f" | head -1)
   [ -n "$_v" ] && _gpu=$_v
-  ui_print "  省电默认（$_s）：大核 ${_big}% / 小核 ${_lit}% / GPU ${_gpu}%"
+  ui_print "  省电默认（${ADAPT_SOC:-本机}）：大核 ${_big}% / 小核 ${_lit}% / GPU ${_gpu}%"
 }
 
 _install_soc_preset() {
@@ -452,6 +396,16 @@ _install_soc_preset() {
   [ -f "$_c" ] || return 0
   _big=45; _lit=51; _gpu=36
   _sav_from_adapt
+  # Use the same save mode across all available tiers, not a save/balanced mix.
+  for _tier in mid2 mid; do
+    [ -n "$ADAPT_FILE" ] || break
+    _v=$(sed -n "s/^preset_sav_${_tier}=//p" "$ADAPT_FILE" | head -1)
+    case "$_v" in ''|*[!0-9]*) continue ;; esac
+    [ "$_v" -ge 1 ] && [ "$_v" -le 100 ] || continue
+    _k="CPU_PCT_$(printf '%s' "$_tier" | tr 'a-z' 'A-Z')"
+    if grep -q "^$_k=" "$_c"; then sed -i "s|^$_k=.*|$_k=$_v|" "$_c"
+    else printf '%s=%s\n' "$_k" "$_v" >> "$_c"; fi
+  done
   for _kv in CPU_PCT_BIG=$_big CPU_PCT_LITTLE=$_lit GPU_PCT=$_gpu; do
     _k=${_kv%%=*}; _v=${_kv#*=}
     if grep -q "^$_k=" "$_c"; then

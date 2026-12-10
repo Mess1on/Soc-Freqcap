@@ -4688,15 +4688,15 @@ console.log('\n== restart 不吊住调用者 ==');
     const vc = (mp.match(/^versionCode=(\d+)$/m) || [])[1];
     ok(!!v && up.version === v.trim() && String(up.versionCode) === vc,
        'update.json 与 module.prop 的 version/versionCode 一致');
-    ok(/^updateJson=https:\/\//m.test(mp) &&
-       /^https:\/\//.test(up.zipUrl || '') && /^https:\/\//.test(up.changelog || ''),
-       'module.prop 带 updateJson，清单里有 zipUrl/changelog');
+    const localBeta = up.channel === 'local-beta';
+    ok(localBeta ? !/^updateJson=/m.test(mp) && up.zipUrl === null
+                 : /^updateJson=https:\/\//m.test(mp) && /^https:\/\//.test(up.zipUrl || '') && /^https:\/\//.test(up.changelog || ''),
+       '本地 Beta 不公布安装地址；正式版保留更新清单');
     const ch = fs.readFileSync(MOD0 + '/CHANGELOG.md', 'utf8');
     ok(new RegExp('^## ' + (up.version || '').replace(/\./g, '\\.'), 'm').test(ch),
-       'CHANGELOG 有当前版本的段落（管理器更新弹窗读它）');
-    /* 点更新必须失败：zipUrl 不能是 GitHub 直链；网盘地址要能在 changelog 里复制 */
-    ok(!/github\.com/i.test(up.zipUrl || '') && (ch || '').includes(up.zipUrl),
-       'zipUrl 指向网盘，且同一地址写在 CHANGELOG 顶部');
+       'CHANGELOG 有当前版本的段落');
+    if (!localBeta) ok(!/github\.com/i.test(up.zipUrl || '') && ch.includes(up.zipUrl),
+       '正式版 zipUrl 指向网盘，真实地址写在 CHANGELOG');
   }
 }
 

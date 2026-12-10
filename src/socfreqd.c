@@ -34,6 +34,9 @@ int sf_test_pool_str(const uint8_t *p, size_t n, uint32_t idx,
 #endif
 /* adapt.c：三个实时传感器（PSI / 温度 / 充电态）合成一个"封顶偏移"。 */
 #include "adapt.h"
+#include "daily_energy.h"
+#include <poll.h>
+#include <sys/inotify.h>
 
 #ifndef SF_MODDIR
 #define SF_MODDIR "/data/adb/modules/soc_freqcap"
@@ -43,7 +46,7 @@ int sf_test_pool_str(const uint8_t *p, size_t n, uint32_t idx,
 #define SF_DATADIR "/data/adb/soc_freqcap"
 #endif
 #ifndef SF_VERSION
-#define SF_VERSION "2.5"
+#define SF_VERSION "2.6 Beta1"
 #endif
 
 /* policy 的容器目录。里面只有 policyN/ 子目录，没有 cpuN/。 */
@@ -172,7 +175,7 @@ struct cfg {
   int min_window;
   int gpu_pct;         /* GPU 封顶百分比 */
   int gpu_min_lock;    /* 1 = 把 GPU 下限压回最低档（devfreq 一路，非关 boost） */
-  int gpu_boost_off;   /* 1 = 关掉 GPU boost 源（dcvs_boost / touch_wake / devfreq_boost） */
+  int gpu_boost_off;   /* 1 = 关闭已支持的 GPU 驱动抬频开关 */
   int bg_light;        /* 1 = 后台分组常驻轻压制（与动态封顶无关） */
   int screen_uncap;    /* 旧键：1 = 熄屏时解除限频；仅无 SCREEN_POLICY 时参与映射 */
   int screen_policy;   /* SCREEN_KEEP / SCREEN_UNCAP */
@@ -236,6 +239,10 @@ struct cfg {
   struct adapt_cfg ad;
 };
 
+static long g_release_window_until, g_relief_cooldown;
+static int g_energy_relief, g_cpu_weighted = -1;
+static const char *g_learning_note = "collecting";
+static struct energy_window g_energy_session;
 static struct cfg cfg;
 
 /* 压制风格：0=均衡 1=省电 2=轻量。
@@ -1021,6 +1028,10 @@ struct policy {
   long vendor_max;
   long cap;  /* 封顶值，已吸附到频点 */
   long cat_cap; /* 应用分类上限，0=未命中；只在写入时取更低值 */
+  long cap_raw, cap_yield_until, cap_check_at, cap_last_target;
+  long cap_snap_key[3], cap_snap_value[3];
+  long cap_cat_raw;
+  int cap_explicit;
   long pct;  /* 意图百分比（已含实时偏移前的策略目标） */
   int  tpct; /* 策略目标：cap 下 = CPU_PCT_*，smart 下 = 状态机给的值 */
 
@@ -1086,21 +1097,34 @@ static long cpu_cap_limit_raise(const struct policy *p, long current, long want)
   return want;
 }
 
+static int cpu_cap_sync(struct policy *p, const char *path, long current) {
+  int ours = p->max_owned > 0 || cap_record_find(path) != NULL;
+  p->last_got = current;
+  int rc = cap_observe_record(path, current);
+  if (rc != CAP_READY) return rc;
+  const struct cap_record *r = cap_record_find(path);
+  p->max_owned = r && r->wanted == current ? current : 0;
+  p->max_before = p->max_owned ? r->before : 0;
+  if (ours && !p->max_owned) p->cap_yield_until = mono_ms() + 15000;
+  return CAP_READY;
+}
+
 static int cpu_cap_write(struct policy *p, const char *path, long current, long want) {
+  if (current <= 0 || cpu_cap_sync(p, path, current) != CAP_READY || mono_ms() < p->cap_yield_until)
+    return -1;
   int owned = cpu_cap_owned(p, current);
-  if (!owned && cap_restore_pending(path)) return -1;
   want = cpu_cap_limit_raise(p, current, want);
-  if (current <= 0 || current == want || (!owned && current < want)) return 0;
-  if (cap_apply_tracked(path, owned ? p->max_before : current, current, want, 1)) return -1;
-  long got = read_num(path);
+  if (!cpu_floor_allows(path, want)) return -1;
+  if (current == want || (!owned && current < want)) return 0;
+  int rc = cap_apply_tracked(path, owned ? p->max_before : current, current, want, 1);
   p->last_cap = want;
-  p->last_got = got;
-  if (got != want) {
-    cpu_cap_observe(p, got);
+  long got = read_num(path);
+  if (rc == CAP_SETTLING) { p->last_got = got; return 2; }
+  if (cpu_cap_sync(p, path, got) != CAP_READY || rc != CAP_READY || got != want) {
+    p->cap_yield_until = mono_ms() + 15000;
     return -1;
   }
-  if (!cpu_cap_owned(p, current)) p->max_before = current;
-  p->max_owned = p->last_seen_max = got;
+  p->last_seen_max = got;
   return 1;
 }
 
@@ -1284,6 +1308,23 @@ static int freq_sane(const struct policy *p, long v) {
 static long cap_floor_apply(const struct policy *p, long cap) {
   long f = cap_floor_m_for(p);
   return (f > 0 && cap < f) ? f : cap;
+}
+
+/* Keep existing global presets on their nearest OPP. Hard opt-in targets
+ * use an OPP at or below the request (the hardware minimum is the boundary). */
+static long fixed_snap(struct policy *p, long raw, int kind) {
+  if (raw <= 0) return 0;
+  long want = raw < p->hw_min ? p->hw_min : raw;
+  if (p->cap_snap_key[kind] == want && p->cap_snap_value[kind] > 0) return p->cap_snap_value[kind];
+  int ok = 1;
+  long snapped = kind ? snap_freq_chk(p, want, &ok) : snap_freq_near(p, want);
+  if (want == p->hw_min && !ok) snapped = want, ok = 1;
+  if (!ok || !freq_sane(p, snapped)) return 0;
+  if (kind || snapped != want || want == p->hw_min || want == p->hw_max) {
+    p->cap_snap_key[kind] = want;
+    p->cap_snap_value[kind] = snapped;
+  }
+  return snapped;
 }
 
 /* 窗口守护：下限不能贴着封顶。
@@ -1636,6 +1677,9 @@ static struct {
   int   dmad[LRN_BUCKETS];     /* dt 平均绝对偏差 ×100 */
   int   dn[LRN_BUCKETS];       /* 样本数 */
   int   base_ma[LRN_BUCKETS];  /* 该桶会话均流基线（mA，-1 = 未建立） */
+  uint64_t profile;
+  unsigned generation;
+  int persisted;
 } g_lrn;
 
 /* 一个亮屏会话 */
@@ -1654,6 +1698,9 @@ static struct {
   int  expl_dir;
   int  expl_off;
   long start_sec;
+  long start_ms, last_ms;
+  int pressure_ticks;
+  char pkg[PKG_LEN];
 } g_ls;
 
 static int lrn_daypart(int hour) {
@@ -1725,6 +1772,40 @@ static int lrn_resolve(int bucket) {
   return -1;
 }
 
+static uint64_t lrn_profile(void) {
+  uint64_t h = energy_hash_word(UINT64_C(14695981039346656037), 2);
+  const int keys[] = {cfg.fsm_bounds, cfg.fsm_learn, cfg.fsm_learn_rate, cfg.fsm_temp_in,
+    cfg.fsm_temp_out, cfg.fsm_cpu_hi_in, cfg.fsm_cpu_hi_out, cfg.fsm_cpu_mod_in,
+    cfg.fsm_cpu_mod_out, cfg.fsm_psi_mod, cfg.fsm_psi_hi, cfg.fsm_gpu_hi_in,
+    cfg.fsm_gpu_hi_out, cfg.fsm_warmup_s, cfg.fsm_up_s, cfg.fsm_down_s, cfg.fsm_pair_s,
+    cfg.fsm_dwell_heavy_s, cfg.fsm_dwell_sustain_s, cfg.fsm_thermal_hold_s, cfg.app_profile,
+    cfg.fsm_joint, cfg.big_min, cfg.gpu_pct, cfg.app_switch_tier, cfg.camera_hold_pct,
+    cfg.auto_batt, cfg.ad.batt_low, cfg.ad.batt_crit, cfg.ad.th_high, cfg.ad.th_low, cfg.th_protect};
+  for (size_t i = 0; i < sizeof keys / sizeof *keys; i++) h = energy_hash_word(h, keys[i]);
+  for (int i = 0; i < 4; i++) h = energy_hash_word(h, cfg.pct[i]);
+  for (int i = 0; i < FSM_STATES; i++) {
+    h = energy_hash_word(h, cfg.fsm_cpu[i][0]);
+    h = energy_hash_word(h, cfg.fsm_cpu[i][1]);
+    h = energy_hash_word(h, cfg.fsm_gpu[i]);
+  }
+  return h;
+}
+
+static void lrn_save(void);
+static void lrn_profile_adopt(uint64_t next) {
+  if (g_lrn.profile == next) return;
+  for (int i = 0; i < LRN_BUCKETS; i++) {
+    g_lrn.alpha[i] = 500 + (g_lrn.alpha[i] - 500) / 2;
+    g_lrn.obs[i] /= 4;
+    g_lrn.dmean[i] = g_lrn.dmad[i] = g_lrn.dn[i] = 0;
+    g_lrn.base_ma[i] = -1;
+  }
+  g_lrn.profile = next;
+  if (g_lrn.generation < 1000000) g_lrn.generation++;
+  g_ls.active = 0;
+  g_learning_note = "profile-changed";
+}
+
 static void lrn_load(void) {
   if (g_lrn.loaded) return;
   g_lrn.loaded = 1;
@@ -1733,11 +1814,21 @@ static void lrn_load(void) {
     g_lrn.base_ma[i] = -1;
   }
   FILE *f = fopen(LRN_FILE, "r");
-  if (!f) return;
-  int b, a, o, n, m, md, base;
-  long last;
-  while (fscanf(f, "%d %d %d %ld %d %d %d %d", &b, &a, &o, &last, &m, &md, &n, &base) == 8) {
-    if (b < 0 || b >= LRN_BUCKETS) continue;
+  if (!f) { g_lrn.profile = lrn_profile(); return; }
+  char line[192];
+  while (fgets(line, sizeof line, f)) {
+    int b, a, o, n, m, md, base;
+    long last;
+    unsigned gen;
+    unsigned long long profile;
+    if (sscanf(line, "#profile %llx %u", &profile, &gen) == 2 && profile && gen <= 1000000) {
+      g_lrn.profile = (uint64_t)profile;
+      g_lrn.generation = gen;
+      continue;
+    }
+    if (sscanf(line, "%d %d %d %ld %d %d %d %d", &b, &a, &o, &last, &m, &md, &n, &base) != 8 ||
+        b < 0 || b >= LRN_BUCKETS || a < -2000 || a > 2000 || o < 0 || o > LRN_OBS_CAP ||
+        last < 0 || m < -100000 || m > 100000 || md < 0 || md > 100000 || n < 0 || n > 1000000) continue;
     g_lrn.alpha[b] = a;
     g_lrn.obs[b] = o;
     g_lrn.last[b] = last;
@@ -1747,15 +1838,24 @@ static void lrn_load(void) {
     g_lrn.base_ma[b] = base;
   }
   fclose(f);
+  lrn_profile_adopt(lrn_profile());
+  /* Loading for telemetry must never rewrite a user's training history.
+   * Only the explicit smart configuration/learning paths persist it. */
 }
 
 static void lrn_save(void) {
-  FILE *f = fopen(LRN_FILE, "w");
+  FILE *f = fopen(LRN_FILE ".tmp", "w");
+  g_lrn.persisted = -1;
   if (!f) return;
+  int ok = 1;
   for (int i = 0; i < LRN_BUCKETS; i++)
-    fprintf(f, "%d %d %d %ld %d %d %d %d\n", i, g_lrn.alpha[i], g_lrn.obs[i],
-            g_lrn.last[i], g_lrn.dmean[i], g_lrn.dmad[i], g_lrn.dn[i], g_lrn.base_ma[i]);
-  fclose(f);
+    if (fprintf(f, "%d %d %d %ld %d %d %d %d\n", i, g_lrn.alpha[i], g_lrn.obs[i],
+                g_lrn.last[i], g_lrn.dmean[i], g_lrn.dmad[i], g_lrn.dn[i], g_lrn.base_ma[i]) < 0) ok = 0;
+  if (fprintf(f, "#profile %llx %u\n", (unsigned long long)g_lrn.profile, g_lrn.generation) < 0) ok = 0;
+  if (fflush(f) || fsync(fileno(f))) ok = 0;
+  if (fclose(f)) ok = 0;
+  if (ok && !rename(LRN_FILE ".tmp", LRN_FILE)) g_lrn.persisted = 1;
+  else unlink(LRN_FILE ".tmp");
 }
 
 /* 低电策略：≤batt_low 生效，≥40% 或充电才解除。 */
@@ -2117,8 +2217,6 @@ static int lrn_alpha_now(int *out_raw, int *out_conf, int *out_bucket) {
 
   int a = 500 + ((raw - 500) * scale) / 1000;
 
-  /* 会话内探索扰动（只影响本会话） */
-  if (g_ls.active && g_ls.expl_off != 0 && bk == g_ls.bucket) a += g_ls.expl_off;
 
   struct adapt ad;
   adapt_snapshot(&ad);
@@ -2158,7 +2256,7 @@ static int lrn_alpha_now(int *out_raw, int *out_conf, int *out_bucket) {
     }
   }
   /* 充电感知（护温 / 满速充 / 去省电延迟） */
-  {
+  if (charging) {
     int cur = (int)batt_current_ma_now();
     a = charge_aware_alpha(a, charging, !g_screen_off,
                            batt_temp_dc(), batt_power_w(cur > 0 ? cur : 0),
@@ -2219,12 +2317,13 @@ static int lrn_dur_weight(long dur) {
   return 125;
 }
 
-/* 会话开始：记录起始桶/电量/温，按 ε-greedy 决定是否给本会话一个探索偏移 */
+/* A comparable foreground session, without current-driven random exploration. */
 static void lrn_sess_begin(void) {
   lrn_load();
   memset(&g_ls, 0, sizeof g_ls);
   g_ls.active = 1;
-  g_ls.start_sec = (long)time(NULL);
+  g_ls.start_ms = mono_ms();
+  snprintf(g_ls.pkg, sizeof g_ls.pkg, "%s", g_fg);
   struct adapt ad;
   adapt_snapshot(&ad);
   g_ls.batt_start = ad.capacity;
@@ -2235,22 +2334,14 @@ static void lrn_sess_begin(void) {
   localtime_r(&now, &tmv);
   g_ls.bucket = lrn_bucket(lrn_daypart(tmv.tm_hour),
                            tmv.tm_wday == 0 || tmv.tm_wday == 6);
-  g_ls.expl_dir = 0;
-  g_ls.expl_off = 0;
-  if (cfg.fsm_learn && lrn_conf(g_ls.bucket) >= LRN_CONF_LOW &&
-      (rand() % 100) < LRN_EXPLORE_PCT) {
-    int perf_safe = !ad.charging &&
-                    (ad.capacity < 0 || ad.capacity > LRN_LOWBAT_PCT) &&
-                    (g_ls.td_max < 0 || g_ls.td_max < LRN_WARM_TEMP);
-    int dir = (perf_safe && (rand() % 3 != 0)) ? -1 : 1;   /* 偏性能侧探索，安全时三分之二 */
-    g_ls.expl_dir = dir;
-    g_ls.expl_off = dir * LRN_EXPLORE_OFF;
-  }
+  g_learning_note = "collecting";
 }
 
 /* 每拍累计 */
-static void lrn_sess_tick(int td, int skin, int cur_ma, int heavy) {
+static void lrn_sess_tick(int td, int skin, int cur_ma, int heavy, int pressure, long now) {
   if (!g_ls.active) return;
+  g_ls.last_ms = now;
+  if (pressure) g_ls.pressure_ticks++;
   if (td > g_ls.td_max) g_ls.td_max = td;
   if (skin > g_ls.skin_max) g_ls.skin_max = skin;
   g_ls.ticks++;
@@ -2269,7 +2360,7 @@ static void lrn_sess_commit(void) {
   if (!cfg.fsm_learn) return;
 
   long now = (long)time(NULL);
-  long dur = now - g_ls.start_sec;
+  long dur = (g_ls.last_ms - g_ls.start_ms) / 1000;
   struct adapt ad;
   adapt_snapshot(&ad);
   int charging = ad.charging ? 1 : 0;
@@ -2277,12 +2368,13 @@ static void lrn_sess_commit(void) {
   g_ls.charged = charging;
 
   int trust;
-  if (dur < 60 || g_ls.ticks < 3 || charging)            trust = LRN_TW_DIRTY;
+  if (dur < 60 || g_ls.ticks < 8 || charging || g_ls.td_max < 0) trust = LRN_TW_DIRTY;
   else if (dp == 0 || dp == 5)                            trust = LRN_TW_NOISY;
   else if (g_ls.td_max >= 0 && g_ls.td_max < LRN_COOL_TEMP && g_ls.ticks >= 5)
                                                           trust = LRN_TW_CLEAN;
   else                                                    trust = LRN_TW_PARTIAL;
   if (trust == LRN_TW_DIRTY) {
+    g_learning_note = "insufficient";
     log("智能学习：会话脏（%lds / %d 拍 / 充电%d），不学", dur, g_ls.ticks, charging);
     return;
   }
@@ -2299,16 +2391,13 @@ static void lrn_sess_commit(void) {
   if (g_ls.batt_start >= 0 && ad.capacity >= 0 && g_ls.batt_start >= ad.capacity && dur > 0)
     drain_rate = (int)((long)(g_ls.batt_start - ad.capacity) * 3600 / dur);
   int avg_ma = g_ls.cur_n > 0 ? (int)(g_ls.cur_sum / g_ls.cur_n) : -1;
-  int drainy = (dur >= LRN_DRAIN_MIN) &&
-               ((drain_rate >= cfg.drain_high) || (avg_ma >= LRN_DRAIN_MA));
-  int heavy_pct = g_ls.ticks > 0 ? g_ls.heavy_ticks * 100 / g_ls.ticks : 0;
-  int sustained = heavy_pct >= 50;
-  int clean = (g_ls.td_max >= 0 && g_ls.td_max < LRN_COOL_TEMP && trust == LRN_TW_CLEAN);
+  int pressure_pct = g_ls.pressure_ticks * 100 / g_ls.ticks;
+  int clean = g_ls.td_max < LRN_COOL_TEMP && trust == LRN_TW_CLEAN;
 
   /* 皮肤温低于 40℃ 时热否决推力减半。 */
   int therm_w = (g_ls.skin_max > 0 && g_ls.skin_max < 40) ? 50 : 100;
-  int dt = fsm_learn_dt_w(g_ls.td_max, drainy, sustained ? 50 : 0,
-                          g_ls.thermal_hit, therm_w, clean);
+  int thermal = fsm_learn_dt_w(g_ls.td_max, 0, 0, g_ls.thermal_hit, therm_w, 0);
+  int dt = energy_learn_delta(thermal, pressure_pct, clean);
 
   /* 桶内一致性：dt 的 EWMA 均值与 MAD（×100，α=1/8） */
   {
@@ -2328,34 +2417,13 @@ static void lrn_sess_commit(void) {
   int lr = cfg.fsm_learn_rate;
   if (lr < 1) lr = 1;
   if (lr > 1000) lr = 1000;
-  int move = dt * lr / 1000;
-
-  /* 探索奖励：拿本会话均流与该桶基线比，省电侧真省到才奖，否则罚 */
-  int rew = 0;
-  if (!charging && trust >= LRN_TW_PARTIAL && avg_ma > 0) {
-    int base = g_lrn.base_ma[bk];
-    if (g_ls.expl_dir != 0 && base > 0) {
-      int thr = base / 20 > 30 ? base / 20 : 30;
-      int delta = avg_ma - base;
-      int thermal_bad = g_ls.thermal_hit || (g_ls.td_max >= LRN_HOT_TEMP);
-      if (g_ls.expl_dir > 0)
-        rew = (delta <= -thr && !thermal_bad) ? LRN_REWARD_STEP : -LRN_REWARD_STEP;
-      else
-        rew = (delta <= thr && !thermal_bad) ? -LRN_REWARD_STEP : LRN_REWARD_STEP;
-    }
-    g_lrn.base_ma[bk] = base > 0 ? (base * 3 + avg_ma) / 4 : avg_ma;
-  }
-
+  int move = dt * lr * trust / 100000;
   int before = g_lrn.alpha[bk];
-  g_lrn.alpha[bk] = before + move + rew;
+  g_lrn.alpha[bk] = clampi(before + move, -2000, 2000, 500);
   lrn_save();
-
-  log("智能学习：桶%d alpha %d→%d（dt=%d lr=%d 探索=%d 奖励=%d 均流=%dmA "
-      "峰温=%d 热否决=%d 掉电=%d%%/h obs=%d conf=%d）",
-      bk, before, g_lrn.alpha[bk], dt, lr, g_ls.expl_dir, rew, avg_ma,
-      g_ls.td_max, g_ls.thermal_hit ? 1 : 0, drain_rate, g_lrn.obs[bk], lrn_conf(bk));
-  g_ls.expl_dir = 0;
-  g_ls.expl_off = 0;
+  g_learning_note = g_lrn.persisted > 0 ? "saved" : "write-failed";
+  log("智能学习：桶%d alpha %d→%d（可信度 %d，压力 %d%%，峰温 %d℃，均流 %dmA，掉电 %d%%/h）",
+      bk, before, g_lrn.alpha[bk], lrn_conf(bk), pressure_pct, g_ls.td_max, avg_ma, drain_rate);
 }
 
 /* 智能模式六态频阶模型。
@@ -2625,6 +2693,9 @@ static int cpu_busy_pct_ex(int skip_cpu0) {
   }
   int sum[MAX_CORES] = {0}, cnt[MAX_CORES] = {0};
   int all_sum = 0, all_cnt = 0, peak = 0;
+  long long weight_sum = 0, load_sum = 0;
+  static long capacity[MAX_CORES];
+  int weights_complete = 1;
   /* CPU0 常年被系统/输入/WALT 占用，拿它判"簇忙不忙"会让静置永远进不了 */
   int skip0 = 0;
   if (skip_cpu0) {
@@ -2652,6 +2723,14 @@ static int cpu_busy_pct_ex(int skip_cpu0) {
     if (load > peak) peak = load;
     sum[pol] += load;
     all_sum += load;
+    if (!capacity[c]) {
+      char path[96];
+      snprintf(path, sizeof path, CPUBASE "/cpu%d/cpu_capacity", c);
+      long cap = read_num(path);
+      capacity[c] = cap > 0 && cap <= 8192 ? cap : -1;
+    }
+    if (capacity[c] > 0) { weight_sum += capacity[c]; load_sum += capacity[c] * load; }
+    else weights_complete = 0;
     all_cnt++;
     cnt[pol]++;
     g_cpu_prev_total[c] = total[c];
@@ -2660,6 +2739,7 @@ static int cpu_busy_pct_ex(int skip_cpu0) {
   g_cpu_prev_ms = now;
   g_core_peak = peak;
   g_cpu_overall = all_cnt ? all_sum / all_cnt : -1;
+  g_cpu_weighted = weights_complete && weight_sum > 0 ? (int)(load_sum / weight_sum) : -1;
   g_prime_busy = prime_cluster_busy(sum, cnt);
   return cluster_max_load(sum, cnt, MAX_CORES);
 }
@@ -3058,18 +3138,17 @@ static int smart_tick_ex(int busy, int gpu, int temp, int screen_on,
 }
 
 static int smart_tick(int app_switch, int game_hint) {
+  static long last_tick;
+  long now = mono_ms();
+  if (!app_switch && !g_smart_warmup && last_tick && now - last_tick < 1200 &&
+      !(g_energy_relief && now >= g_release_window_until)) return 0;
+  last_tick = now;
   g_smart_game_hint = game_hint ? 1 : 0;
-  g_fsm_cur_ma = (int)batt_current_ma_now();
-  {
-    struct adapt a;
-    adapt_snapshot(&a);
-    int chg = a.charging ? 1 : 0;
-    if (cfg.strategy == 1 && chg != g_fsm_chg && g_ls.active) {
-      lrn_sess_commit();      /* 插拔电是一个会话边界 */
-      lrn_sess_begin();
-    }
-    g_fsm_chg = chg;
-  }
+  struct adapt a;
+  adapt_snapshot(&a);
+  if (a.charging != g_fsm_chg) g_ls.active = 0;
+  g_fsm_chg = a.charging;
+  g_fsm_cur_ma = 0; /* discharge current is diagnostic; never veto CPU demand */
   if (g_smart_warmup) {
     app_switch = 1;
     g_smart_warmup = 0;
@@ -3084,12 +3163,10 @@ static int smart_tick(int app_switch, int game_hint) {
                          g_test_fg_not_game);
 #endif
   int busy = cpu_busy_pct();
-  int cpu = busy < 0 ? -1 : g_cpu_overall;
+  int cpu = busy < 0 ? -1 : energy_demand(g_cpu_overall, g_cpu_weighted, g_core_peak, -1);
   if (busy >= 0 && !preheat)
     g_prime_state = g_core_peak >= 85 ? -1 : smart_prime_state_step(g_prime_state, g_prime_busy);
   int below = busy >= 0 && g_core_peak < 70 && g_sm.fsm >= SMART_MODERATE ? clusters_below_half() : 0;
-  struct adapt a;
-  adapt_snapshot(&a);
   int junction = a.temp_m > 0 ? a.temp_m / 1000 : -1;
   g_fsm_skin = skin_temp_c();
   int temp = smart_thermal_c(junction, g_fsm_skin);
@@ -3098,13 +3175,27 @@ static int smart_tick(int app_switch, int game_hint) {
   g_fsm_psi = psi_cpu_pct();
   g_fsm_adpf = cfg.fsm_adpf_hi > 0 || cfg.fsm_joint ? adpf_headroom() : -1;
   night_tick(!g_screen_off, (long)time(NULL));
-  if (!g_screen_off) {
-    if (!g_ls.active) lrn_sess_begin();
-    int td = temp;
-    lrn_sess_tick(td, g_fsm_skin, g_fsm_cur_ma, g_sm.fsm >= SMART_HEAVY);
-  }
   int changed = smart_tick_ex(cpu, g_fsm_gpu, temp, !g_screen_off,
                               app_switch, below, g_cat_idx >= 0);
+  int pressure = cpu >= 0 && (g_core_peak >= 90 ||
+      (cfg.fsm_psi_mod > 0 && g_fsm_psi >= cfg.fsm_psi_mod && g_core_peak >= 65));
+  int hot = temp < 0 || temp >= (cfg.fsm_temp_in > 0 ? cfg.fsm_temp_in : 54) ||
+            g_fsm_adpf >= 85 || (cfg.ad.th_high > 0 && a.temp_m >= cfg.ad.th_high * 1000);
+  int low = a.capacity < 0 || (cfg.auto_batt && a.capacity <= cfg.ad.batt_low);
+  if ((preheat || pressure) && g_fg[0] && !hot && !low && !a.charging && now >= g_relief_cooldown) {
+    g_release_window_until = now + SF_INTERACTIVE_MS;
+    g_relief_cooldown = now + 5000;
+  }
+  int relief = energy_allow_relief(now < g_release_window_until, 1, !g_screen_off,
+                                  a.charging, hot, low, pressure || (preheat && cpu >= 0));
+  changed |= relief != g_energy_relief;
+  g_energy_relief = relief;
+  if (cfg.fsm_learn && !g_screen_off && !a.charging && cpu >= 0 && temp >= 0 && g_fg[0]) {
+    if (g_ls.active && energy_sample_gap(g_ls.last_ms, now)) g_ls.active = 0;
+    if (g_ls.active && strcmp(g_ls.pkg, g_fg)) lrn_sess_commit();
+    if (!g_ls.active) lrn_sess_begin();
+    lrn_sess_tick(temp, g_fsm_skin, 0, g_sm.fsm >= SMART_HEAVY, pressure, now);
+  } else g_ls.active = 0;
   return changed || old_prime != g_prime_state;
 }
 
@@ -3155,8 +3246,12 @@ static void assign_pct(struct policy *p, int n) {
     p[i].tpct = pct;
     /* big_min 的目标就是最低频：充电地板、PSI 借档都不许把它抬起来 */
     int eff = big_min_hit ? 1 : eff_pct(pct, 0);
+    int user_eff = cfg.strategy == 1 ? eff_pct(cfg.pct[tierkey], 0) : eff;
+    if (cfg.strategy == 1 && !big_min_hit && eff > user_eff) eff = user_eff;
     p[i].pct = eff;
     p[i].tier = tierkey;
+    p[i].cap_explicit = big_min_hit;
+    p[i].cap_raw = cap_from_pct(&p[i], eff);
     long vendor = p[i].vendor_max;
     p[i].fsm_min_hz = 0;
     if (cfg.strategy == 1 && cfg.fsm_bounds && !big_min_hit) {
@@ -3169,6 +3264,9 @@ static void assign_pct(struct policy *p, int n) {
          模型只在"不越过用户设定"的前提下决定状态给多少。 */
       long user_ceil = cap_from_pct(&p[i], eff_pct(cfg.pct[tierkey], 0));
       if (mx > user_ceil) mx = user_ceil;
+      if (g_energy_relief && !g_screen_off && st != SMART_SUSTAINED && p[i].be == CAP_BE_SYSFS)
+        mx = energy_relief_target(mx, user_ceil, 1);
+      p[i].cap_raw = mx;
       int ok_snap = 0;
       long snapped = snap_freq_near(&p[i], mx);
       ok_snap = (snapped > 0);
@@ -3183,7 +3281,11 @@ static void assign_pct(struct policy *p, int n) {
       p[i].pct = eff;
     } else {
       int ok_snap2 = 0;
-      long snapped2 = snap_freq_near(&p[i], cap_from_pct(&p[i], eff));
+      long snapped2 = cfg.strategy == 1 ? snap_freq_near(&p[i], p[i].cap_raw)
+                                          : fixed_snap(&p[i], p[i].cap_raw, 0);
+      if (cfg.strategy == 1 && !big_min_hit && g_energy_relief && !g_screen_off &&
+          g_sm.fsm != SMART_SUSTAINED && p[i].be == CAP_BE_SYSFS)
+        snapped2 = energy_relief_target(snapped2, snap_freq_near(&p[i], cap_from_pct(&p[i], user_eff)), 1);
       ok_snap2 = (snapped2 > 0);
       if (ok_snap2) p[i].cap = cap_floor_apply(&p[i], snapped2);
       else if (p[i].cap <= 0) p[i].cap = cap_floor_apply(&p[i], p[i].hw_min);
@@ -3192,6 +3294,7 @@ static void assign_pct(struct policy *p, int n) {
        写下去必被内核/平台拒（日志里"目标 46080 低于内核下限 768000"就是它） */
     if (big_min_hit && p[i].hw_min > 0) {
       p[i].cap = p[i].hw_min;
+      p[i].cap_raw = p[i].hw_min;
       pct = p[i].hw_max > 0 ? (int)(p[i].hw_min * 100 / p[i].hw_max) : 1;
       if (pct < 1) pct = 1;
       p[i].tpct = pct;
@@ -3244,7 +3347,8 @@ struct gpu {
   int min_is_mhz;
   char pwr_node[256];
   long normal, max_hz, min_hz;
-  long active;            /* 本轮真正要压到的频点；实时偏移会改它 */
+  long active, requested, snapped, yield_until, check_at;
+  int backend;            /* 0: undecided, 1: max node, 2: pwrlevel, 3: MTK row */
   struct { long before, written; int owned; } max_owner, pwr_owner;
   long tbl[MAX_NODE];     /* 降序频点表，吸附和 pwrlevel 都用同一份 */
   int ntbl;
@@ -3256,6 +3360,8 @@ struct gpu {
   int mtk_orig_ceiling, mtk_orig_floor;
   int mtk_dirty;
   int mtk_written_ceiling, mtk_written_floor;
+  int mtk_previous_ceiling, mtk_previous_floor;
+  long mtk_settle_until;
   /* 老 MTK：GED custom_upbound_gpu_freq 写 OPP index，不是频率 */
   int ged;
   int opidx[MAX_NODE];
@@ -3410,28 +3516,26 @@ static int mtk_write_row(int id, int ceil, int floor) {
   return write_text(MTK_LIMIT, cmd);
 }
 
-static int mtk_save_snapshot(int ceiling, int floor, int before_ceiling, int before_floor) {
-  char b[160];
+static int mtk_save_snapshot(int ceiling, int floor, int before_ceiling, int before_floor, long settle) {
+  char b[224];
   snprintf(b, sizeof b, "id=%d\nceil=%d\nfloor=%d\nowned_ceil=%d\nowned_floor=%d\n",
            g_gpu.mtk_layer, g_gpu.mtk_orig_ceiling, g_gpu.mtk_orig_floor, ceiling, floor);
   int n = (int)strlen(b);
-  snprintf(b + n, sizeof b - (size_t)n, "prev_ceil=%d\nprev_floor=%d\n", before_ceiling, before_floor);
+  snprintf(b + n, sizeof b - (size_t)n, "prev_ceil=%d\nprev_floor=%d\nsettle=%ld\n", before_ceiling, before_floor, settle);
   const char *tmp = MTK_GPU_SNAP ".tmp";
   if (write_text_file(tmp, b) || rename(tmp, MTK_GPU_SNAP)) { unlink(tmp); return -1; }
   return 0;
 }
 
 /* 正常退出/交权：把这一层写回原来的 ceiling/floor，删快照。 */
+static void mtk_restore_snapshot(void);
 static void mtk_restore_row(void) {
-  if (!g_gpu.mtk || !g_gpu.mtk_dirty) return;
-  int c, f;
-  if (!mtk_read_row(g_gpu.mtk_layer, &c, &f)) return;
-  if (c == g_gpu.mtk_written_ceiling && f == g_gpu.mtk_written_floor &&
-      (mtk_write_row(g_gpu.mtk_layer, g_gpu.mtk_orig_ceiling, g_gpu.mtk_orig_floor) ||
-       !mtk_read_row(g_gpu.mtk_layer, &c, &f) || c != g_gpu.mtk_orig_ceiling ||
-       f != g_gpu.mtk_orig_floor)) return;
-  unlink(MTK_GPU_SNAP);
-  g_gpu.mtk_dirty = 0;
+  if (!g_gpu.mtk) return;
+  mtk_restore_snapshot();
+  if (access(MTK_GPU_SNAP, F_OK)) {
+    g_gpu.mtk_dirty = 0;
+    g_gpu.mtk_settle_until = 0;
+  }
 }
 
 /* 启动时发现上次没走正常退出：先把 limit_table 还原，再重新探测。 */
@@ -3439,12 +3543,15 @@ static void mtk_restore_snapshot(void) {
   char b[256];
   if (read_file(MTK_GPU_SNAP, b, sizeof b)) return;
   int id, c, f, last_c, last_f, prev_c, prev_f;
-  int fields = sscanf(b, "id=%d\nceil=%d\nfloor=%d\nowned_ceil=%d\nowned_floor=%d\nprev_ceil=%d\nprev_floor=%d",
-                      &id, &c, &f, &last_c, &last_f, &prev_c, &prev_f);
-  if (fields != 3 && fields != 7) return;
-  if (fields == 7) {
+  long settle = 0;
+  int fields = sscanf(b, "id=%d\nceil=%d\nfloor=%d\nowned_ceil=%d\nowned_floor=%d\nprev_ceil=%d\nprev_floor=%d\nsettle=%ld",
+                      &id, &c, &f, &last_c, &last_f, &prev_c, &prev_f, &settle);
+  if (fields != 3 && fields != 7 && fields != 8) return;
+  if (fields >= 7) {
     int now_c, now_f;
     if (!mtk_read_row(id, &now_c, &now_f)) return;
+    if ((now_c != last_c || now_f != last_f) && now_c == prev_c && now_f == prev_f &&
+        cap_in_window(settle)) return;
     if ((now_c != last_c || now_f != last_f) && (now_c != prev_c || now_f != prev_f)) {
       unlink(MTK_GPU_SNAP);
       return;
@@ -3654,44 +3761,75 @@ static long gpu_ged_freq_of(int idx) {
 static int gpu_cap_node(const char *path, long want, int index,
                         typeof(g_gpu.max_owner) *owner) {
   long cur = read_num(path);
-  if (cur < 0 || want < 0) return -1;
-  if (owner->owned && cur != owner->written) owner->owned = 0;
-  if (owner->owned) {
-    long base = owner->before;
-    if (index ? want < base : base > 0 && want > base) want = base;
-  }
-  if (cur == want || (!owner->owned && (index ? cur > want : cur > 0 && cur < want))) return 0;
-  if (!owner->owned && cap_restore_pending(path)) return -1;
-  if (cap_apply_tracked(path, owner->owned ? owner->before : cur, cur, want, 0)) return -1;
-  long got = read_num(path);
-  if (got != want) {
-    if (got != owner->written) owner->owned = 0;
-    return -1;
-  }
-  if (!owner->owned) owner->before = cur;
-  owner->written = want;
-  owner->owned = 1;
-  return 1;
+  int had = cap_record_find(path) != NULL;
+  if (want < 0 || cur < 0) return had ? CAP_SETTLING : CAP_REJECTED;
+  int rc = cap_observe_record(path, cur);
+  if (rc != CAP_READY) return rc;
+  const struct cap_record *r = cap_record_find(path);
+  if ((had || owner->owned) && !r) g_gpu.yield_until = mono_ms() + 15000;
+  owner->owned = r != NULL;
+  owner->before = r ? r->before : cur;
+  owner->written = cur;
+  if (r && (index ? want < r->before : r->before > 0 && want > r->before)) want = r->before;
+  if (cur == want || (!r && (index ? cur > want : cur > 0 && cur < want)) ||
+      mono_ms() < g_gpu.yield_until) return CAP_READY;
+  rc = cap_apply_tracked(path, owner->before, cur, want, 0);
+  if (rc == CAP_READY) {
+    owner->owned = cap_record_find(path) != NULL;
+    owner->written = want;
+  } else if (rc == CAP_ERROR) g_gpu.yield_until = mono_ms() + 15000;
+  return rc;
 }
 
-static void gpu_release_node(const char *path, typeof(g_gpu.max_owner) *owner) {
-  if (!path[0] || cap_restore_pending(path)) return;
-  if (!owner->owned) return;
-  long cur = read_num(path);
-  if (cur < 0) return;
-  if (cur != owner->written || (!write_num(path, owner->before) && read_num(path) == owner->before))
+static int gpu_release_node(const char *path, typeof(g_gpu.max_owner) *owner) {
+  if (!path[0]) return 0;
+  if (cap_record_find(path)) {
+    if (cap_restore_pending(path)) return 1;
     owner->owned = 0;
+    return 0;
+  }
+  if (!owner->owned) return 0;
+  long cur = read_num(path);
+  if (cur < 0) return 1;
+  if (cur != owner->written ||
+      (read_num(path) == cur && !write_num(path, owner->before) && read_num(path) == owner->before))
+    owner->owned = 0;
+  return owner->owned;
 }
 
 static void write_gpu(long want_hz) {
   if (g_gpu.mtk) {
+    g_gpu.backend = 3;
     int idx = gpu_pwr_for(want_hz), cur, fl;
-    if (idx < 0 || !mtk_read_row(g_gpu.mtk_layer, &cur, &fl)) return;
-    if (g_gpu.mtk_dirty && (cur != g_gpu.mtk_written_ceiling || fl != g_gpu.mtk_written_floor)) {
-      g_gpu.mtk_dirty = 0;
-      unlink(MTK_GPU_SNAP);
+    if (idx < 0) return;
+    if (!g_gpu.mtk_dirty && access(MTK_GPU_SNAP, F_OK) == 0) {
+      mtk_restore_snapshot();
+      if (access(MTK_GPU_SNAP, F_OK) == 0) return;
     }
-    if (!g_gpu.mtk_dirty && cur > idx) return;
+    if (!mtk_read_row(g_gpu.mtk_layer, &cur, &fl)) return;
+    if (g_gpu.mtk_dirty) {
+      if (cur == g_gpu.mtk_written_ceiling && fl == g_gpu.mtk_written_floor) {
+        if (g_gpu.mtk_settle_until && mtk_save_snapshot(cur, fl, cur, fl, 0)) return;
+        g_gpu.mtk_settle_until = 0;
+      } else if (g_gpu.mtk_settle_until && cur == g_gpu.mtk_previous_ceiling && fl == g_gpu.mtk_previous_floor) {
+        if (cap_in_window(g_gpu.mtk_settle_until)) return;
+        if (mtk_save_snapshot(cur, fl, cur, fl, 0)) return;
+        g_gpu.mtk_written_ceiling = cur;
+        g_gpu.mtk_written_floor = fl;
+        g_gpu.mtk_settle_until = 0;
+        if (cur == g_gpu.mtk_orig_ceiling && fl == g_gpu.mtk_orig_floor) {
+          if (unlink(MTK_GPU_SNAP)) return;
+          g_gpu.mtk_dirty = 0;
+        }
+        g_gpu.yield_until = mono_ms() + 15000;
+      } else {
+        if (unlink(MTK_GPU_SNAP)) return;
+        g_gpu.mtk_dirty = 0;
+        g_gpu.mtk_settle_until = 0;
+        g_gpu.yield_until = mono_ms() + 15000;
+      }
+    }
+    if (mono_ms() < g_gpu.yield_until || (!g_gpu.mtk_dirty && cur > idx)) return;
     if (g_gpu.mtk_dirty && idx < g_gpu.mtk_orig_ceiling) idx = g_gpu.mtk_orig_ceiling;
     int want_floor = cfg.gpu_min_lock ? g_gpu.ntbl - 1 :
                      (g_gpu.mtk_dirty ? g_gpu.mtk_orig_floor : fl);
@@ -3700,29 +3838,35 @@ static void write_gpu(long want_hz) {
       g_gpu.mtk_orig_ceiling = cur;
       g_gpu.mtk_orig_floor = fl;
     }
-    if (mtk_save_snapshot(idx, want_floor, cur, fl)) return;
-    int got, floor;
-    if (mtk_write_row(g_gpu.mtk_layer, idx, want_floor) ||
-        !mtk_read_row(g_gpu.mtk_layer, &got, &floor)) return;
-    if (got == idx && floor == want_floor) {
-      g_gpu.mtk_written_ceiling = got;
-      g_gpu.mtk_written_floor = floor;
-      g_gpu.mtk_dirty = 1;
-    } else if (got != cur || floor != fl) {
-      g_gpu.mtk_dirty = 0;
-      unlink(MTK_GPU_SNAP);
-    }
+    long settle = mono_ms() + CAP_SETTLE_MS;
+    if (mtk_save_snapshot(idx, want_floor, cur, fl, settle)) return;
+    g_gpu.mtk_dirty = 1;
+    g_gpu.mtk_settle_until = settle;
+    g_gpu.mtk_previous_ceiling = cur;
+    g_gpu.mtk_previous_floor = fl;
+    g_gpu.mtk_written_ceiling = idx;
+    g_gpu.mtk_written_floor = want_floor;
+    int got, got_floor;
+    if (!mtk_read_row(g_gpu.mtk_layer, &got, &got_floor) || got != cur || got_floor != fl) return;
+    if (mtk_write_row(g_gpu.mtk_layer, idx, want_floor)) g_gpu.yield_until = mono_ms() + 15000;
+    if (mtk_read_row(g_gpu.mtk_layer, &got, &got_floor) && got == idx && got_floor == want_floor &&
+        !mtk_save_snapshot(idx, want_floor, idx, want_floor, 0)) g_gpu.mtk_settle_until = 0;
     return;
   }
-  if (g_gpu.max_node[0]) {
+  if (g_gpu.backend != 2 && g_gpu.max_node[0]) {
     long val = g_gpu.ged ? gpu_ged_idx_for(want_hz)
                : g_gpu.max_is_mhz ? want_hz / 1000000 : want_hz;
-    if (gpu_cap_node(g_gpu.max_node, val, g_gpu.ged, &g_gpu.max_owner) >= 0) {
-      gpu_release_node(g_gpu.pwr_node, &g_gpu.pwr_owner);
+    int rc = gpu_cap_node(g_gpu.max_node, val, g_gpu.ged, &g_gpu.max_owner);
+    if (rc != CAP_REJECTED || g_gpu.backend == 1 || !g_gpu.pwr_node[0]) {
+      g_gpu.backend = 1;
       return;
     }
+    if (gpu_release_node(g_gpu.max_node, &g_gpu.max_owner)) return;
   }
-  if (g_gpu.pwr_node[0]) gpu_cap_node(g_gpu.pwr_node, gpu_pwr_for(want_hz), 1, &g_gpu.pwr_owner);
+  if (g_gpu.pwr_node[0]) {
+    g_gpu.backend = 2;
+    gpu_cap_node(g_gpu.pwr_node, gpu_pwr_for(want_hz), 1, &g_gpu.pwr_owner);
+  }
 }
 
 static void gpu_handoff(void) {
@@ -3730,6 +3874,9 @@ static void gpu_handoff(void) {
   gpu_release_node(g_gpu.max_node, &g_gpu.max_owner);
   gpu_release_node(g_gpu.pwr_node, &g_gpu.pwr_owner);
   g_gpu.active = 0;
+  g_gpu.requested = g_gpu.snapped = g_gpu.check_at = 0;
+  if (!g_gpu.max_owner.owned && !g_gpu.pwr_owner.owned && !g_gpu.mtk_dirty &&
+      !cap_record_find(g_gpu.max_node) && !cap_record_find(g_gpu.pwr_node)) g_gpu.backend = 0;
 }
 
 /* 把 GPU 下限钉回最低档，压回被 boost/触摸抬高的地板。 */
@@ -3746,7 +3893,8 @@ static void gpu_min_to_floor(void) {
   if (cur <= 0) return;                 /* 读不到就别写，免得把下限写成 0 */
   if (cur <= g_gpu.min_hz) return;      /* 已经在下限：这一拍什么都不做 */
   long val = g_gpu.min_is_mhz ? g_gpu.min_hz / 1000000 : g_gpu.min_hz;
-  if (write_journaled(NODES_JOURNAL, g_gpu.min_node, val)) return;
+  long raw = read_num(g_gpu.min_node);
+  if (raw <= 0 || floor_apply_tracked(g_gpu.min_node, raw, val)) return;
   g_gmin_writes++;
   long got = read_num(g_gpu.min_node);
   if (got > 0 && g_gpu.min_is_mhz) got *= 1000000;
@@ -3762,72 +3910,160 @@ static void gpu_min_to_floor(void) {
 
 /* GPU Boost 源                                                       */
 
-/* Boost cancellation is separate from the frequency cap, floor and governor. */
-#define MTK_BOOST_NODE "/sys/kernel/ged/hal/custom_boost_gpu_freq"
+/* Only driver switches, never an OPP, a governor or a wake trigger. */
+#ifdef SF_TEST
+static const char *sf_boost_kgsl, *sf_boost_ged, *sf_boost_legacy, *sf_boost_snap;
+#define MTK_BOOST_NODE sf_boost_ged
+#define KGSL_BOOST_NODE sf_boost_kgsl
+#define LEGACY_GED_FLOOR sf_boost_legacy
+#define GPU_BOOST_SNAP sf_boost_snap
+#else
+#define MTK_BOOST_NODE "/sys/module/ged/parameters/boost_gpu_enable"
 #define KGSL_BOOST_NODE "/sys/class/kgsl/kgsl-3d0/dcvs_boost"
-#define MTK_OPP_V1     "/proc/gpufreq/gpufreq_opp_dump"
-static const char *g_boost_path;
-static const char *g_boost_status = "off";
-static long g_boost_before, g_boost_written, g_boost_retry;
-static int g_boost_owned;
+#define LEGACY_GED_FLOOR "/sys/kernel/ged/hal/custom_boost_gpu_freq"
 #define GPU_BOOST_SNAP TMP_RUN "/gpu_boost.saved"
+#endif
+static const char *g_boost_path;
+static const char *g_boost_source = "none";
+static const char *g_boost_status = "off";
+static long g_boost_retry;
+static int g_boost_owned, g_boost_yielded;
 
-static int boost_snapshot(const char *p, long before, long disable, long alternate) {
-  char text[256];
-  snprintf(text, sizeof text, "%s %ld %ld %ld\n", p, before, disable, alternate);
-  if (!write_text_file(GPU_BOOST_SNAP ".tmp", text) &&
-      !rename(GPU_BOOST_SNAP ".tmp", GPU_BOOST_SNAP)) return 0;
-  unlink(GPU_BOOST_SNAP ".tmp");
+/* Unlike read_num(), do not accept a numeric prefix of an unknown format. */
+static int boost_read_value(const char *path, long *val) {
+  char buf[64], *end;
+  if (read_file(path, buf, sizeof buf)) return -1;
+  errno = 0;
+  *val = strtol(buf, &end, 10);
+  return errno || end == buf || *end || *val < 0 ? 1 : 0;
+}
+
+static int boost_snapshot(const char *p) {
+  char text[256], tmp[256];
+  if (snprintf(text, sizeof text, "%s 1 0 0\n", p) >= (int)sizeof text ||
+      snprintf(tmp, sizeof tmp, "%s.tmp", GPU_BOOST_SNAP) >= (int)sizeof tmp) return -1;
+  if (!write_text_file(tmp, text) && !rename(tmp, GPU_BOOST_SNAP)) return 0;
+  unlink(tmp);
   return -1;
 }
 
-static void boost_restore_snapshot(void) {
-  char text[256], path[128];
-  long before, disable, alternate;
-  if (read_file(GPU_BOOST_SNAP, text, sizeof text)) return;
-  if (sscanf(text, "%127s %ld %ld %ld", path, &before, &disable, &alternate) != 4 || before < 0 ||
-      (strcmp(path, MTK_BOOST_NODE) && strcmp(path, KGSL_BOOST_NODE))) return;
-  long cur = read_num(path);
-  if (cur < 0) return;
-  if (cur != before && (cur == disable || cur == alternate) &&
-      (write_num(path, before) || read_num(path) != before)) return;
-  unlink(GPU_BOOST_SNAP);
+/* Retain an unreadable/unrestored record. A different value belongs to the system. */
+static int boost_restore_record(const char *path, long before, long written, long alternate) {
+  long cur;
+  int rc = boost_read_value(path, &cur);
+  if (rc < 0) return -1;
+  if (!rc && cur != before && (cur == written || cur == alternate) &&
+      (write_num(path, before) || boost_read_value(path, &cur) || cur != before)) return -1;
+  return 0;
 }
 
-/* 天玑的 boost 节点要的是 OPP 索引，而索引排序各内核不一定一致 */
-static int mtk_opp_lowest_index_text(const char *text) {
-  if (!text) return -1;
-  char *copy = strdup(text);
-  if (!copy) return -1;
-  int best_idx = -1;
-  long best_hz = 0;
-  char *save = NULL;
-  for (char *line = strtok_r(copy, "\n", &save); line;
-       line = strtok_r(NULL, "\n", &save)) {
-    char *lb = strchr(line, '[');
-    if (!lb) continue;
-    char *end = NULL;
-    long idx = strtol(lb + 1, &end, 10);
-    if (end == lb + 1 || *end != ']' || idx < 0 || idx > 255) continue;
-    char *f = strstr(line, "freq");        /* v2 是 freq:，v1 是 freq = */
-    if (!f) continue;
-    f += 4;
-    while (*f == ':' || *f == '=' || *f == ' ' || *f == '\t') f++;
-    if (!isdigit((unsigned char)*f)) continue;
-    long v = strtol(f, NULL, 10);
-    if (v <= 0) continue;
-    if (v < 10000000L) v *= 1000;          /* kHz -> Hz */
-    if (best_idx < 0 || v < best_hz) { best_hz = v; best_idx = (int)idx; }
+static int boost_restore_snapshot(void) {
+  struct stat st;
+  if (stat(GPU_BOOST_SNAP, &st)) return errno == ENOENT ? 0 : -1;
+  char text[256], path[128], extra;
+  long before, written, alternate;
+  if (read_file(GPU_BOOST_SNAP, text, sizeof text)) return -1;
+  if (sscanf(text, "%127s %ld %ld %ld %c", path, &before, &written, &alternate, &extra) != 4)
+    return -1;
+  if (!strcmp(path, LEGACY_GED_FLOOR)) {
+    /* Upgrade only: 99 was possibly clamped to the recorded lowest OPP. */
+    if (before < 0 || before > 255 || written != 99 || alternate < -1 || alternate > 255) return -1;
+  } else if ((strcmp(path, MTK_BOOST_NODE) && strcmp(path, KGSL_BOOST_NODE)) ||
+             before != 1 || written != 0 || alternate != 0) return -1;
+  if (boost_restore_record(path, before, written, alternate)) return -1;
+  return unlink(GPU_BOOST_SNAP);
+}
+
+/* -1: inaccessible, 0: absent, 1: present. Do not equate EACCES with ENOENT. */
+static int boost_probe(const char *path) {
+  struct stat st;
+  if (!stat(path, &st)) return S_ISREG(st.st_mode) ? 1 : -1;
+  return errno == ENOENT || errno == ENOTDIR ? 0 : -1;
+}
+
+static const char *boost_select(const char *kgsl, const char *ged) {
+  int q = boost_probe(kgsl);
+  if (q) { g_boost_source = "kgsl"; return kgsl; }
+  int m = boost_probe(ged);
+  if (m) { g_boost_source = "ged"; return ged; }
+  g_boost_source = "none";
+  return NULL;
+}
+
+static const char *boost_write_result(int rc, int error, int read_rc, long got) {
+  if (rc) return error == EACCES || error == EPERM || error == EROFS ? "inaccessible" : "ineffective";
+  if (read_rc < 0) return "inaccessible";
+  return read_rc || got != 0 ? "ineffective" : "active";
+}
+
+static void boost_off_node(const char *path) {
+  long cur = -1;
+  int rd = boost_read_value(path, &cur);
+  if (g_boost_owned && (rd > 0 || (!rd && cur != 0))) {
+    g_boost_owned = 0;
+    unlink(GPU_BOOST_SNAP);
+    g_boost_yielded = 1;
   }
-  free(copy);
-  return best_idx;
+  if (rd || (cur != 0 && cur != 1)) {
+    g_boost_status = rd < 0 ? "inaccessible" : "incompatible";
+    return;
+  }
+  if (cur == 0) { g_boost_status = "active"; return; }
+  if (g_boost_yielded) { g_boost_status = "external"; return; }
+  long now = mono_sec();
+  if (now < g_boost_retry) return;
+  g_boost_retry = now + 30;
+  if (boost_snapshot(path)) { g_boost_status = "inaccessible"; return; }
+  rd = boost_read_value(path, &cur);
+  if (rd || cur != 1) {
+    unlink(GPU_BOOST_SNAP);
+    g_boost_status = rd < 0 ? "inaccessible" : rd || cur != 0 ? "incompatible" : "active";
+    return;
+  }
+  int rc = write_num(path, 0), error = errno;
+  long got = -1;
+  int got_rc = boost_read_value(path, &got);
+  g_boost_status = boost_write_result(rc, error, got_rc, got);
+  if (!rc && (got_rc < 0 || (!got_rc && got == 0))) {
+    /* If readback is temporarily unavailable, keep the intent for safe handback. */
+    g_boost_path = path;
+    g_boost_owned = 1;
+    if (!got_rc) log("禁止 GPU Boost：%s", path);
+  } else unlink(GPU_BOOST_SNAP);
 }
 
-static int mtk_boost_lowest_index(void) {
-  char b[16384];
-  if (!read_file(MTK_OPP, b, sizeof b)) return mtk_opp_lowest_index_text(b);
-  if (!read_file(MTK_OPP_V1, b, sizeof b)) return mtk_opp_lowest_index_text(b);
-  return -1;
+static void boost_off_apply(void) {
+  if (!g_boost_owned && boost_probe(GPU_BOOST_SNAP)) {
+    long now = mono_sec();
+    if (now < g_boost_retry) return;
+    if (boost_restore_snapshot()) {
+      g_boost_retry = now + 30;
+      g_boost_status = "restore-pending";
+      return;
+    }
+    g_boost_retry = 0;
+  }
+  const char *path = g_boost_owned ? g_boost_path : boost_select(KGSL_BOOST_NODE, MTK_BOOST_NODE);
+  if (!path) g_boost_status = "unsupported";
+  else if (boost_probe(path) < 0) g_boost_status = "inaccessible";
+  else boost_off_node(path);
+}
+
+static void boost_off_restore(void) {
+  g_boost_retry = 0;
+  g_boost_yielded = 0;
+  g_boost_status = cfg.gpu_boost_off ? "paused" : "off";
+  if (g_boost_owned) {
+    if (boost_restore_record(g_boost_path, 1, 0, 0)) {
+      g_boost_status = "restore-pending";
+      return;
+    }
+    g_boost_owned = 0;
+    unlink(GPU_BOOST_SNAP);
+  } else if (boost_probe(GPU_BOOST_SNAP) && boost_restore_snapshot()) {
+    g_boost_status = "restore-pending";
+  }
+  g_boost_source = "none";
 }
 
 static void boost_restore_path(const char *p) {
@@ -3838,71 +4074,6 @@ static void boost_restore_path(const char *p) {
   write_num(p, orig);
 }
 
-static void boost_off_node(const char *p, long disable, long alternate) {
-  long cur = read_num(p);
-  if (g_boost_owned) {
-    if (strcmp(g_boost_path, p) || cur < 0 || cur == g_boost_written) return;
-    g_boost_owned = 0;
-    unlink(GPU_BOOST_SNAP);
-  }
-  if (cur >= 0 && (cur == disable || cur == alternate)) {
-    g_boost_status = "active";
-    return;
-  }
-  long now = mono_sec();
-  if (now < g_boost_retry) return;
-  if (cur < 0 || (disable == 0 && cur != 1) || !access(GPU_BOOST_SNAP, F_OK) ||
-      boost_snapshot(p, cur, disable, alternate)) {
-    g_boost_status = "unavailable";
-    g_boost_retry = now + 30;
-    return;
-  }
-  if (read_num(p) != cur) {
-    unlink(GPU_BOOST_SNAP);
-    return;
-  }
-  if (write_num(p, disable)) {
-    g_boost_status = "unavailable";
-    g_boost_retry = now + 30;
-    if (read_num(p) == cur) unlink(GPU_BOOST_SNAP);
-    return;
-  }
-  long got = read_num(p);
-  if (got < 0 || got == disable || got == alternate) {
-    g_boost_before = cur;
-    g_boost_written = got < 0 ? disable : got;
-    g_boost_path = p;
-    g_boost_owned = 1;
-  } else unlink(GPU_BOOST_SNAP);
-  int ok = got >= 0 && (got == disable || got == alternate);
-  g_boost_status = ok ? "active" : "unavailable";
-  if (ok) log("禁止 GPU Boost：%s", p);
-  else g_boost_retry = now + 30;
-}
-
-static void boost_off_apply(void) {
-  if (!cfg.gpu_boost_off || cfg.strategy) return;
-  if (!access(MTK_BOOST_NODE, F_OK)) {
-    static int alternate = -2;
-    if (alternate == -2) alternate = mtk_boost_lowest_index();
-    boost_off_node(MTK_BOOST_NODE, 99, alternate);
-  } else if (!access(KGSL_BOOST_NODE, F_OK)) boost_off_node(KGSL_BOOST_NODE, 0, 0);
-  else g_boost_status = "unsupported";
-}
-
-/* 不覆盖接管后由别的调度器修改的值。快速路径也不改节点权限。 */
-static void boost_off_restore(void) {
-  g_boost_retry = 0;
-  g_boost_status = "off";
-  if (!g_boost_owned) return;
-  long cur = read_num(g_boost_path);
-  if (cur >= 0 && (cur != g_boost_written ||
-      (!write_num(g_boost_path, g_boost_before) && read_num(g_boost_path) == g_boost_before))) {
-    g_boost_owned = 0;
-    unlink(GPU_BOOST_SNAP);
-  }
-  if (g_boost_owned) g_boost_status = "restore-pending";
-}
 
 /* CPU Boost 中和（walt 输入/调度拉频源） */
 static const char *g_cpu_boost_nodes[] = {
@@ -4031,7 +4202,7 @@ static void str_restore_all(const char *file, const char *tag) {
     if (write_str(path, val)) {
       failed = 1;
     } else if (read_file(path, now, sizeof now) || strcmp(now, val)) {
-      write_str(path, val);          /* 平台接管：重试一次，不计失败 */
+      if (write_str(path, val) || read_file(path, now, sizeof now) || strcmp(now, val)) failed = 1;
     } else {
       wrote++;
     }
@@ -5689,20 +5860,6 @@ static void suppress_extra_restore(void) {
 
 /* 附加层：hispeed_load、自定义限速、自适配 cpuset。只随 KERNEL_TUNE>0 生效。 */
 static int g_kt_extra_last = -2;
-#define MTK_BOOST_NODE "/sys/kernel/ged/hal/custom_boost_gpu_freq"
-#define MTK_OPP_V1     "/proc/gpufreq/gpufreq_opp_dump"
-
-static const char *g_boost_nodes[] = {
-    "/sys/class/kgsl/kgsl-3d0/dcvs_boost",
-    "/sys/class/kgsl/kgsl-3d0/touch_wake",
-    "/sys/class/kgsl/kgsl-3d0/force_no_nap",
-    "/sys/module/devfreq_boost/parameters/devfreq_input_boost_duration_ms",
-    "/sys/module/devfreq_boost/parameters/devfreq_wake_boost_duration_ms",
-};
-
-/* 高通 KGSL 空闲计时器：默认 80ms，即停止渲染后 GPU 还要空转 80ms */
-#define KGSL_IDLE_TIMER "/sys/class/kgsl/kgsl-3d0/idle_timer"
-#define KGSL_IDLE_MS   48
 
 /* 历史 GPU 辅助参数；当前不启用。 */
 static void kgsl_pwr_extras(void) {
@@ -5733,21 +5890,6 @@ static void kgsl_pwr_extras(void) {
   }
 }
 
-static void kgsl_idle_trim(void) {
-  if (!cfg.gpu_boost_off) return;
-  if (access(KGSL_IDLE_TIMER, F_OK)) return;
-  long orig;
-  if (journal_value(NODES_JOURNAL, KGSL_IDLE_TIMER, &orig)) {
-    if (orig <= KGSL_IDLE_MS) return;   /* 出厂就比目标短：不升回去 */
-  } else {
-    long cur = read_num(KGSL_IDLE_TIMER);
-    if (cur <= 0 || cur <= KGSL_IDLE_MS) return;
-  }
-  if (read_num(KGSL_IDLE_TIMER) == KGSL_IDLE_MS) return;
-  write_journaled(NODES_JOURNAL, KGSL_IDLE_TIMER, KGSL_IDLE_MS);
-}
-
-/* 天玑的 boost 节点要的是 OPP 索引，而索引排序各内核不一定一致 */
 static void suppress_extra_apply(void) {
   if (!suppress_on()) {
     if (g_sup_extra_level >= 0 || g_sup_extra_style >= 0) suppress_extra_restore();
@@ -6062,8 +6204,11 @@ static int fg_from_stream(FILE *f, char *out) {
   char focus[PKG_LEN] = {0}, app[PKG_LEN] = {0};
   char resumed[PKG_LEN] = {0}, top[PKG_LEN] = {0};
   char game[PKG_LEN] = {0};
-  int game_kind = 0;        /* 1 焦点 2 mFocusedApp 3 resumed 4 全屏栈顶 */
+  int display = 0;
   while (fgets(line, sizeof line, f)) {
+    char *header = strstr(line, "Display: mDisplayId=");
+    if (header && sscanf(header, "Display: mDisplayId=%d", &display) == 1) continue;
+    if (display != 0) continue;
     int kind = 0;
     if (strstr(line, "mCurrentFocus")) kind = 1;
     else if (strstr(line, "mFocusedApp")) kind = 2;
@@ -6073,11 +6218,8 @@ static int fg_from_stream(FILE *f, char *out) {
     if (!kind) continue;
     char tmp[PKG_LEN] = {0};
     if (grab_pkg(line, tmp)) continue;
-    /* 每一条窗口行都参与“游戏候选”判断：录屏/虚拟显示会把游戏放到 */
-    if (!game[0] && is_game(tmp) && !is_game_overlay(tmp)) {
+    if (kind != 2 && (!game[0] || kind == 1) && is_game(tmp) && !is_game_overlay(tmp))
       snprintf(game, sizeof game, "%s", tmp);
-      game_kind = kind;
-    }
     if (kind == 1 && !focus[0]) snprintf(focus, sizeof focus, "%s", tmp);
     else if (kind == 2 && !app[0]) snprintf(app, sizeof app, "%s", tmp);
     else if (kind == 3 && !resumed[0]) snprintf(resumed, sizeof resumed, "%s", tmp);
@@ -6087,38 +6229,14 @@ static int fg_from_stream(FILE *f, char *out) {
   const char *pick = focus[0] ? focus
                    : (app[0] ? app
                    : (resumed[0] ? resumed : top));
-  /* 游戏白名单优先：任一窗口行命中游戏就认它作前台。
-     小窗、游戏助手、输入法浮窗抢焦点时，只看 pick 会判成"不在游戏"，
-     表现就是人在游戏里却还在限频。
-     例外：只从 mFocusedApp 认出来的游戏不改判——它记的是"最后一个被聚焦的
-     应用"，退回桌面后仍停在那款游戏上，单凭它改判会变成"没玩也在游戏"。 */
-  /* 真焦点优先：游戏退到后台后，它的窗口行仍会留在 dumpsys 里，
-     旧逻辑只要任意一行命中游戏就改判，结果人在管理器里也一直算"游戏中"。
-     只有焦点是桌面/输入法/系统 UI/游戏浮窗时，才让位给游戏候选。 */
-  /* 焦点优先：dumpsys 里可能还留着别的任务的 mResumedActivity（游戏退后台
-     那条仍在），先看 resumed 会被它带偏。焦点是桌面/输入法时才看 resumed。 */
-  if (focus[0] && !focus_aux(focus) && !is_game_overlay(focus))
-    pick = focus;
-  else if (resumed[0] && !focus_aux(resumed) && !is_game_overlay(resumed))
-    pick = resumed;
-  else if (game[0] && (game_kind != 2 || !focus[0]))
-    pick = game;
-  else if (pick && game[0] && top[0] && is_game(top) && !is_game(pick))
-    pick = top;
-  /* 工具类浮窗在上面挡着时，优先用它下面真正的游戏，其次才是全屏窗口 */
-  if (pick && (!strcmp(pick, "com.omarea.vtools") ||
-               !strcmp(pick, "bin.mt.plus") ||
-               !strcmp(pick, "bin.mt.plus.canary"))) {
-    if (game[0]) pick = game;
-    else if (top[0]) pick = top;
-  }
-  /* 厂商游戏助手/风驰浮窗抢焦点时，改看它下面的游戏进程 */
-  if (pick && is_game_overlay(pick)) {
-    if (game[0]) pick = game;
-    else if (app[0] && !is_game_overlay(app)) pick = app;
-    else if (top[0] && !is_game_overlay(top)) pick = top;
-    else if (resumed[0] && !is_game_overlay(resumed)) pick = resumed;
-  }
+  /* Direct focus wins; launcher is positive exit evidence, not an overlay. */
+  if (focus[0] && (strstr(focus, "launcher") ||
+      (!focus_aux(focus) && !is_game_overlay(focus)))) pick = focus;
+  else if (game[0]) pick = game;
+  else if (resumed[0] && !focus_aux(resumed) && !is_game_overlay(resumed)) pick = resumed;
+  else if (top[0] && !is_game_overlay(top)) pick = top;
+  else if (app[0] && !is_game(app) && !is_game_overlay(app)) pick = app;
+  else if (!focus[0] || is_game_overlay(focus)) return -1;
   if (!pick || !pick[0]) return -1;
   snprintf(out, PKG_LEN, "%s", pick);
   return 0;
@@ -6142,20 +6260,6 @@ static int foreground_pkg(char *out) {
   if (!f) return -1;
   int rc = fg_from_stream(f, out);
   pclose(f);
-  /* ColorOS 的 dumpsys window 经常不给 mResumedActivity，
-     而游戏退到后台后窗口行还留着，结果一直判成"游戏中"。
-     这种情况再用 activity 栈顶校正一次（只在判成游戏时才多跑一条命令）。 */
-  if (rc == 0 && is_game(out)) {
-    FILE *fa = popen("timeout 2 dumpsys activity activities 2>/dev/null | "
-                     "grep -m1 -E 'topResumedActivity|ResumedActivity'", "r");
-    if (fa) {
-      char line[2048], top[PKG_LEN] = {0};
-      if (fgets(line, sizeof line, fa) && !grab_pkg(line, top) &&
-          top[0] && !is_game_overlay(top) && !focus_aux(top))
-        snprintf(out, PKG_LEN, "%s", top);
-      pclose(fa);
-    }
-  }
   return rc;
 }
 
@@ -6354,7 +6458,7 @@ static int fg_top_app_fast(char *out, size_t n) {
  */
 #define FG_ACC_FILE "/data/user/0/com.mess1on.socfreqcap/files/fg_acc"
 /* 超过 15 秒没有新推送，则回退到系统探测。 */
-#define FG_ACC_TTL_S 15
+#define FG_ACC_TTL_S 30 /* companion sends a verified heartbeat every 20 s */
 static char g_fg_src[8] = "sys";
 
 /* 读一个"推送文件"：mtime 在 15 秒内、内容合法才算数。 */
@@ -6398,17 +6502,18 @@ static int foreground_pkg_throttled_ex(char *out, int force) {
       c_ms = t;
     }
     if (c_ok) {
-      /* 无障碍上报的是"最近一次通知的窗口包名"，切走后不一定更新：
-         它停在游戏上时，用户其实早回到桌面/管理器了，状态就一直退不出游戏。
-         这种"上报是游戏"的情况用 dumpsys 复核一次，不一致就以 dumpsys 为准。 */
-      if (is_game(c_pkg)) {
+      char fast[PKG_LEN] = {0};
+      int sys_game = fg_top_app_fast(fast, sizeof fast) == 0 && is_game(fast);
+      /* A stale accessibility push may hide an actual game; verify conflicts. */
+      if (sys_game || is_game(c_pkg) || !strcmp(g_state, "game")) {
         char chk[PKG_LEN] = {0};
-        if (foreground_pkg(chk) == 0 && chk[0] && strcmp(chk, c_pkg) &&
-            !focus_aux(chk) && !is_game_overlay(chk)) {
+        if (!foreground_pkg(chk) && (is_game(chk) || strstr(chk, "launcher") ||
+            (!focus_aux(chk) && !is_game_overlay(chk)))) {
           snprintf(out, PKG_LEN, "%s", chk);
           snprintf(g_fg_src, sizeof g_fg_src, "sys");
           return 0;
         }
+        if (!is_game(c_pkg)) return -1;
       }
       snprintf(out, PKG_LEN, "%s", c_pkg);
       snprintf(g_fg_src, sizeof g_fg_src, "acc");
@@ -6423,7 +6528,7 @@ static int foreground_pkg_throttled_ex(char *out, int force) {
     int fr = fg_top_app_fast(fast, sizeof fast);
     if (fr != 0 && g_fast_black) {
       out[0] = 0;
-      return -1;                     /* 前台是桌面/输入法：按"没有前台应用"处理 */
+      return !strcmp(g_state, "game") ? foreground_pkg(out) : -1;
     }
     if (fr == 0 && fast[0]) {
       /* top-app cpuset 里游戏进程会一直挂着（退到后台也还在 top-app 组），
@@ -6519,6 +6624,14 @@ static int pkg_base_eq(const char *a, const char *b) {
   size_t la = strcspn(a, ":");
   size_t lb = strcspn(b, ":");
   return la == lb && !strncmp(a, b, la);
+}
+
+/* A missing/overlay window is not evidence that the game has exited. */
+static long game_grace_left(long *since, long now, int grace, int confirmed_exit) {
+  if (!confirmed_exit) { *since = 0; return -1; }
+  if (!*since) *since = now;
+  long left = grace - (now - *since);
+  return left > 0 ? left : 0;
 }
 
 static int is_game(const char *pkg) {
@@ -6747,7 +6860,7 @@ static int cat_lookup(const char *pkg) {
 }
 
 static long cap_with_cat(const struct policy *p, long want) {
-  if (g_screen_off) return want;
+  if (g_screen_off || p->cap_explicit) return want;
   /* 分类只收紧：分类帽比当前目标高时不要抬帽，否则一换应用就把动态档顶回去 */
   if (p->cat_cap > 0 && (want <= 0 || p->cat_cap < want)) return p->cat_cap;
   return want;
@@ -6760,10 +6873,13 @@ static void category_apply(const char *pkg) {
   g_cat_idx = cat;
   g_cat_gpu_cur = cat >= 0 ? g_cat_gpu[cat] : 0;
   for (int i = 0; i < g_npol; i++) {
-    g_pol[i].cat_cap = 0;
+    g_pol[i].cat_cap = g_pol[i].cap_cat_raw = 0;
     int t = g_pol[i].tier & 3;
     int pct = cat >= 0 ? g_cat_cpu[cat][t] : 0;
-    if (pct > 0) g_pol[i].cat_cap = cap_from_pct(&g_pol[i], pct);
+    if (pct > 0) {
+      g_pol[i].cap_cat_raw = cap_from_pct(&g_pol[i], pct);
+      g_pol[i].cat_cap = fixed_snap(&g_pol[i], g_pol[i].cap_cat_raw, 2);
+    }
   }
 }
 
@@ -6859,6 +6975,7 @@ static void set_caps_tiers(int app_pct, int app_big, int app_little, const char 
       pct = app_pct;
       explicit = 1;
     } else {
+      if (cfg.strategy == 1) continue; /* preserve the current model for unspecified tiers */
       pct = cfg.pct[t];
     }
     /* 超大核省电：全局 BIG 没被应用单独指定时压到最低频 */
@@ -6871,8 +6988,12 @@ static void set_caps_tiers(int app_pct, int app_big, int app_little, const char 
     /* 专属档位也吃实时偏移（热了照样降），但不吃充电态那块地板 */
     pct = big_min_hit ? 1 : eff_pct(pct, explicit);
     g_pol[i].pct = pct;
-    g_pol[i].cap = cap_floor_apply(&g_pol[i],
-                                   snap_freq(&g_pol[i], cap_from_pct(&g_pol[i], pct)));
+    struct policy *p = &g_pol[i];
+    p->cap_explicit = explicit;
+    p->cap_raw = big_min_hit ? p->hw_min : cap_from_pct(p, pct);
+    p->cap = fixed_snap(p, p->cap_raw, explicit ? 1 : 0);
+    if (!explicit && p->cap > 0) p->cap = cap_floor_apply(p, p->cap);
+    if (p->cap > p->vendor_max && p->vendor_max > 0) p->cap = p->vendor_max;
   }
   if (app_pct > 0 || app_big > 0 || app_little > 0)
     log("  封顶重算（%s 专属档位 %d/%d/%d）", why, app_pct, app_big, app_little);
@@ -6893,7 +7014,7 @@ static long gpu_target_for(int base_pct, int delta) {
 
 static long gpu_target(void) {
   int base = g_app_gpu > 0 ? g_app_gpu : cfg.gpu_pct;
-  if (!g_screen_off && g_cat_gpu_cur > 0) base = g_cat_gpu_cur;
+  if (g_app_gpu <= 0 && !g_screen_off && g_cat_gpu_cur > 0 && g_cat_gpu_cur < base) base = g_cat_gpu_cur;
   if (cfg.strategy == 1) {
     int cap = cfg.fsm_gpu[g_sm.fsm] > 0 ? cfg.fsm_gpu[g_sm.fsm]
                                          : kSmartGpuPct[g_sm.fsm];
@@ -6910,41 +7031,46 @@ static long gpu_target(void) {
   if (cfg.th_protect > 0 && a.temp_m >= cfg.th_protect * 1000) d -= cfg.ad.th_step * 2;
   if (cfg.strategy == 1) d = cfg.auto_batt ? -a.batt_cut : 0;
   /* 应用 GPU 档是用户明确设的，电量阶梯不往下盖它。 */
-  if (g_app_gpu > 0) d += a.batt_cut;
+  if (g_app_gpu > 0 && cfg.auto_batt) d += a.batt_cut;
   /* 和 CPU 同一口径：有收紧时不抬充电地板 */
   if (g_app_gpu <= 0 && !g_screen_off && a.chg_on && a.chg_pct > base && d >= 0)
     base = a.chg_pct;
+  g_gpu.requested = g_gpu.max_hz * clampi(base + d, 1, 100, 1) / 100;
   return gpu_target_for(base, d);
 }
 
-/* 把 GPU 上限写到当前目标值。force=0 时目标没变就不重复写。 */
-static void apply_gpu_cap(int force) {
-  if (!g_gpu.ok) return;
-  long t = gpu_target();
-  if (!force && t == g_gpu.active) return;
-  write_gpu(t);
-  g_gpu.active = t;
+/* Report the upper-limit node, not the GPU's instantaneous operating clock.
+ * MTK's DEBUG row is only one layer; other platform limits can be tighter. */
+static long gpu_cap_readback(void) {
+  long v;
+  if (g_gpu.backend == 3) {
+    int c, f;
+    if (!mtk_read_row(g_gpu.mtk_layer, &c, &f)) return -1;
+    v = c;
+  } else if (g_gpu.backend == 2) v = read_num(g_gpu.pwr_node);
+  else if (g_gpu.backend == 1) {
+    v = read_num(g_gpu.max_node);
+    if (v < 0) return -1;
+    if (g_gpu.ged) return gpu_ged_freq_of((int)v);
+    return v == 0 ? g_gpu.max_hz : g_gpu.max_is_mhz ? v * 1000000 : v;
+  } else return -1;
+  return v >= 0 && v < g_gpu.ntbl ? g_gpu.tbl[v] : -1;
 }
 
-/* GPU 稳态巡检：厂商 boost/调频会把上限顶回去，CPU 那条巡检管不到它。 */
+static void apply_gpu_cap(int force) {
+  if (!g_gpu.ok) return;
+  long t = gpu_target(), now = mono_ms();
+  if (!force && t == g_gpu.snapped && now < g_gpu.check_at) return;
+  g_gpu.snapped = t;
+  g_gpu.check_at = now + 5000;
+  if (t > 0) write_gpu(t);
+  g_gpu.active = gpu_cap_readback();
+}
+
 static void gpu_patrol(void) {
   if (!g_gpu.ok) return;
-  long t = gpu_target();
-  if (g_gpu.mtk) {
-    int cur, fl;
-    if (!mtk_read_row(g_gpu.mtk_layer, &cur, &fl) || cur < gpu_pwr_for(t) || t != g_gpu.active)
-      write_gpu(t);
-  } else {
-    long got = read_num(g_gpu.max_node);
-    if (g_gpu.ged) got = gpu_ged_freq_of((int)got);
-    else if (g_gpu.max_is_mhz && got > 0) got *= 1000000;
-    if (t != g_gpu.active || got > t || (!g_gpu.max_node[0] && g_gpu.pwr_node[0]) ||
-        (g_gpu.pwr_owner.owned && read_num(g_gpu.pwr_node) != g_gpu.pwr_owner.written)) write_gpu(t);
-  }
-  g_gpu.active = t;
+  apply_gpu_cap(0);
   gpu_min_to_floor();
-  /* 厂商 powerhal / 调试口可能把 idle_timer 改回 80：每轮补一次 */
-  kgsl_idle_trim();
 }
 
 /* 动态封顶（持续负载驱动的三档天花板） */
@@ -7198,13 +7324,8 @@ static void cpu_min_refresh(void) {
 
 /* 只还原本模块按“进阶最低频/下限锁”压过的簇，不动 suppression 或厂商 */
 static void cpu_min_restore_user(void) {
-  for (int i = 0; i < g_npol; i++) {
-    if (g_min_target[i] <= 0) continue;
-    char path[256];
-    snprintf(path, sizeof path, "%s/scaling_min_freq", g_pol[i].dir);
-    boost_restore_path(path);
-    g_min_target[i] = 0;
-  }
+  cap_release_remaining(1);
+  memset(g_min_target, 0, sizeof g_min_target);
 }
 
 static void floor_commit(int i, long target, int soft, long now);
@@ -7359,7 +7480,7 @@ static void suppress_tick(void) {
         /* 封顶已贴近硬件最低、凑不出频点窗口时，让下限回硬件最低。 */
         if (wf <= 0 && g_pol[i].hw_min > 0 && g_pol[i].hw_min < want)
           wf = g_pol[i].hw_min;
-        if (wf > 0 && wf < floor && !write_journaled(NODES_JOURNAL, mpath, wf)) {
+        if (wf > 0 && wf < floor && !floor_apply_tracked(mpath, floor, wf)) {
           long got_min = read_num(mpath);
           if (got_min > 0 && got_min < floor) floor = got_min;
         }
@@ -7369,19 +7490,12 @@ static void suppress_tick(void) {
           continue;
         }
       }
-      if (!write_journaled(NODES_JOURNAL, path, want)) {
-        long got = read_num(path);
-        if (got == cur && got != want) {     /* 写了没动：被内核夹住 */
-          g_sup_stuck[i] = got;
-          g_sup_stuck_at[i] = nows;
-        } else {
-          g_sup_stuck[i] = 0;                /* 写进去了（或值变了） */
-        }
-        g_pol[i].last_cap = want;
-        g_pol[i].last_got = got > 0 ? got : want;
-        be_apply_max(&g_pol[i], want);
-      } else {
-        /* 内核直接拒写（例如平台下限仍高于目标）：按当前帽退避，别每拍重试 */
+      cpu_cap_observe(&g_pol[i], cur);
+      int written = cpu_cap_write(&g_pol[i], path, cur, want);
+      if (written > 0) {
+        g_sup_stuck[i] = 0;
+        be_apply_max(&g_pol[i], g_pol[i].max_owned);
+      } else if (written < 0) {
         g_sup_stuck[i] = cur;
         g_sup_stuck_at[i] = nows;
       }
@@ -7990,10 +8104,19 @@ unavailable:
   return 0;
 }
 
-static int limiter_active(void) {
-  return cfg.limiter && cfg.limiter_apps && cfg.strategy == 0 && !suppress_on() &&
-         !g_screen_off && !strcmp(g_state, "normal");
+static const char *limiter_gate(int screen_off) {
+  if (!strcmp(g_state, "game") || !strcmp(g_state, "full")) return "handback";
+  if (!cfg.limiter) return "disabled";
+  if (!cfg.limiter_apps) return "apps-off";
+  if (cfg.strategy != 0) return "smart";
+  if (screen_off || g_screen_off) return "screen-off";
+  if (g_chg_cache) return "charging";
+  if (suppress_on()) return "dynamic";
+  if (g_release_window_until > mono_ms()) return "interactive";
+  if (strcmp(g_state, "normal")) return "handback";
+  return NULL;
 }
+static int limiter_active(void) { return !limiter_gate(0); }
 
 static void lim_build_map(void) {
   for (int i = 0; i < g_npol; i++) {
@@ -8015,8 +8138,9 @@ static int lim_core_load(long total, long idle, long prev_total, long prev_idle)
   return core_load_pct(total, idle, prev_total, prev_idle);
 }
 
-static int lim_policy_load(const unsigned char *map, const long *total, const long *idle,
-                           const long *prev_total, const long *prev_idle) {
+static int lim_policy_load_ex(const unsigned char *map, const long *total, const long *idle,
+                              const long *prev_total, const long *prev_idle, int *busiest) {
+  if (busiest) *busiest = -1;
   int peak = -1, sum = 0, cnt = 0;
   for (int c = 0; c < MAX_CORES; c++) {
     if (!map[c] || total[c] <= 0) continue;  /* 离线核不拉低结果 */
@@ -8025,8 +8149,20 @@ static int lim_policy_load(const unsigned char *map, const long *total, const lo
     if (load > peak) peak = load;
     sum += load; cnt++;
   }
+  if (busiest) *busiest = peak;
   if (cfg.limiter_sample == 1 && cnt > 0) return sum / cnt;
   return peak;
+}
+
+#ifdef SF_TEST
+static int lim_policy_load(const unsigned char *map, const long *total, const long *idle,
+                           const long *prev_total, const long *prev_idle) {
+  return lim_policy_load_ex(map, total, idle, prev_total, prev_idle, NULL);
+}
+#endif
+
+static int lim_headroom(int load, int peak, int psi) {
+  return load >= 0 && peak >= 0 && peak < 70 && psi < 5 ? load : -1;
 }
 
 static int lim_should_trim(long *quiet_at, long now, int load, int trimmed) {
@@ -8047,10 +8183,12 @@ static int lim_opp_safe(const struct policy *p, long cap, long opp, long min) {
 static void limiter_restore_policy(int i, const char *path, long current) {
   struct policy *p = &g_pol[i];
   long trimmed = g_lim_target[i];
-  if (!trimmed || current < 0) return;
+  if (!trimmed || current < 0 || cpu_cap_sync(p, path, current) != CAP_READY) return;
   long want = cap_with_cat(p, p->cap);
-  if (current == trimmed && cpu_cap_owned(p, current) && freq_sane(p, want) &&
-      want > current && cpu_cap_write(p, path, current, want) < 0) return;
+  if (current == trimmed && cpu_cap_owned(p, current)) {
+    if (!freq_sane(p, want)) { if (cap_restore_pending(path)) return; }
+    else if (want > current && cpu_cap_write(p, path, current, want) != 1) return;
+  }
   g_lim_target[i] = 0;
 }
 
@@ -8083,21 +8221,25 @@ static void limiter_tick(void) {
               now - g_lim_sample_at <= LIM_STALE_MS;
   int pmu_load[MAX_POLICY] = {0};
   int pmu = cfg.limiter_sample == 3 && valid && lim_pmu_sample(total, now, ready, pmu_load);
-  g_lim_source = !ready ? "warmup" : cfg.limiter_sample == 1 ? "stat-avg" :
+  int sampled = 0;
+  int psi = ready ? psi_cpu_pct() : -1;
+  g_lim_source = !valid ? "no-data" : !ready ? "warmup" : cfg.limiter_sample == 1 ? "stat-avg" :
                  cfg.limiter_sample == 2 ? "stat-peak" : pmu ? "perf" : "perf-fallback";
   for (int i = 0; i < g_npol; i++) {
     struct policy *p = &g_pol[i];
-    int load = ready ? lim_policy_load(g_lim_map[i], total, idle,
-                                       g_lim_prev_total, g_lim_prev_idle) : -1;
-    /* A busy core at low frequency still needs headroom; don't trim it on PMU alone. */
-    if (pmu && load >= 0 && load < LIM_EXIT_LOAD) load = pmu_load[i];
+    int peak = -1;
+    int load = ready ? lim_policy_load_ex(g_lim_map[i], total, idle,
+                                          g_lim_prev_total, g_lim_prev_idle, &peak) : -1;
+    /* Do not let a low-frequency, busy core look idle on cycle data alone. */
+    if (pmu && load >= 0 && pmu_load[i] > load) load = pmu_load[i];
+    if (load >= 0) sampled++;
     g_lim_load[i] = load;
     long cap = cap_with_cat(p, p->cap);
     if (cap != g_lim_cap[i]) g_lim_quiet[i] = 0, g_lim_attempted[i] = 0;
     int same_cap = cap == g_lim_cap[i];
     g_lim_cap[i] = cap;
     int trimmed = g_lim_target[i] > 0;
-    int trim = lim_should_trim(&g_lim_quiet[i], now, load, trimmed && same_cap);
+    int trim = lim_should_trim(&g_lim_quiet[i], now, lim_headroom(load, peak, psi), trimmed && same_cap);
     if (!g_lim_quiet[i]) g_lim_attempted[i] = 0;
     if (!trimmed && (!trim || g_lim_attempted[i])) continue;
     if (!trimmed) g_lim_attempted[i] = 1;  /* 低载连续窗只尝试一次 */
@@ -8105,8 +8247,7 @@ static void limiter_tick(void) {
     char path[256];
     snprintf(path, sizeof path, "%s/scaling_max_freq", p->dir);
     long current = read_num(path);
-    if (current <= 0) continue;
-    cpu_cap_observe(p, current);
+    if (current <= 0 || cpu_cap_sync(p, path, current) != CAP_READY) continue;
     if (trimmed) {
       if (!trim || !same_cap || current != g_lim_target[i]) {
         limiter_restore_policy(i, path, current);
@@ -8119,11 +8260,14 @@ static void limiter_tick(void) {
     if (current != cap || !cpu_cap_owned(p, current) || !freq_sane(p, cap)) continue;
     long opp = snap_freq(p, cap - 1);
     if (g_snap_miss) continue;
-    char min_path[256];
-    snprintf(min_path, sizeof min_path, "%s/scaling_min_freq", p->dir);
-    if (lim_opp_safe(p, cap, opp, read_num(min_path)) && cpu_cap_write(p, path, current, opp) > 0)
+    char node[256];
+    snprintf(node, sizeof node, "%s/scaling_cur_freq", p->dir);
+    if (read_num(node) <= opp) { g_lim_attempted[i] = 0; continue; }
+    snprintf(node, sizeof node, "%s/scaling_min_freq", p->dir);
+    if (lim_opp_safe(p, cap, opp, read_num(node)) && cpu_cap_write(p, path, current, opp) > 0)
       g_lim_target[i] = opp;
   }
+  if (ready && !sampled) g_lim_source = "no-data";
   memcpy(g_lim_prev_total, total, sizeof total);
   memcpy(g_lim_prev_idle, idle, sizeof idle);
   g_lim_sample_at = valid ? now : 0;
@@ -8162,11 +8306,17 @@ static void caps_patrol_v20(int force) {
     struct policy *p = &g_pol[i];
     char path[256];
     snprintf(path, sizeof path, "%s/scaling_max_freq", p->dir);
+    long want = cap_with_cat(p, p->cap), now = mono_ms();
+    if (!force && now < p->cap_check_at && want == p->cap_last_target) continue;
+    p->cap_last_target = want;
+    p->cap_check_at = now + 5000;
     long cur = read_num(path);
-    if (cur <= 0) continue;
-    cpu_cap_observe(p, cur);
+    if (cpu_cap_sync(p, path, cur) != CAP_READY || cur <= 0 || now < p->cap_yield_until) continue;
+    if (g_lim_target[i] && !limiter_active()) {
+      limiter_restore_policy(i, path, cur);
+      continue;
+    }
     if (!force && limiter_active() && g_lim_target[i] == cur && cpu_cap_owned(p, cur)) continue;
-    long want = cap_with_cat(p, p->cap);
     /* 上限不是模块写的、且与上次读数不同，
        就记一条"交还厂商"。这条不看 cap 大小，厂商压多少都能看到。 */
     if (p->last_seen_max > 0 && cur != p->last_seen_max && cur != p->max_owned) {
@@ -8180,7 +8330,7 @@ static void caps_patrol_v20(int force) {
     if (!cpu_cap_owned(p, cur)) vendor_max_observe(p, cur);
     /* 只撤自己的帽。外部上限低于目标时不写，也不把短期限频永久记进 p->cap。 */
     want = cpu_cap_limit_raise(p, cur, want);
-    if (cur == want || (cur < want && (!force || !cpu_cap_owned(p, cur)))) continue;
+    if (cur == want || (cur < want && !cpu_cap_owned(p, cur))) continue;
     if (!freq_sane(p, want)) continue;
     if (want == p->unreach_cap && cur == p->unreach_got &&
         mono_sec() - p->unreach_at < 15) continue;
@@ -8200,13 +8350,14 @@ static void caps_patrol_v20(int force) {
         continue;
       }
     }
-    if (cpu_cap_write(p, path, cur, want) > 0) {
+    int rc = cpu_cap_write(p, path, cur, want);
+    if (rc == 1) {
       p->unreach_cap = 0;
       if (force || mono_sec() - g_restore_log_at[i] >= 60) {
         g_restore_log_at[i] = mono_sec();
         log("%s 上限 %ld -> %ld", p->name, cur, want);
       }
-    } else {
+    } else if (rc < 0) {
       p->unreach_cap = want;
       p->unreach_got = read_num(path);
       p->unreach_at = mono_sec();
@@ -8222,7 +8373,7 @@ static void caps_patrol(int force) {
     snprintf(path, sizeof path, "%s/scaling_max_freq", g_pol[i].dir);
     long cur = read_num(path);
     if (cur > 0) {
-      cpu_cap_observe(&g_pol[i], cur);
+      if (cpu_cap_sync(&g_pol[i], path, cur) != CAP_READY) continue;
       if (!cpu_cap_owned(&g_pol[i], cur)) vendor_max_observe(&g_pol[i], cur);
     }
     if (cur < 0) {
@@ -8358,7 +8509,7 @@ static void caps_patrol(int force) {
         g_pol[i].unreach_got = cur;
         g_pol[i].unreach_at = now;
       }
-    } else if (result > 0) {
+    } else if (result == 1) {
       be_apply_max(&g_pol[i], g_pol[i].max_owned);
       g_pol[i].unreach_cap = g_pol[i].unreach_got = g_pol[i].unreach_at = 0;
       g_pol[i].vcap = g_pol[i].vcap_at = g_pol[i].vcap_fails = 0;
@@ -8395,7 +8546,6 @@ static void apply_normal(int force) {
     perms_restore(); /* 先收回游戏期交出去的写权限 */
     /* 交权时调速器被还原成出厂值；回常态要把用户选的那个再写回去。 */
     for (int i = 0; i < g_npol; i++) apply_governor(&g_pol[i]);
-    if (!cfg.gpu_boost_off || cfg.strategy) boost_off_restore();
     /* 后台分组常驻收口：与动态封顶无关，交权态已在 hand_back_full 还原。 */
     if (cfg.bg_light) bg_light_apply();
     else bg_light_restore();
@@ -8423,8 +8573,6 @@ static void apply_normal(int force) {
     gpu_min_to_floor();
     apply_gpu_cap(1);
   }
-  if (cfg.gpu_boost_off && !cfg.strategy && !g_screen_off) boost_off_apply();
-  else if (g_boost_owned) boost_off_restore();
   caps_patrol(changed);
   if (changed) cpu_min_refresh();
   if (!g_screen_off) cpu_min_patrol();
@@ -8469,10 +8617,7 @@ static int reload_if_changed(uint64_t seen) {
   }
   if (cfg.strategy != prev_strategy)
     smart_on_strategy_edge(prev_strategy, cfg.strategy);
-  if (cfg.big_offline != prev_big_off) {
-    if (!cfg.big_offline) big_offline_restore("关闭");
-    else if (!strcmp(g_state, "normal")) big_offline_apply();
-  }
+  if (cfg.big_offline != prev_big_off && !cfg.big_offline) big_offline_restore("关闭");
   screen_state_init(); /* SCREEN_STATE_PATH / 策略变了要重新挑信号 */
   detect_gpu(0);        /* GPU 百分比变了要重新挑吸附频点 */
   /* 从某个调速器改成"不干预"：不能只是停止写入，要把模块改过的名字写回 */
@@ -8497,30 +8642,49 @@ static void release_owned_caps(int verbose) {
     if (got > 0) cpu_cap_observe(p, got);
   }
   if (g_gpu.ok) gpu_handoff();
+  cap_release_remaining(0);
+  cap_release_remaining(1);
+  if (!g_gpu.mtk_dirty && access(MTK_GPU_SNAP, F_OK) == 0) mtk_restore_snapshot();
 }
 
+static int g_gov_release_pending;
 static int game_release_pending(void) {
-  if (g_cap_records_n) return 1;
+  if (g_cap_records_n || g_cap_records_bad || g_gov_release_pending) return 1;
   if (g_kt_restore_pending || g_gpu.max_owner.owned || g_gpu.pwr_owner.owned || g_gpu.mtk_dirty ||
-      g_boost_owned || g_ppm_has_last || g_msm_has_last) return 1;
+      g_boost_owned || !strcmp(g_boost_status, "restore-pending") || g_ppm_has_last || g_msm_has_last) return 1;
+  if (!access(BIG_OFF_JOURNAL, F_OK) || !access(MTK_GPU_SNAP, F_OK) ||
+      !access(CPUSET_JOURNAL, F_OK) || !access(UCLAMP_JOURNAL, F_OK) || !access(BGCG_JOURNAL, F_OK)) return 1;
   for (int i = 0; i < g_npol; i++) if (g_pol[i].max_owned) return 1;
   return 0;
 }
 
-static int g_game_release_retries;
+static long g_game_release_next;
 static void retry_game_release(void) {
-  if (g_game_release_retries >= 3) return;
-  g_game_release_retries++;
+  long now = mono_sec();
+  if (now < g_game_release_next) return;
+  g_game_release_next = now + 5;
+  if (!access(BIG_OFF_JOURNAL, F_OK)) big_offline_restore_online("交权重试");
   be_handback();
   if (g_kt_restore_pending) ktune_restore();
   release_owned_caps(0);
+  if (g_gov_release_pending) g_gov_release_pending = restore_governors_core(1) < 0;
   boost_off_restore();
-  if (g_game_release_retries == 3 && game_release_pending())
-    log("WARN 游戏交权仍有节点未还原，保留账本；未强制提高厂商上限");
+  if (!access(CPUSET_JOURNAL, F_OK)) cpuset_restore_all();
+  if (!access(UCLAMP_JOURNAL, F_OK)) suppress_uclamp_max_restore();
+  if (!access(BGCG_JOURNAL, F_OK)) bg_light_restore();
+  static long last_log = -60;
+  if (game_release_pending() && now - last_log >= 60) {
+    last_log = now;
+    log("WARN 交权还原暂未确认，保留模块账本并继续重试");
+  }
 }
 
 static void hand_back_full(const char *why) {
+  g_ls.active = 0;
+  g_energy_relief = 0;
+  g_release_window_until = 0;
   dnd_release();
+  g_game_release_next = mono_sec() + 1;
   log("→ %s", why);
   big_offline_restore("交还系统");
   ktune_restore();
@@ -8531,10 +8695,10 @@ static void hand_back_full(const char *why) {
   be_handback();
   release_owned_caps(1);
   /* 调速器也属于"官方调度"：模块改过就还原成接管前的名字，没改过则不动。 */
-  restore_governors_core(1);
+  g_gov_release_pending = restore_governors_core(1) < 0;
   /* GPU Boost 开关是常态省电项，交权态一律放回去。 */
   boost_off_restore();
-  if (g_gpu.min_node[0]) boost_restore_path(g_gpu.min_node);
+  /* GPU floor is restored by the ownership journal, not an old guessed value. */
   /* 后台分组常驻收口也属于常态省电项，交权态还干净原值。 */
   bg_light_restore();
   /* 动态封顶带的 walt 拉频源中和与升频限速：交权给厂商干净的原值。 */
@@ -8547,8 +8711,6 @@ static void hand_back_full(const char *why) {
   suppress_extra_restore();
   /* 动态封顶的下限与标志一并清理（上限已按原值交还）。 */
   sup_cancel();
-  /* CPU 下限是常态省电项：交权（游戏/满血/熄屏解除）时还给系统原值。 */
-  cpu_min_restore();
   log("  只撤模块自己的上限，未改动节点权限");
   /* state 由调用方决定：游戏/满血应用是 game，熄屏交还是 full。 */
 }
@@ -8556,11 +8718,10 @@ static void hand_back_full(const char *why) {
 /* 游戏解锁路径的日志文案保持稳定：外部脚本按这一行判断解锁是否生效。 */
 static void unlock_game(void) {
   char why[PKG_LEN + 24];
-  big_offline_restore("游戏");
   snprintf(g_reason, sizeof g_reason, "game");
-  snprintf(why, sizeof why, "游戏解锁并交还系统: %s", g_game);
+  snprintf(why, sizeof why, "检测到游戏，开始交还系统: %s", g_game);
   hand_back_full(why);
-  g_game_release_retries = 0;
+  if (!game_release_pending()) log("游戏解锁并交还系统: %s", g_game);
   /* hand_back_full 会先 dnd_release；必须在它之后再进免打扰，
      否则刚写入的 zen_mode 会被当场还原。 */
   dnd_engage();
@@ -8580,7 +8741,7 @@ static void cpu_min_to_floor(void) {
     snprintf(path, sizeof path, "%s/scaling_min_freq", g_pol[i].dir);
     long cur = read_num(path);
     if (cur <= 0 || cur == target) continue;
-    if (write_journaled(NODES_JOURNAL, path, target)) continue;
+    if (floor_apply_tracked(path, cur, target)) continue;
     /* 写下去回读不符：可能是内核把下限锁在更高处，也可能是用户最低 */
     long got = read_num(path);
     if (got > 0 && got != target) {
@@ -8610,7 +8771,7 @@ static void floor_commit(int i, long target, int soft, long now) {
   }
   if (g_min_pend_at[i]) return;                      /* 上一写还没复核 */
   if (g_min_next[i] && now < g_min_next[i]) return;  /* 平台钉着，退避中 */
-  if (write_journaled(NODES_JOURNAL, path, target)) return;
+  if (floor_apply_tracked(path, cur, target)) return;
   g_min_writes++;
   g_min_last = now;
   g_min_pend_val[i] = target;
@@ -8753,25 +8914,7 @@ static void cpu_min_patrol_legacy(void) {
 }
 
 static void cpu_min_restore(void) {
-  for (int i = 0; i < g_npol; i++) {
-    char path[256];
-    snprintf(path, sizeof path, "%s/scaling_min_freq", g_pol[i].dir);
-    long orig;
-    if (!journal_value(NODES_JOURNAL, path, &orig)) continue;
-    long target = orig;
-    /* 账本里的"原值"可能已经是厂商瞬时 boost（本机 policy6 是 1,958,400）。 */
-    if (g_pol[i].cap > 0 && g_pol[i].hw_min > 0 && orig >= g_pol[i].cap) {
-      static int told[MAX_POLICY];
-      target = g_pol[i].hw_min;
-      if (!told[i]) {
-        told[i] = 1;
-        log("%s 下限原值 %ld 会顶住封顶 %ld，按硬件最低 %ld 还原",
-            g_pol[i].name, orig, g_pol[i].cap, target);
-      }
-    }
-    if (read_num(path) == target) continue;
-    write_num(path, target);
-  }
+  cap_release_remaining(1);
 }
 
 /* 进入熄屏轻巡检：只有常态封顶才需要交还；游戏/满血应用已经是交权态 */
@@ -8783,6 +8926,8 @@ static void set_timer_slack(unsigned long ns) {
 static void enter_screen_off(void) {
   if (g_screen_off) return;
   if (cfg.strategy == 1) lrn_sess_commit();   /* 亮屏会话结束：按信号漂移 alpha */
+  g_energy_relief = 0;
+  g_release_window_until = 0;
   int mpct = 0, mbig = 0, mlit = 0;
   /* 熄屏白名单优先：pkg=soff 的应用在前台时，熄屏照样交还系统 */
   int have_mode = !strcmp(g_state, "normal") && g_fg[0] &&
@@ -8794,7 +8939,7 @@ static void enter_screen_off(void) {
   g_screen_off = 1;
   ktune_restore();
   if (keep) limiter_release_nodes();
-  if (g_boost_owned) boost_off_restore();
+  boost_off_restore();
   idle_uclamp_apply();  /* 保留现有熄屏后台策略；与日用调优无关 */
   set_timer_slack(3000000000UL);
   kt_extra_apply(0);
@@ -8862,7 +9007,7 @@ static void leave_screen_off(void) {
   g_soff_th = 0;
   /* 游戏态在熄屏期间没有交权，亮屏时不能再把普通封顶压回去；
      否则同一个游戏不会触发包名变化，整局都停留在被压的封顶。 */
-  if (strcmp(g_state, "game") != 0) sup_exit();
+  sup_cancel();
   g_soff_pkg[0] = 0;
   log("亮屏，恢复常态巡检");
   /* 熄屏期间平台下限/上限帽可能已经变了（充电满/温控回落），亮屏直接清零重探 */
@@ -8870,19 +9015,11 @@ static void leave_screen_off(void) {
   cap_vendor_reset("亮屏");
   /* 重立占用基线；smart 且预热档打开且非游戏时，本圈 smart_tick 只升不降预热。 */
   smart_on_leave_screen_off();
-  /* cap：下限还原、封顶重算（充电地板重新生效）。 */
-  if (cfg.screen_policy == SCREEN_CAP && !strcmp(g_state, "normal")) {
-    cpu_min_restore();
-    apply_normal(1);
-  }
-  /* 熄屏交还的才需要压回；游戏态/keep 态保持原样，交给主循环重新判定。 */
+  /* Do not apply daily caps here: the main loop has not classified the foreground yet. */
+  if (!strcmp(g_state, "normal") && cfg.screen_policy == SCREEN_CAP) cpu_min_restore();
   if (!strcmp(g_state, "full")) {
     g_app[0] = 0;
-    g_app_pct = 0;
-    g_app_big = 0;
-    g_app_little = 0;
-    g_app_gpu = 0;
-    apply_normal(1);
+    g_app_pct = g_app_big = g_app_little = g_app_gpu = 0;
   }
 }
 
@@ -9422,6 +9559,73 @@ static void log_heartbeat(void) {
   log("心跳 %s", cur);
 }
 
+static struct {
+  long stamp, ma, mw;
+  int psi, skin, adpf, hr, hrv, hrs, hrh, charging, handback, screen_off;
+} g_slow;
+
+static void energy_slow_sample(const struct adapt *a, long now, int screen_off, int handback) {
+  if (g_slow.stamp && now - g_slow.stamp < SF_SENSOR_MS &&
+      g_slow.charging == a->charging && g_slow.handback == handback && g_slow.screen_off == screen_off) return;
+  g_slow.stamp = now;
+  g_slow.charging = a->charging;
+  g_slow.handback = handback;
+  g_slow.screen_off = screen_off;
+  g_slow.ma = batt_current_ma_now();
+  long uv = read_num("/sys/class/power_supply/battery/voltage_now");
+  g_slow.mw = g_slow.ma >= 0 && g_slow.ma < 20000 && uv >= 2500000 && uv <= 10000000
+                ? (long)((int64_t)g_slow.ma * uv / 1000000) : -1;
+  g_slow.psi = screen_off || handback ? -1 : psi_cpu_pct();
+  g_slow.skin = screen_off || handback ? -1 : skin_temp_c();
+  g_slow.adpf = screen_off || handback ? -1 : adpf_headroom();
+  g_slow.hrv = g_slow.hrs = g_slow.hrh = 0;
+  g_slow.hr = screen_off || handback ? -1 : vendor_headroom(&g_slow.hrv, &g_slow.hrs, &g_slow.hrh);
+  char status[32];
+  int discharge = !a->charging && !read_file("/sys/class/power_supply/battery/status", status, sizeof status) &&
+                  !strcmp(status, "Discharging");
+  energy_window_update(&g_energy_session, now, discharge && !screen_off && !handback ? g_slow.mw : -1);
+}
+
+static int g_daily_watch = -1;
+static void daily_watch_init(void) {
+  int fd = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
+  if (fd < 0) return;
+  int data = inotify_add_watch(fd, SF_DATADIR, IN_CLOSE_WRITE | IN_MOVED_TO | IN_DELETE);
+  int fg = inotify_add_watch(fd, "/data/user/0/com.mess1on.socfreqcap/files", IN_MOVED_TO | IN_DELETE);
+  if (data < 0 && fg < 0) close(fd);
+  else g_daily_watch = fd;
+}
+
+/* Wake for real config/foreground transitions, without a second policy thread. */
+static int daily_wait(int ms) {
+  long start = mono_ms();
+  long left = g_energy_relief ? g_release_window_until - start : ms;
+  if (g_energy_relief && left < ms) ms = left > 0 ? (int)left : 0;
+  long end = start + ms;
+  while (!g_stop && (left = end - mono_ms()) > 0) {
+    struct pollfd pfd = {g_daily_watch, POLLIN, 0};
+    int rc = poll(&pfd, 1, (int)left);
+    if (rc <= 0) break;
+    if (!(pfd.revents & POLLIN)) { close(g_daily_watch); g_daily_watch = -1; continue; }
+    union { struct inotify_event align; char bytes[4096]; } b;
+    ssize_t n = read(g_daily_watch, b.bytes, sizeof b.bytes);
+    for (size_t i = 0; n > 0 && i + sizeof(struct inotify_event) <= (size_t)n;) {
+      const struct inotify_event *e = (const void *)(b.bytes + i);
+      i += sizeof *e + e->len;
+      if (i > (size_t)n) break;
+      if (e->mask & IN_Q_OVERFLOW) return 1;
+      if (!e->len) continue;
+      if (!strcmp(e->name, "socfreq.conf") || !strcmp(e->name, "games.txt") ||
+          !strcmp(e->name, "app_modes.conf") || !strcmp(e->name, "app_categories.conf") || !strcmp(e->name, "pause")) return 1;
+      if (cfg.fg_acc && !strcmp(e->name, "fg_acc")) {
+        char pkg[PKG_LEN];
+        if ((e->mask & IN_DELETE) || (!fg_from_app(pkg, sizeof pkg) && strcmp(pkg, g_fg))) return 1;
+      }
+    }
+  }
+  return 0;
+}
+
 static void publish_status(void) {
   log_heartbeat();
   char buf[8192];
@@ -9488,12 +9692,12 @@ static void publish_status(void) {
   n = ps_append(buf, sizeof buf, n, "src=%s\ngsrc=%s\nfsmrs=%s\nfsmw=%d\n",
                 policy_source(), gpu_policy_source(),
                 g_sm.reason[0] ? g_sm.reason : "-", g_sm.wait);
+  const char *lim_gate = limiter_gate(screen_sig_read() == 0);
   n = ps_append(buf, sizeof buf, n,
-             "lim=%d\nlmsrc=%s\nlimt0=%ld\nliml0=%d\nlimt1=%ld\nliml1=%d\nlimt2=%ld\nliml2=%d\n"
+             "lim=%d\nlmsrc=%s\nlmwhy=%s\nlimt0=%ld\nliml0=%d\nlimt1=%ld\nliml1=%d\nlimt2=%ld\nliml2=%d\n"
              "supup=%d\nsupfall=%d\nsupbusy=%d\nsuprel=%d\n"
              "supstuck0=%ld\nsupstuck1=%ld\nsupstuck2=%ld\nsupstuck3=%ld\n",
-              limiter_active(),
-             g_lim_source,
+             !lim_gate, lim_gate ? "off" : g_lim_source, lim_gate ? lim_gate : "active",
              MAX_POLICY > 0 ? g_lim_target[0] : 0L, MAX_POLICY > 0 ? g_lim_load[0] : 0,
              MAX_POLICY > 1 ? g_lim_target[1] : 0L, MAX_POLICY > 1 ? g_lim_load[1] : 0,
              MAX_POLICY > 2 ? g_lim_target[2] : 0L, MAX_POLICY > 2 ? g_lim_load[2] : 0,
@@ -9503,9 +9707,28 @@ static void publish_status(void) {
              MAX_POLICY > 1 ? g_sup_stuck[1] : 0,
              MAX_POLICY > 2 ? g_sup_stuck[2] : 0,
              MAX_POLICY > 3 ? g_sup_stuck[3] : 0);
-  n = ps_append(buf, sizeof buf, n, "lmwant=%d\ngbo=%s\nhandoff_pending=%d\n",
-                cfg.limiter_sample, g_boost_status,
-                !strcmp(g_state, "game") && game_release_pending());
+  n = ps_append(buf, sizeof buf, n, "lmwant=%d\ngbo=%s\ngbo_src=%s\nhandoff_pending=%d\n",
+                cfg.limiter_sample, g_boost_status, g_boost_source,
+                !reclaim_caps_allowed() && game_release_pending());
+  int show_caps = reclaim_caps_allowed() && !strcmp(g_state, "normal");
+  for (int i = 0; show_caps && i < g_npol; i++) {
+    const struct policy *p = &g_pol[i];
+    char path[256];
+    snprintf(path, sizeof path, "%s/scaling_max_freq", p->dir);
+    const struct cap_record *r = cap_record_find(path);
+    long snap = cap_with_cat(p, p->cap);
+    int category = !g_screen_off && !p->cap_explicit && p->cat_cap > 0 && snap == p->cat_cap;
+    int lim = g_lim_target[i] > 0;
+    n = ps_append(buf, sizeof buf, n, "cpu_cap%d=%d,%ld,%ld,%ld,%s,%d\n", i, p->tier,
+                  category ? p->cap_cat_raw : p->cap_raw, lim ? g_lim_target[i] : snap,
+                  p->last_got, lim ? "aux" : p->cap_explicit ? "app" : category ? "category" : "base",
+                  r && r->settle_until != 0);
+  }
+  if (show_caps && g_gpu.ok) {
+    const struct cap_record *r = cap_record_find(g_gpu.backend == 2 ? g_gpu.pwr_node : g_gpu.max_node);
+    n = ps_append(buf, sizeof buf, n, "gpu_cap=%ld,%ld,%ld,%d,%d\n", g_gpu.requested, g_gpu.snapped,
+                  g_gpu.active, g_gpu.backend, (r && r->settle_until != 0) || g_gpu.mtk_settle_until != 0);
+  }
   int smart_live = cfg.strategy == 1 && !strcmp(g_state, "normal") && !g_screen_off;
   n = ps_append(buf, sizeof buf, n, "smart_cpu=%d\nsmart_gpu=%d\nsmart_temp=%d\n",
                 smart_live ? g_cpu_overall : -1, smart_live ? g_fsm_gpu : -1,
@@ -9516,20 +9739,22 @@ static void publish_status(void) {
   {
     struct adapt a;
     adapt_snapshot(&a);
-    long cur_ma = batt_current_ma_now();
-    long volt_uv = read_num("/sys/class/power_supply/battery/voltage_now");
-    long pw_mw = (cur_ma > 0 && volt_uv > 0)
-                   ? cur_ma * volt_uv / 1000000 : -1;
-    int psiv = psi_cpu_pct();
-    int hrv = 0, hrs = 0, hrh = 0;
-    int hr = vendor_headroom(&hrv, &hrs, &hrh);
+    long now = mono_ms();
+    int off = g_screen_off || screen_sig_read() == 0;
+    energy_slow_sample(&a, now, off, !reclaim_caps_allowed());
+    long cur_ma = g_slow.ma, pw_mw = g_slow.mw;
+    int psiv = g_slow.psi, hr = g_slow.hr, hrv = g_slow.hrv, hrs = g_slow.hrs, hrh = g_slow.hrh;
+    n = ps_append(buf, sizeof buf, n,
+        "energy_mj=%llu\nenergy_seconds=%ld\ntelemetry_ms=%ld\nlearn_gen=%u\nlearn_note=%s\nrelief=%d\n",
+        (unsigned long long)g_energy_session.mj, g_energy_session.covered_ms / 1000,
+        now - g_slow.stamp, g_lrn.generation, cfg.fsm_learn ? g_learning_note : "disabled", g_energy_relief);
     n = ps_append(buf, sizeof buf, n,
                "dlt=%d\nbatt=%d\nbcut=%d\nstall=%d\npsib=%d\navg10=%d\npsiv=%d\ntemp=%d\n"
                "skin=%d\nadpf=%d\nhr=%d\nhrv=%d\nhrs=%d\nhrh=%d\n"
                "cur=%ld\npw=%ld\nchg=%d\npsi=%d\nth=%d\npsifrz=%d\n",
             effective_delta(&a), a.capacity, a.batt_cut,
             (a.have_psi && a.psi_valid) ? a.stall : -1, a.base, a.avg10x100, psiv,
-            a.temp_m > 0 ? a.temp_m / 1000 : -1, skin_temp_c(), adpf_headroom(),
+            a.temp_m > 0 ? a.temp_m / 1000 : -1, g_slow.skin, g_slow.adpf,
             hr, hrv, hrs, hrh, cur_ma, pw_mw,
             a.charging, a.psi_steps,
             cfg.strategy == 1 ? 0 : a.th_steps,
@@ -9561,7 +9786,6 @@ static void cleanup(void) {
   dnd_release();
   if (!g_have_lock) return;
   boost_off_restore();
-  boost_restore_snapshot();
   big_offline_restore("退出");    /* 先让 governor/频率节点随核心恢复在线 */
   ktune_restore();
   log("停止，恢复启动前状态");
@@ -9572,6 +9796,17 @@ static void cleanup(void) {
   be_restore_cleanup();
   cap_restore_saved();
   mtk_restore_snapshot();
+  /* A submitted write can settle after SIGTERM. Keep ownership and retry
+   * before releasing permissions; unresolved offline nodes stay journaled. */
+  if (g_cap_records_n || access(MTK_GPU_SNAP, F_OK) == 0) {
+    long deadline = mono_ms() + CAP_SETTLE_MS + 100;
+    do {
+      usleep(100000);
+      cap_release_remaining(0);
+      cap_release_remaining(1);
+      mtk_restore_snapshot();
+    } while (mono_ms() < deadline && (g_cap_records_n || access(MTK_GPU_SNAP, F_OK) == 0));
+  }
   journal_restore(NODES_JOURNAL);
   cpuset_restore_all();             /* 字符串账本：cpuset 原掩码 */
   suppress_uclamp_max_restore();    /* 字符串账本：uclamp.max 原值 */
@@ -10258,7 +10493,7 @@ int main(int argc, char **argv) {
 
   
   journal_restore(NODES_JOURNAL);
-  boost_restore_snapshot();
+  boost_off_restore();
   ktune_restore();
   cpuset_restore_all();             /* 上次被 kill -9 时留下的 cpuset 原掩码 */
   suppress_uclamp_max_restore();    /* 上次被 kill -9 时留下的 uclamp.max 原值 */
@@ -10287,12 +10522,14 @@ int main(int argc, char **argv) {
       cfg.soff_interval, cfg.grace,
       cfg.screen_policy == SCREEN_UNCAP ? "交还系统"
       : cfg.screen_policy == SCREEN_CAP ? "保持封顶（轻巡检）" : "保持封顶");
-  apply_normal(1);
   heartbeat();
 
   long missing_since = 0; /* 前台丢失的起始秒，0 = 未丢失 */
   long ad_last = 0;       /* 上一次算实时偏移的时刻，用来量真实的巡检间隔 */
   uint64_t seen = cfg_stamp();
+  int daily_refresh = 1;
+  daily_watch_init();
+  g_energy_session.power = -1;
   for (; !g_stop;) {
     /* 每轮开头复位：这一轮只要偏移动过，后面几处 apply_normal 就得 force 写 */
     int adapt_changed = 0;
@@ -10362,6 +10599,7 @@ int main(int argc, char **argv) {
           continue;
         }
         leave_screen_off();
+        daily_refresh = 1;
         missing_since = 0;
       }
       /* ACTIVE：先看 sysfs 信号，熄屏后就不必再跑一次 dumpsys window。 */
@@ -10383,13 +10621,10 @@ int main(int argc, char **argv) {
       g_soff_pkg[0] = 0;
       g_idle_ema = 0;
       g_idle_hold = 0;
-      if (!strcmp(g_state, "full")) apply_normal(1);
+      daily_refresh = 1;
     }
     /* 灯亮才算一拍：熄屏轻巡检直接 continue，tick 不涨 */
     g_tick_n++;
-    sys_tune_tick();
-    boot_trim_tick();
-    bg_trim_tick((long)time(NULL));
     /* 实时偏移：每轮读一次 PSI / 最热温度传感器 / 充电态。 */
     {
       long anow = mono_sec();
@@ -10425,17 +10660,13 @@ int main(int argc, char **argv) {
     int game = fg_rc == 0 && is_game(fg);
     int held_game = !strcmp(g_state, "game") && !strcmp(g_reason, "game");
     if (held_game && !game) {
-      long now = mono_sec();
-      if (!missing_since) {
-        snprintf(g_fg, sizeof g_fg, "%s", fg);
-        missing_since = now;
-        log("  游戏离开前台，%d s 内仍保持交权", cfg.grace);
-      }
-      long left = cfg.grace - (now - missing_since);
-      if (left > 0) {
+      int exit_seen = fg_rc == 0 && fg[0] &&
+                      (strstr(fg, "launcher") || (!focus_aux(fg) && !is_game_overlay(fg)));
+      long left = game_grace_left(&missing_since, mono_sec(), cfg.grace, exit_seen);
+      if (left) {
         if (game_release_pending()) retry_game_release();
         publish_status();
-        sleep(left < cfg.interval ? left : cfg.interval);
+        sleep(left > 0 && left < cfg.interval ? left : cfg.interval);
         continue;
       }
       log("游戏已离开前台，恢复日用策略");
@@ -10452,13 +10683,41 @@ int main(int argc, char **argv) {
     int fg_changed = fg[0] && strcmp(fg, g_fg) != 0;
     if (fg[0]) snprintf(g_fg, sizeof g_fg, "%s", fg);
     else g_fg[0] = 0;
+    if (cfg_changed || cat_stamp0 != g_cat_stamp) {
+      g_ls.active = 0;
+      g_energy_relief = 0;
+      g_release_window_until = 0;
+      if (cfg.strategy == 1 && cfg.fsm_learn) {
+        lrn_load();
+        lrn_profile_adopt(lrn_profile());
+        if (g_lrn.persisted <= 0 || !strcmp(g_learning_note, "profile-changed")) lrn_save();
+      }
+    }
+    if (!cfg.strategy && fg_changed && !game && !g_screen_off && !g_chg_cache &&
+        cfg.limiter && cfg.limiter_apps && !suppress_on() && mono_ms() >= g_relief_cooldown) {
+      g_release_window_until = mono_ms() + SF_INTERACTIVE_MS;
+      g_relief_cooldown = mono_ms() + 5000;
+    }
     if (!game && (fg_changed || !fg[0] || g_chg_cache) && !strcmp(g_state, "normal"))
       limiter_release_nodes();
 
+    int mpct = 0, mbig = 0, mlit = 0, mgpu = 0;
+    int has_mode = !game && fg[0] && mode_lookup(fg, &mpct, &mbig, &mlit, &mgpu);
+    int is_full = has_mode && mpct == MODE_FULL;
+    int boost = 0;
+    const char *bwhy = "-";
+    if (!game && cfg.boot_full_s > 0 && boot_boost_active()) { boost = 1; bwhy = "boot"; }
+    else if (!game && cfg.screen_policy == SCREEN_KEEP && cfg.screen_uncap && !screen_awake()) {
+      boost = 1; bwhy = "screen";
+    }
+    int daily = !game && !boost && !is_full;
+    if (!daily || has_mode || screen_sig_read() == 0) g_ls.active = 0;
     /* 配置和偏移都看过之后，统一在这里重算生效封顶。 */
     /* 智能模式：每拍推进一次状态机。档位变了就走和"配置变了"同一条 */
     int smart_changed = 0;
-    if (cfg.strategy == 1 && !game) smart_changed = smart_tick(fg_changed, 0);
+    if (cfg.strategy == 1 && daily && !has_mode && screen_sig_read() != 0)
+      smart_changed = smart_tick(fg_changed, 0);
+    else if (g_energy_relief) { g_energy_relief = 0; smart_changed = 1; }
     if (smart_changed) cpu_min_refresh();
     /* 统一记录前台变化、状态切换与亮屏心跳。 */
     int cam_changed = fg[0] ? camera_hold_update(fg) : 0;
@@ -10471,7 +10730,7 @@ int main(int argc, char **argv) {
     if (cfg_changed || adapt_changed || smart_changed || cam_changed) {
       assign_pct(g_pol, g_npol);
       /* 配置变更时压制收口一次：天花板/下限回到新封顶，压制随后 */
-      if (cfg_changed && !game) {
+      if (cfg_changed && daily) {
         if (reclaim_caps_allowed()) {
           sup_exit();
           /* 进阶最低频改了：先按账本还原旧下限，再让巡逻按新目标写一次 */
@@ -10487,25 +10746,18 @@ int main(int argc, char **argv) {
       if (g_app_pct > 0 || g_app_big > 0 || g_app_little > 0)
         set_caps_tiers(g_app_pct, g_app_big, g_app_little,
                        g_app[0] ? g_app : "应用专属");
-      if (!game && reclaim_caps_allowed()) apply_normal(1);
+      if (daily && reclaim_caps_allowed()) apply_normal(1);
     }
 
     /* 切应用/冷启动时系统会重新写 input_boost_ms 和抬高 GPU 底频 */
-    if (fg_changed && suppress_on() && !g_sup_chg_pause && !game && reclaim_caps_allowed()) {
+    if (fg_changed && suppress_on() && !g_sup_chg_pause && daily && reclaim_caps_allowed()) {
       suppress_boost_apply();
       suppress_uclamp_apply();
       suppress_extra_apply();
-      boost_off_apply();
     }
     /* 切应用时厂商可能顺手重写 cgroup 参数；后台收口随前台变化补一次 */
-    if (fg_changed && cfg.bg_light && !game && reclaim_caps_allowed()) bg_light_apply();
+    if (fg_changed && cfg.bg_light && daily && reclaim_caps_allowed()) bg_light_apply();
 
-    /* 满血窗口：开机后前 N 秒、或（可选）熄屏期间。 */
-    int boost = 0;
-    const char *bwhy = "-";
-    if (cfg.boot_full_s > 0 && boot_boost_active()) { boost = 1; bwhy = "boot"; }
-    else if (cfg.screen_policy == SCREEN_KEEP && cfg.screen_uncap &&
-             !screen_awake())                        { boost = 1; bwhy = "screen"; }
 
     if (game) {
       missing_since = 0;
@@ -10518,7 +10770,7 @@ int main(int argc, char **argv) {
         retry_game_release();
       }
       publish_status();
-      sleep(cfg.interval);
+      daily_wait(cfg.interval * 1000);
       continue;
     }
 
@@ -10533,16 +10785,12 @@ int main(int argc, char **argv) {
                                             : "开机满血窗口，暂不封顶");
         snprintf(g_state, sizeof g_state, "game");
       }
+      else if (game_release_pending()) retry_game_release();
       publish_status();
-      sleep(cfg.interval);
+      daily_wait(cfg.interval * 1000);
       continue;
     }
 
-    /* 分应用档位。优先级 游戏名单 > 满血窗口 > 应用专属 > 全局百分比 */
-    int mpct = 0, mbig = 0, mlit = 0, mgpu = 0;
-    int has_mode = (!game && !boost && fg[0])
-                     ? mode_lookup(fg, &mpct, &mbig, &mlit, &mgpu) : 0;
-    int is_full = has_mode && mpct == MODE_FULL;
     /* keep 只影响熄屏：亮屏时按没有专属档位处理，继续走全局分档/学习。 */
     if (has_mode && (mpct == MODE_KEEP || mpct == MODE_SOFF)) has_mode = 0;
     int want_pct = (has_mode && !is_full && mpct > 0) ? mpct : 0;
@@ -10567,12 +10815,16 @@ int main(int argc, char **argv) {
         hand_back_full("应用设为满血，交还系统");
         snprintf(g_state, sizeof g_state, "game");
       }
+      else if (game_release_pending()) retry_game_release();
       publish_status();
-      sleep(cfg.interval);
+      daily_wait(cfg.interval * 1000);
       continue;
     }
     int returning = !strcmp(g_state, "game");
     if (returning) g_game[0] = 0;
+    sys_tune_tick();
+    boot_trim_tick();
+    bg_trim_tick((long)time(NULL));
 
     /* 封顶档位要不要换：只在数值变了时重算。 */
     int caps_changed = (want_pct != g_app_pct) ||
@@ -10592,17 +10844,17 @@ int main(int argc, char **argv) {
     if (gpu_changed) {
       if (want_gpu > 0) log("  封顶重算（%s 专属 GPU %d%%）", fg, want_gpu);
       else log("  GPU 回到全局 %d%%", cfg.gpu_pct);
-      if (!returning) apply_gpu_cap(1);
-    }
-    if (has_mode) {
-      int had_cat = g_cat_idx >= 0;
-      category_clear();
-      if (had_cat) cat_changed = 1;
     }
 
     missing_since = 0;
-    apply_normal(returning || caps_changed || adapt_changed || cat_changed);
-    if (cat_changed) apply_gpu_cap(1);
+    apply_normal(daily_refresh || returning || caps_changed || adapt_changed || cat_changed || gpu_changed);
+    daily_refresh = 0;
+    /* Evaluate after game/full handback, including when SCREEN_KEEP keeps caps at screen off. */
+    if (cfg.gpu_boost_off && !cfg.strategy && !g_screen_off) {
+      int sig = screen_sig_read();
+      if (sig > 0 || (sig < 0 && (cfg.screen_policy != SCREEN_KEEP || screen_awake()))) boost_off_apply();
+      else boost_off_restore();
+    } else boost_off_restore();
     gpu_patrol();
     int kt_style = kt_target_style();
     /* SCREEN_KEEP deliberately skips screen-state transitions for core caps. */
@@ -10610,16 +10862,20 @@ int main(int argc, char **argv) {
     ktune_apply(kt_style);
     kt_extra_apply(kt_style);
     suppress_gov_apply();
+    if (limiter_gate(screen_sig_read() == 0) && g_lim_sample_at) limiter_release_nodes();
     publish_status();
     /* 只在辅助调速器实际工作时增加 1s 采样；智能/游戏/插电保持原节奏。 */
     {
       struct adapt a;
       adapt_snapshot(&a);
-      if (limiter_active() && fg[0] && !a.charging) {
+      if (!limiter_gate(screen_sig_read() == 0)) {
         for (int k = 0; k < cfg.interval && !g_stop; k++) {
-          if (screen_sig_read() == 0) { limiter_release_nodes(); break; }
+          if (screen_sig_read() == 0) { limiter_release_nodes(); publish_status(); break; }
+          /* Leave this loop promptly on config change; the outer loop reclassifies. */
+          if (cfg_stamp() != seen) break;
           limiter_tick();
-          sleep(1);
+          publish_status();
+          if (daily_wait(1000)) break;
         }
       } else if (suppress_on() && !a.chg_on) {
         if (g_sup_chg_pause) {
@@ -10634,7 +10890,7 @@ int main(int argc, char **argv) {
         }
         for (int k = 0; k < cfg.interval && !g_stop; k++) {
           suppress_tick();
-          sleep(1);
+          if (daily_wait(1000)) break;
         }
       } else {
         if (suppress_on() && !g_sup_chg_pause) {
@@ -10643,14 +10899,16 @@ int main(int argc, char **argv) {
           log("动态封顶：充电中暂停（插电不封顶）");
         } else if (cfg.strategy == 1) {
           g_sup_chg_pause = 0;
-          sleep(kSmartTickSec);
+          daily_wait(kSmartTickSec * 1000);
         } else {
-          sleep(cfg.interval);
+          long remain = g_release_window_until - mono_ms();
+          daily_wait(remain > 0 && remain < cfg.interval * 1000L ? (int)remain : cfg.interval * 1000);
         }
       }
     }
   }
 
+  if (g_daily_watch >= 0) close(g_daily_watch);
   cleanup();
   return 0;
 }

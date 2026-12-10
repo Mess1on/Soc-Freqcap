@@ -57,7 +57,8 @@ object RootShell {
      * 拦的是绝对路径；`/system/bin/su` 在应用 mount namespace 里可能 stat 不到。
      */
     private val SU_PATHS = arrayOf(
-        "/system/bin/su", "/system/xbin/su", "/sbin/su", "/debug_ramdisk/su", "su"
+        "/system/bin/su", "/system/xbin/su", "/sbin/su", "/debug_ramdisk/su", "su",
+        "/data/adb/ksu/bin/su", "/data/adb/ap/bin/su", "/data/adb/magisk/su"
     )
 
     @Volatile

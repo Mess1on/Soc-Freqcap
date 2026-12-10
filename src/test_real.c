@@ -825,6 +825,54 @@ static int sf_beta9_checks(const char *dir) {
   if (write_text_file(max_path, "1200000\n")) return 2;
   g_cap_records_n = 0; cap_restore_saved();
   sf_check(read_num(max_path) == 1200000 && !g_cap_records_n, "崩溃恢复不抬厂商写入的低帽", NULL);
+  if (write_text_file(max_path, "2400000\n") || write_text_file(min_path, "1500000\n")) return 2;
+  cpu_cap_observe(&p, 2400000);
+  sf_check(cpu_cap_write(&p, max_path, 2400000, 1800000) > 0 &&
+           cpu_cap_write(&p, max_path, 1800000, 1600000) > 0 &&
+           floor_apply_tracked(min_path, 1500000, 900000) == 0, "日用、动态和下限改动共用所有权账本", NULL);
+  unlink(max_path);
+  cap_release_remaining(0); cap_release_remaining(1);
+  sf_check(g_cap_records_n == 2 && read_num(min_path) == 900000, "policy 暂时掉线保留交权记录", NULL);
+  if (write_text_file(max_path, "1600000\n")) return 2;
+  cap_release_remaining(0); cap_release_remaining(1);
+  sf_check(!g_cap_records_n && read_num(max_path) == 2400000 && read_num(min_path) == 1500000,
+           "节点回来后先交上限再还原下限", NULL);
+  if (floor_apply_tracked(min_path, 1500000, 900000) || write_text_file(min_path, "1100000\n")) return 2;
+  cap_release_remaining(1);
+  sf_check(!g_cap_records_n && read_num(min_path) == 1100000, "不覆盖系统更新后的下限", NULL);
+  if (write_text_file(max_path, "2400000\n") || write_text_file(min_path, "1500000\n")) return 2;
+  struct cap_record delayed = {.before=2400000, .previous=2400000, .wanted=1800000, .cpu=1,
+                               .settle_until=mono_ms()+CAP_SETTLE_MS};
+  snprintf(delayed.path, sizeof delayed.path, "%s", max_path);
+  if (cap_record_set(max_path, &delayed)) return 2;
+  sf_check(cpu_cap_sync(&p, max_path, -1) == CAP_SETTLING &&
+           cpu_cap_write(&p, max_path, 2400000, 1600000) < 0 && read_num(max_path) == 2400000,
+           "未确认时不重写；读不到节点仍保留请求", NULL);
+  g_cap_records_n = 0; cap_restore_saved();
+  sf_check(g_cap_records_n == 1 && cap_restore_pending(max_path),
+           "首写延迟经过崩溃恢复和游戏交还仍保留原帽", NULL);
+  if (write_num(max_path, 1800000)) return 2;
+  sf_check(!cap_restore_pending(max_path) && read_num(max_path) == 2400000,
+           "游戏交还在迟到写入出现后恢复原帽", NULL);
+  if (cap_record_set(max_path, &delayed) || write_num(max_path, 1800000)) return 2;
+  p.cap_yield_until = 0;
+  sf_check(cpu_cap_sync(&p, max_path, 1800000) == CAP_READY && cpu_cap_owned(&p, 1800000),
+           "日用迟到写入确认后才取得归属", NULL);
+  if (write_num(max_path, 2000000)) return 2;
+  sf_check(cpu_cap_write(&p, max_path, 2000000, 1700000) < 0 && read_num(max_path) == 2000000 &&
+           !g_cap_records_n && p.cap_yield_until > mono_ms(), "厂商改帽清归属并退避", NULL);
+  sf_check(lim_headroom(15, 82, 0) < 0 && lim_headroom(15, 40, 5) < 0 &&
+           lim_headroom(15, 40, -1) == 15 && lim_headroom(-1, 30, 0) < 0,
+           "平均低不掩盖单核饱和，排队或过期数据不收紧", NULL);
+  char opts[384];
+  snprintf(opts, sizeof opts, "%s/scaling_available_frequencies", dir);
+  snprintf(p.dir, sizeof p.dir, "%s", dir);
+  if (write_text_file(opts, "600000 1689600 1958400 3500000\n")) return 2;
+  sf_check(fixed_snap(&p, 1944000, 0) == 1958400 && fixed_snap(&p, 1944000, 1) == 1689600 &&
+           fixed_snap(&p, 300000, 2) == 600000, "日用最近档兼容，专属硬帽不向上吸附", NULL);
+  p.cap_explicit = 1; p.cat_cap = 1689600;
+  sf_check(cap_with_cat(&p, 1958400) == 1958400, "专属只覆盖明确指定的簇", NULL);
+  unlink(opts);
   unlink(max_path); unlink(min_path);
 
   if (write_text_file(node, "500\n")) return 2;
@@ -836,19 +884,85 @@ static int sf_beta9_checks(const char *dir) {
   g_gpu.max_owner.owned = 1;
   gpu_release_node(node, &g_gpu.max_owner);
   sf_check(!g_gpu.max_owner.owned && read_num(node) == 700, "GPU 外部更新后交权不再写节点", NULL);
+  memset(&g_gpu, 0, sizeof g_gpu);
+  snprintf(g_gpu.max_node, sizeof g_gpu.max_node, "%s/missing-max", dir);
+  snprintf(g_gpu.pwr_node, sizeof g_gpu.pwr_node, "%s", node);
+  g_gpu.tbl[0] = 900; g_gpu.tbl[1] = 600; g_gpu.ntbl = 2;
+  if (write_num(node, 0)) return 2;
+  write_gpu(600);
+  sf_check(g_gpu.backend == 2 && gpu_cap_readback() == 600, "GPU 主节点不可用时选择备用后端", NULL);
+  if (write_text_file(g_gpu.max_node, "900\n")) return 2;
+  write_gpu(600);
+  sf_check(g_gpu.backend == 2 && read_num(g_gpu.max_node) == 900 && read_num(node) == 1,
+           "主节点重新出现不来回写两个后端", NULL);
+  gpu_handoff();
+  sf_check(!g_gpu.backend && read_num(node) == 0 && read_num(g_gpu.max_node) == 900,
+           "交还备用后端只恢复模块写过的节点", NULL);
+  unlink(g_gpu.max_node);
+  memset(&g_gpu, 0, sizeof g_gpu);
 
-  if (write_text_file(node, "1\n")) return 2;
-  boost_off_node(node, 0, 0);
-  sf_check(read_num(node) == 0 && g_boost_owned && !strcmp(g_boost_status, "active"),
-           "KGSL 节点只关闭 boost 请求", NULL);
+  char kgsl[320], ged[320], legacy[320], snap[320], rec[400];
+  snprintf(kgsl, sizeof kgsl, "%s/dcvs_boost", dir);
+  snprintf(ged, sizeof ged, "%s/boost_gpu_enable", dir);
+  snprintf(legacy, sizeof legacy, "%s/custom_boost_gpu_freq", dir);
+  snprintf(snap, sizeof snap, "%s/gpu_boost.saved", dir);
+  sf_boost_kgsl = kgsl; sf_boost_ged = ged; sf_boost_legacy = legacy; sf_boost_snap = snap;
+  cfg.gpu_boost_off = 1;
+  if (write_text_file(legacy, "47\n")) return 2;
+  boost_off_apply();
+  sf_check(!strcmp(g_boost_status, "unsupported") && read_num(legacy) == 47,
+           "没有布尔开关时不会拿 GED 频率下限替代", NULL);
+  if (mkdir(kgsl, 0755)) return 2;
+  boost_off_apply();
+  sf_check(!strcmp(g_boost_status, "inaccessible"), "非普通节点不误报缺失", NULL);
+  rmdir(kgsl);
+  if (write_text_file(ged, "1 suffix\n")) return 2;
+  boost_off_apply();
+  sf_check(!strcmp(g_boost_status, "incompatible") && !g_boost_owned,
+           "不把未知格式误识别为布尔开关", NULL);
+  if (write_text_file(ged, "0\n")) return 2;
+  boost_off_apply();
+  sf_check(!strcmp(g_boost_status, "active") && !strcmp(g_boost_source, "ged") && !g_boost_owned,
+           "天玑已关闭可确认但不抢所有权", NULL);
   boost_off_restore();
-  sf_check(read_num(node) == 1 && !g_boost_owned, "关闭设置后恢复 boost 原值", NULL);
-  if (write_text_file(node, "12\n")) return 2;
-  boost_off_node(node, 99, 47);
-  sf_check(read_num(node) == 99 && g_boost_owned, "GED 写 99 取消 boost 请求", NULL);
-  if (write_text_file(node, "32\n")) return 2;
+  sf_check(read_num(ged) == 0 && !strcmp(g_boost_status, "paused"), "交权不主动开启已关闭的开关", NULL);
+  if (write_text_file(ged, "1\n")) return 2;
+  boost_off_apply();
+  sf_check(read_num(ged) == 0 && read_num(legacy) == 47 && g_boost_owned &&
+           !strcmp(g_boost_status, "active"), "GED 关闭抬频开关但不改变频率下限", NULL);
+  unlink(ged);
   boost_off_restore();
-  sf_check(read_num(node) == 32 && !g_boost_owned, "不覆盖厂商接管后的 boost 值", NULL);
+  sf_check(g_boost_owned && !strcmp(g_boost_status, "restore-pending") && !access(snap, F_OK),
+           "交权读不到时保留恢复账本", NULL);
+  if (write_text_file(ged, "0\n")) return 2;
+  boost_off_restore();
+  sf_check(read_num(ged) == 1 && !g_boost_owned && access(snap, F_OK), "节点恢复后重试交权", NULL);
+  if (write_text_file(kgsl, "1\n")) return 2;
+  boost_off_apply();
+  sf_check(read_num(kgsl) == 0 && read_num(ged) == 1 && g_boost_owned && !strcmp(g_boost_source, "kgsl"),
+           "KGSL 节点只关闭 DVFS Boost", NULL);
+  if (write_text_file(kgsl, "1\n")) return 2;
+  boost_off_apply();
+  boost_off_apply();
+  sf_check(read_num(kgsl) == 1 && !g_boost_owned && !strcmp(g_boost_status, "external") && access(snap, F_OK),
+           "不与厂商争抢同一 Boost 开关", NULL);
+  boost_off_restore();
+  boost_off_apply();
+  g_boost_owned = 0;  /* crash: only the disk record survives */
+  sf_check(!boost_restore_snapshot() && read_num(kgsl) == 1 && access(snap, F_OK), "崩溃后只恢复已记录的开关", NULL);
+  snprintf(rec, sizeof rec, "%s 12 99 47\n", legacy);
+  if (write_text_file(snap, rec)) return 2;
+  sf_check(!boost_restore_snapshot() && read_num(legacy) == 12, "升级恢复旧版保存的 GED 值", NULL);
+  if (write_text_file(snap, rec) || write_text_file(legacy, "32\n")) return 2;
+  sf_check(!boost_restore_snapshot() && read_num(legacy) == 32, "升级不覆盖厂商已修改的 GED 值", NULL);
+  sf_check(!strcmp(boost_write_result(-1, EACCES, 0, 1), "inaccessible") &&
+           !strcmp(boost_write_result(-1, EOPNOTSUPP, 0, 1), "ineffective") &&
+           !strcmp(boost_write_result(0, 0, 0, 1), "ineffective") &&
+           !strcmp(boost_write_result(0, 0, -1, -1), "inaccessible"),
+           "权限错误、驱动拒绝、回读不符和无法回读分别分类", NULL);
+  cfg.gpu_boost_off = 0;
+  boost_off_restore();
+  unlink(kgsl); unlink(ged); unlink(legacy);
 
   long quiet = 0;
   sf_check(!lim_should_trim(&quiet, 1000, 15, 0) && !lim_should_trim(&quiet, 3700, 15, 0) &&
@@ -884,6 +998,13 @@ static int sf_beta9_checks(const char *dir) {
   snprintf(g_state, sizeof g_state, "game");
   sf_check(!limiter_active(), "游戏禁止辅助调速器接管", NULL);
   snprintf(g_state, sizeof g_state, "normal");
+  g_chg_cache = 1;
+  sf_check(!strcmp(limiter_gate(0), "charging") && !strcmp(limiter_gate(1), "screen-off"),
+           "插电和熄屏不上报采样运行", NULL);
+  g_chg_cache = 0;
+  cfg.limiter_apps = 0;
+  sf_check(!strcmp(limiter_gate(0), "apps-off"), "区分普通应用采样被关", NULL);
+  cfg.limiter_apps = 1;
 
   g_sm.fsm = SMART_LIGHT_IDLE;
   g_core_peak = 90;
@@ -909,23 +1030,77 @@ static int sf_beta9_checks(const char *dir) {
 
   g_npkg = 1;
   snprintf(g_pkgs[0], PKG_LEN, "com.test.game");
-  char fg[PKG_LEN]; int live = -1;
-  FILE *w = sf_stream("Display: mDisplayId=0\nmCurrentFocus=Window{f u0 com.chat.app/.Popup}\n"
+  char fg[PKG_LEN];
+  FILE *w = sf_stream("mCurrentFocus=Window{f u0 com.vendor.gameassist/.Popup}\n"
                       "mTopFullscreenOpaqueWindowState=Window{g u0 com.test.game/.Main}\n");
-  sf_check(w && !fg_window_parse(w, fg, &live) && live && !strcmp(fg, "com.test.game"),
-           "未持有游戏也可从当前全屏窗口识别被小窗遮住的游戏", NULL);
+  sf_check(w && !fg_from_stream(w, fg) && !strcmp(fg, "com.test.game"),
+           "游戏助手浮窗下的全屏游戏仍可识别", NULL);
   if (w) fclose(w);
-  w = sf_stream("Display: mDisplayId=0\nmCurrentFocus=Window{f u0 com.android.launcher3/.Launcher}\n"
+  w = sf_stream("mCurrentFocus=Window{f u0 com.chat.app/.Main}\n"
+                "mFocusedApp=ActivityRecord{g u0 com.test.game/.Main}\n");
+  sf_check(w && !fg_from_stream(w, fg) && !strcmp(fg, "com.chat.app") && !is_game(fg),
+           "真实普通应用焦点优先于历史游戏窗口", NULL);
+  if (w) fclose(w);
+  w = sf_stream("mCurrentFocus=null\n");
+  sf_check(w && fg_from_stream(w, fg) < 0, "没有合法窗口时不确认前台", NULL);
+  if (w) fclose(w);
+  w = sf_stream("Display: mDisplayId=0\nmCurrentFocus=Window{a u0 com.android.launcher3/.Home}\n"
                 "mFocusedApp=ActivityRecord{g u0 com.test.game/.Main}\n"
                 "Display: mDisplayId=1\nmCurrentFocus=Window{g u0 com.test.game/.Mirror}\n");
-  sf_check(w && !fg_window_parse(w, fg, &live) && !live && !is_game(fg),
-           "桌面、历史焦点和虚拟屏不会启动游戏交权", NULL);
+  sf_check(w && !fg_from_stream(w, fg) && !is_game(fg), "虚拟屏与历史游戏焦点不接管", NULL);
   if (w) fclose(w);
   w = sf_stream("mFocusedApp=ActivityRecord{g u0 com.test.game/.Main}\n");
-  sf_check(w && !fg_window_parse(w, fg, &live) && !live,
-           "单独历史焦点不是游戏在前台的证据", NULL);
+  sf_check(w && fg_from_stream(w, fg) < 0, "单独历史焦点不是游戏证据", NULL);
   if (w) fclose(w);
+  long absent = 0;
+  sf_check(game_grace_left(&absent, 10, 3, 0) < 0 && !absent &&
+           game_grace_left(&absent, 20, 3, 1) == 3 && game_grace_left(&absent, 22, 3, 1) == 1 &&
+           game_grace_left(&absent, 23, 3, 1) == 0, "只有已确认退出才启动宽限", NULL);
   g_npkg = 0;
+  sf_check(energy_demand(25, 45, 40, -1) == 45 && energy_demand(25, -1, 90, -1) == 60 &&
+           energy_demand(-1, 90, 100, 0) == -1, "智能需求使用容量与峰值但不把缺测当空闲", NULL);
+  sf_check(energy_sample_gap(1000, 9001) && energy_sample_gap(1000, 1000) &&
+           !energy_sample_gap(1000, 9000), "重复与跨长间隔样本不能连成学习会话", NULL);
+  sf_check(energy_learn_delta(60, 25, 0) == 0 && energy_learn_delta(60, 10, 0) == 60 &&
+           energy_learn_delta(0, 30, 0) < 0, "有执行压力不把热信号误学成更低帽", NULL);
+  sf_check(energy_allow_relief(1, 1, 1, 0, 0, 0, 1) &&
+           !energy_allow_relief(1, 1, 1, 0, 1, 0, 1) &&
+           !energy_allow_relief(1, 1, 0, 0, 0, 0, 1) &&
+           !energy_allow_relief(1, 1, 1, 0, 0, 1, 1) &&
+           energy_relief_target(1600000, 1800000, 1) == 1800000 &&
+           energy_relief_target(1600000, 1800000, 0) == 1600000,
+           "撤浅帽受热、屏幕、低电和用户上限约束", NULL);
+  struct energy_window ew = {0};
+  energy_window_update(&ew, 1000, 1000);
+  energy_window_update(&ew, 6000, 2000);
+  energy_window_update(&ew, 11000, -1);
+  energy_window_update(&ew, 16000, 2000);
+  energy_window_update(&ew, 30000, 3000);
+  sf_check(ew.mj == 7500 && ew.covered_ms == 5000, "只积分相邻有效放电样本，不跨缺测、充电或长间隔", NULL);
+  uint64_t profile = lrn_profile();
+  int old_pct = cfg.pct[0];
+  cfg.pct[0]++;
+  sf_check(profile != lrn_profile(), "更改限频才更新学习代际指纹", NULL);
+  cfg.pct[0] = old_pct;
+  g_lrn.profile = profile;
+  g_lrn.alpha[0] = 800;
+  g_lrn.obs[0] = 800;
+  lrn_profile_adopt(profile + 1);
+  sf_check(g_lrn.alpha[0] == 650 && g_lrn.obs[0] == 200 && !g_ls.active,
+           "保留旧偏向但降权，不把它当同一配置的有效样本", NULL);
+  const char *legacy_learn = "0 800 40 1234 -6000 0 8 296\n";
+  char learn_got[256];
+  if (write_text_file(LRN_FILE, legacy_learn)) return 2;
+  memset(&g_lrn, 0, sizeof g_lrn);
+  lrn_load();
+  FILE *learn_fd = fopen(LRN_FILE, "rb");
+  if (!learn_fd) return 2;
+  size_t learn_n = fread(learn_got, 1, sizeof learn_got, learn_fd);
+  fclose(learn_fd);
+  sf_check(g_lrn.alpha[0] == 650 && g_lrn.obs[0] == 10 &&
+           learn_n == strlen(legacy_learn) && !memcmp(learn_got, legacy_learn, learn_n),
+           "只读状态加载学习记录不改写磁盘旧数据", NULL);
+  unlink(LRN_FILE);
 
   unlink(node);
   unlink(other);
@@ -1364,14 +1539,6 @@ int sf_test_main(void) {
 
   printf("\n== 探测节流 / 画像自动匹配 ==\n");
   {
-    int save = cfg.probe_cadence;
-    cfg.probe_cadence = 0;
-    sf_check(fg_window_ttl_s(1, 1, 0) == 0, "关掉节流 = 每轮复核窗口", NULL);
-    cfg.probe_cadence = 1;
-    sf_check(fg_window_ttl_s(1, 1, 1) == 3 && fg_window_ttl_s(1, 0, 0) == 10,
-             "游戏证据及时复核，窗口探测失败有退避", NULL);
-    cfg.probe_cadence = save;
-
     int save_prof = cfg.app_profile;
     cfg.app_profile = 1;
     memset(g_catpkgs, 0, sizeof g_catpkgs);
@@ -2006,19 +2173,6 @@ int sf_test_main(void) {
     sf_check(gpu_pwr_for(754000000L) == 2 && gpu_pwr_for(1000000000L) == 2
              && gpu_pwr_for(1716000000L) == 0,
              "MTK 吸附后的频率能映射到 OPP index", NULL);
-
-    /* 禁止 boost：天玑要写"最低频那一档的索引"，不能写死 0（0 常是最高频）。 */
-    sf_check(mtk_opp_lowest_index_text(
-                 "[00] freq: 1716000, volt:  85000\n"
-                 "[01] freq: 1393000, volt:  80000\n"
-                 "[07] freq:  260000, volt:  60000\n") == 7,
-             "索引不连续时按频率找最低档（7），不是表长-1 或 0", NULL);
-    sf_check(mtk_opp_lowest_index_text(
-                 "[00] freq = 260000\n[03] freq = 1716000\n") == 0,
-             "gpufreq v1 的 freq = 写法也认；0 真是最低频时就用 0", NULL);
-    sf_check(mtk_opp_lowest_index_text("[00] freq: 1716000\n") == 0 &&
-             mtk_opp_lowest_index_text("garbage") == -1,
-             "单行表取它自己；解析不到就返回 -1，不写节点", NULL);
 
     g_gpu = save;
   }

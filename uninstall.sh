@@ -35,7 +35,8 @@ stop_procs() {
   done
 }
 stop_procs TERM
-sleep 1
+# Give the daemon its bounded confirmation window before hard-stop fallback.
+sleep 5
 
 [ -f "$DAEMON" ] && "$DAEMON" uninstall 2>/dev/null
 # uninstall 子命令最多等旧实例 5 秒再强杀；仍活着的（二进制缺失、旧实例在长睡）
@@ -341,20 +342,28 @@ fi
 
 BOOST=/dev/soc_freqcap/gpu_boost.saved
 if [ -r "$BOOST" ]; then
-  read -r _bn _bb _bw _ba < "$BOOST"
+  read -r _bn _bb _bw _ba _bx < "$BOOST"
+  _valid=0
   case "$_bn" in
-    /sys/kernel/ged/hal/custom_boost_gpu_freq|/sys/class/kgsl/kgsl-3d0/dcvs_boost)
+    /sys/module/ged/parameters/boost_gpu_enable|/sys/class/kgsl/kgsl-3d0/dcvs_boost)
+      [ "$_bb:$_bw:$_ba" = '1:0:0' ] && _valid=1 ;;
+    /sys/kernel/ged/hal/custom_boost_gpu_freq)
+      # Old versions saved the GED floor; only replay their recorded change.
       case "$_bb" in
-        ''|*[!0-9]*) ;;
-        *) _bc=$(cat "$_bn" 2>/dev/null)
-           if [ -n "$_bc" ]; then
-             if [ "$_bc" = "$_bw" ] || [ "$_bc" = "$_ba" ]; then
-               printf '%s\n' "$_bb" > "$_bn" 2>/dev/null &&
-                 [ "$(cat "$_bn" 2>/dev/null)" = "$_bb" ] && rm -f "$BOOST"
-             else rm -f "$BOOST"; fi
-           fi ;;
+        ''|*[!0-9]*|????*) ;;
+        *) case "$_ba" in
+             -1) [ "$_bb" -le 255 ] && [ "$_bw" = 99 ] && _valid=1 ;;
+             ''|*[!0-9]*|????*) ;;
+             *) [ "$_bb" -le 255 ] && [ "$_bw" = 99 ] && [ "$_ba" -le 255 ] && _valid=1 ;;
+           esac ;;
       esac ;;
   esac
+  if [ "$_valid" = 1 ] && [ -z "$_bx" ] && _bc=$(cat "$_bn" 2>/dev/null) && [ -n "$_bc" ]; then
+    if [ "$_bc" != "$_bb" ] && { [ "$_bc" = "$_bw" ] || [ "$_bc" = "$_ba" ]; }; then
+      printf '%s\n' "$_bb" > "$_bn" 2>/dev/null &&
+        [ "$(cat "$_bn" 2>/dev/null)" = "$_bb" ] && rm -f "$BOOST"
+    else rm -f "$BOOST"; fi
+  fi
 fi
 
 # MTK GPU limit_table 快照：守护没走正常退出时先写回，再删。

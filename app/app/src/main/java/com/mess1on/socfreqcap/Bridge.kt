@@ -25,6 +25,9 @@ class Bridge(private val webView: WebView, private val activity: MainActivity) {
     fun moduleRoot(): String = activity.moduleRoot()
 
     @JavascriptInterface
+    fun moduleApi(): String = activity.moduleApi()
+
+    @JavascriptInterface
     fun isDemo(): Boolean = moduleRoot().isEmpty()
 
     @JavascriptInterface

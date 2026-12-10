@@ -5,11 +5,13 @@
 **按百分比给 CPU / GPU 封顶，进游戏自动交还系统**
 
 [![License](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/Version-V2.5-2f6bff.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-V2.6%20Beta1-2f6bff.svg)](CHANGELOG.md)
 [![Platform](https://img.shields.io/badge/Platform-Android%20%C2%B7%20arm64--v8a-3ddc84.svg)](#安装)
 [![Root](https://img.shields.io/badge/Root-KernelSU%20%7C%20Magisk%20%7C%20APatch-orange.svg)](#安装)
 
 适用于 KernelSU / Magisk / APatch 的调频模块，附带深度睡眠与独立 Android 控制端。
+
+版本：V2.6 Beta1（本地测试）
 
 作者：梦笙Mess1on & Ktwo　·　[文档](#文档)　·　[配置](#配置)　·　[许可](#许可)
 
@@ -77,11 +79,9 @@
 
 ## 更新
 
-管理器通过 `module.prop` 里的 `updateJson` 读 [update.json](update.json)，线上 `versionCode` 更大时在模块卡片标出新版。
+**V2.6 Beta1（26001）仅供本地测试。** 本版没有 `updateJson`，不会通过管理器查询在线更新。[update.json](update.json) 仅记录本地版本，不是稳定版更新清单，也不提供下载地址。待同版本 ZIP 和 APK 验证后，从管理器「从本地安装」选择该 ZIP。
 
-**V2.5 安装包：** [夸克网盘](https://pan.quark.cn/s/e746e5bdbb76)（模块 ZIP + 控制端 APK）。管理器使用 `update.json` 的地址；也可以下载 ZIP 后从管理器手动安装。
-
-更早版本仍可在 [releases/](releases/) 查找。发版流程见 [docs/cli.md](docs/cli.md) 的「版本检查」一节。
+**V2.5 历史安装包：** [夸克网盘](https://pan.quark.cn/s/e746e5bdbb76)（模块 ZIP + 控制端 APK），不是 V2.6 Beta1 升级包。更早版本见 [releases/](releases/)；正式发版流程见 [docs/cli.md](docs/cli.md) 的「版本检查」一节。
 
 ## 快速开始
 
