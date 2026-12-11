@@ -1171,8 +1171,14 @@ static void vmax_save(const char *name, long v) {
 }
 
 /* 观测到一次 scaling_max_freq：只往上抬，不往下改。 */
+static long hw_max_table_scan(const char *dir);
+
 static void vendor_max_observe(struct policy *p, long cur) {
   if (cur <= 0) return;
+  if (p->hw_max > 0 && cur > p->hw_max && !access(p->dir, F_OK)) {
+    long tbl = hw_max_table_scan(p->dir);
+    if (tbl > p->hw_max) { p->hw_max = tbl; log("%s 硬件上限纠正为 %ld", p->name, tbl); }
+  }
   if (p->hw_max > 0 && cur > p->hw_max) cur = p->hw_max;
   if (cur <= p->vendor_max) return;
   /* 一次性跳变太多也无所谓：高水位只会往上，最坏是记成硬件上限 */
@@ -1430,6 +1436,10 @@ static int ovr_policies(struct policy *out) {
     out[n].pol_no = policy_index(out[n].dir);
     snprintf(path, sizeof path, "%s/cpuinfo_max_freq", out[n].dir);
     out[n].hw_max = read_num(path);
+    {
+      long tbl = hw_max_table_scan(out[n].dir);
+      if (tbl > out[n].hw_max) out[n].hw_max = tbl;   /* 频点表才是真上限 */
+    }
     if (out[n].hw_max <= 0) out[n].hw_max = ovr_hw[i];
     snprintf(path, sizeof path, "%s/cpuinfo_min_freq", out[n].dir);
     out[n].hw_min = read_num(path);
@@ -1477,6 +1487,23 @@ static int detect_policies_raw(struct policy *out) {
 }
 
 /* 不能用 hw_max 去重来省事：同频但独立的 policy（例如部分 4+4 机型的 */
+/* 硬件上限必须取"频点表最大值"：开机早期 cpuinfo_max_freq 会被平台
+   临时压到 3.1G 之类，采信它会让所有百分比按错误基准换算。 */
+static long hw_max_table_scan(const char *dir) {
+  char path[300], buf[4096];
+  snprintf(path, sizeof path, "%s/scaling_available_frequencies", dir);
+  if (read_file(path, buf, sizeof buf)) return 0;
+  long best = 0;
+  char *save = NULL;
+  for (char *t = strtok_r(buf, " \n\t", &save); t; t = strtok_r(NULL, " \n\t", &save)) {
+    char *end = NULL;
+    long v = strtol(t, &end, 10);
+    if (end == t || v <= 0) continue;
+    if (v > best) best = v;
+  }
+  return best;
+}
+
 static int detect_policies(struct policy *out) {
   struct policy tmp[MAX_POLICY] = {0};
   int n = detect_policies_raw(tmp);
