@@ -8729,6 +8729,26 @@ static void retry_game_release(void) {
   }
 }
 
+
+/* 全量交还：把所有簇的上限抬回厂商高水位。
+ * 只处理"当前值等于本模块帽/自己写过的值"的簇，避免覆盖厂商更低限制。 */
+static void handoff_raise_caps(void) {
+  for (int i = 0; i < g_npol; i++) {
+    struct policy *p = &g_pol[i];
+    char path[256];
+    snprintf(path, sizeof path, "%s/scaling_max_freq", p->dir);
+    long cur = read_num(path);
+    long target = p->vendor_max;
+    if (target <= 0 || cur <= 0 || target <= cur) continue;
+    int mine = (p->max_owned == cur) || (p->cap > 0 && cur <= p->cap);
+    if (!mine) continue;
+    chmod(path, 0666);
+    if (!write_num(path, target)) {
+      cap_record_set(path, NULL);
+      log("%s 交还官方上限 %ld", p->name, target);
+    }
+  }
+}
 static void hand_back_full(const char *why) {
   g_ls.active = 0;
   g_energy_relief = 0;
@@ -8741,11 +8761,13 @@ static void hand_back_full(const char *why) {
   system_tuning_release();
   big_offline_restore("交还系统");
   ktune_restore();
+  kt_extra_apply(0);
   cpu_busy_invalidate();
   memset(g_lim_target, 0, sizeof g_lim_target);
   limiter_release_nodes();
   /* 先放掉 PPM/msm 第二道锁，否则 sysfs 写回硬件最高也会被厂商硬限压着。 */
   be_handback();
+  handoff_raise_caps();
   release_owned_caps(1);
   /* 调速器也属于"官方调度"：模块改过就还原成接管前的名字，没改过则不动。 */
   g_gov_release_pending = restore_governors_core(1) < 0;
@@ -9885,6 +9907,7 @@ static void cleanup(void) {
   if (g_gpu.mtk) mtk_restore_row();
   /* 第二道锁先放掉；否则 sysfs 写回原值会被厂商硬限压着。 */
   be_restore_cleanup();
+  handoff_raise_caps();
   cap_restore_saved();
   mtk_restore_snapshot();
   /* A submitted write can settle after SIGTERM. Keep ownership and retry
