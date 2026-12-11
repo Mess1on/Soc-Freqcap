@@ -69,6 +69,7 @@ function context(extra = {}) {
   };
   const bag = new Map();
   const s = {
+    URLSearchParams, location: { search: '' },
     document: dom, console: { log() {}, warn() {} }, history: { pushState() {}, replaceState() {} },
     addEventListener() {}, removeEventListener() {}, scrollTo() {}, innerHeight: 760,
     localStorage: { getItem: k => bag.get(k), setItem: (k,v) => bag.set(k,v), removeItem: k => bag.delete(k) },
@@ -88,8 +89,10 @@ function test(name, fn) { tests.push([name, fn]); }
 test('Game and sampler states distinguish actual handback, pause and missing samples', () => {
   const {t} = context();
   assert.match(t.stateInfo({state:'game',reason:'game',handoff_pending:'1'}).t, /正在交还/);
-  assert.match(t.stateInfo({state:'game',reason:'game',handoff_pending:'0'}).t, /已交还/);
+  assert.match(t.stateInfo({state:'game',reason:'game',handoff_pending:'0'}).t, /模块限制已交还/);
   assert.match(t.stateInfo({state:'game',reason:'game'}).t, /未确认/);
+  assert.doesNotMatch(t.stateInfo({state:'game',reason:'game',screen:'off',handoff_pending:'0'}).t, /游戏中/);
+  assert.match(t.stateInfo({state:'game',reason:'game',screen:'deep',handoff_pending:'1'}).t, /熄屏.*正在交还/);
   const c = {LIMITER:'1',LIMITER_SAMPLE:'3'};
   for (const [why, label] of [['charging','充电时暂停'],['smart','智能模式下暂停'],['screen-off','熄屏时暂停'],
     ['handback','系统接管期间暂停'],['dynamic','动态封顶运行中，辅助调速器暂停']])
