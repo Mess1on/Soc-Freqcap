@@ -11,7 +11,7 @@ def webUiAssets = ['index.html', 'soc-features.js', 'soc-context.js', 'soc-ai-pr
 def webUiOutput = layout.buildDirectory.dir('generated/webUiAssets')
 
 // Build-time public endpoint only. Do not put keys in an APK build property.
-def socApiBase = (project.findProperty('socApiBase') ?: '').toString().trim().replaceFirst('/$', '')
+def socApiBase = (project.findProperty('socApiBase') ?: 'https://120.55.64.192/socfreq/v1').toString().trim().replaceFirst('/$', '')
 if (socApiBase && !(socApiBase ==~ /https:\/\/[a-zA-Z0-9](?:[a-zA-Z0-9.-]*[a-zA-Z0-9])?(?::[0-9]{1,5})?\/socfreq\/v1/)) {
     throw new GradleException('socApiBase must be an HTTPS host and /socfreq/v1')
 }
