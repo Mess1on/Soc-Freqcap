@@ -10829,6 +10829,11 @@ int main(int argc, char **argv) {
         continue;
       }
       log("游戏已离开前台，恢复日用策略");
+      /* 宽限期走完就复位状态：还原若仍有残留（GPU/cpuset 等），
+         交给 retry_game_release 在后台继续重试，界面不应一直停在“交还中”。 */
+      snprintf(g_state, sizeof g_state, "normal");
+      snprintf(g_reason, sizeof g_reason, "-");
+      publish_status();
     }
     if (game) {
       daily_refresh = 1; /* configuration may have changed while writers were frozen */
