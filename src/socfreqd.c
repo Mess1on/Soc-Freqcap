@@ -8742,7 +8742,6 @@ static void handoff_raise_caps(void) {
     if (target <= 0 || cur <= 0 || target <= cur) continue;
     int mine = (p->max_owned == cur) || (p->cap > 0 && cur <= p->cap);
     if (!mine) continue;
-    chmod(path, 0666);
     if (!write_num(path, target)) {
       cap_record_set(path, NULL);
       log("%s 交还官方上限 %ld", p->name, target);
@@ -9890,6 +9889,19 @@ static void publish_status(void) {
   g_status_len = n;
 }
 
+/* 对齐 KTU：模块不持有节点权限。这里只清历史版本留下的 0666。 */
+static void perms_reclaim_world_writable(void) {
+  int n = 0;
+  for (int i = 0; i < g_npol; i++) {
+    char path[256];
+    struct stat st;
+    snprintf(path, sizeof path, "%s/scaling_max_freq", g_pol[i].dir);
+    if (stat(path, &st)) continue;
+    if ((st.st_mode & 0777) == 0666) { chmod(path, 0644); n++; }
+  }
+  if (n) log("已收回 %d 个节点的 0666（恢复 0644）", n);
+}
+
 /* 清理                                                               */
 
 static void cleanup(void) {
@@ -10631,6 +10643,7 @@ int main(int argc, char **argv) {
   }
   topology_save();
   cap_backend_init();
+  perms_reclaim_world_writable();
   system_tuning_release(); /* Recover first; never pre-apply Wi-Fi tuning before foreground classification. */
   assign_pct(g_pol, g_npol);
   detect_gpu(0);
