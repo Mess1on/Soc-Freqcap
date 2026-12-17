@@ -1,0 +1,51 @@
+.fas-card{ overflow-wrap:anywhere; }
+.fas-card .row{ padding:12px 0; }
+.fas-card .thread-mark{ flex:none; width:40px; height:40px; border-radius:12px; }
+.fas-card .row .lbl span{ margin-top:3px; }
+.fas-card .thread-info{ padding:10px 0; }
+#fasState{ font-weight:600; color:var(--text); margin-right:8px; }
+#fasGames .row{ border-top:.5px solid var(--line); }
+#fasGames .ico{ flex:none; display:grid; place-items:center; width:40px; height:40px; overflow:hidden;
+  border-radius:11px; color:var(--accent); background:var(--accent-soft); font-weight:650; }
+#fasGames .ico img{ width:100%; height:100%; object-fit:cover; }
+#fasGames .ico.fas-stamp{ color:#fff; font-size:19px; background:linear-gradient(140deg,#559aff,#3441bd); }
+#fasGames .row:nth-child(3n+2) .ico.fas-stamp{ background:linear-gradient(140deg,#28cbb2,#12688e); }
+#fasGames .row:nth-child(3n) .ico.fas-stamp{ background:linear-gradient(140deg,#ffae47,#cf3965); }
+#fasRescan,#fasApps{ color:var(--accent); font-size:var(--fs-sub); min-height:44px; flex:none; }
+#fasRescan{ margin:-7px 0 -7px auto; }
+#fasNote{ margin:0; }
+#fasNote.bad{ color:var(--danger); }
+.fas-help{ display:flex; gap:8px; align-items:center; justify-content:space-between; }
+.fas-help,#fasLast{ color:var(--text-2); font-size:var(--fs-sub); line-height:1.55; margin:6px 4px; overflow-wrap:anywhere; }
+#fasLast{ white-space:pre-line; }
+/* 高级调节：标题和读数可换行，滑杆只占两侧触摸区以外的宽度。 */
+#fasTuneToggle{ min-height:50px; gap:8px; }
+#fasTuneToggle .chev{ transition:transform var(--dur) var(--ease); }
+#fasTuneToggle[aria-expanded="true"] .chev{ transform:rotate(90deg); }
+#fasTunePanel{ padding-bottom:14px; }
+#fasTunePanel p,#fasTuneState,.fas-tune-rec{ color:var(--text-2); font-size:var(--fs-sub); line-height:1.5; }
+.fas-tune-item{ border-top:1px solid var(--line); padding:12px 0; }
+.fas-tune-head,.fas-tune-foot,.fas-tune-bar{ display:flex; align-items:center; gap:8px; }
+.fas-tune-head{ flex-wrap:wrap; row-gap:2px; }
+.fas-tune-head b{ font-weight:600; }
+.fas-tune-head output{ margin-left:auto; font-weight:650; color:var(--accent); }
+.fas-tune-rec{ margin-top:2px; font-size:var(--fs-mini); }
+.fas-tune-bar{ margin:2px 0; }
+.fas-tune-bar .slider{ flex:1; min-width:0; height:40px; margin:0; }
+.fas-tune-bar button{ flex:none; width:44px; height:44px; border-radius:var(--r-sm); font-size:21px;
+  color:var(--accent); background:var(--accent-soft); }
+.fas-tune-bar button:active{ background:var(--surface-3); }
+.fas-tune-bar :disabled{ opacity:.45; }
+#fasTunePreview{ border-radius:var(--r-sm); background:var(--accent-soft); padding:11px 12px; margin:0 0 12px; }
+.fas-tune-samples{ display:flex; flex-wrap:wrap; gap:4px 12px; margin-top:5px; }
+.fas-tune-samples b{ flex:auto; font-size:var(--fs-sub); }
+#fasTunePanel #fasTuneLimit{ color:var(--text); margin-top:4px; }
+.fas-tune-foot{ flex-wrap:wrap; }
+.fas-tune-foot .btn{ flex:1 0 100px; font-size:14px; height:auto; min-height:44px; padding:6px; }
+#fasTuneMsg{ flex:1; min-width:0; }
+#fasTuneDiscard{ min-height:44px; font-size:var(--fs-sub); color:var(--accent); }
+@media(max-width:380px){
+  .fas-card.card.list{ padding:0 12px; }
+  .fas-card .row{ gap:9px; }
+  .fas-card .thread-head{ font-size:14px; gap:6px; }
+}
