@@ -98,6 +98,27 @@ function fasTuneContext(native) {
   const writes = () => calls.filter(([cmd])=>cmd==='conf_set_many');
   return {...env, config, mock, slide, writes};
 }
+test('FAS 手动目标支持高刷和自定义帧档，保存后回读，旧接口保持五项',async()=>{
+  const {t,find,slide,writes,config}=fasTuneContext();
+  config.FAS_TARGET_FPS='0';t.store.status.fas_tune_api='3';
+  await t.refreshConf();t.openAdv('fas');await tick();find('fasTuneToggle').onclick();
+  assert.equal(find('fasTargetValue').textContent,'自动');
+  assert.equal(find('fasLine165').textContent,'165 帧档 → 162.250 FPS');
+  assert.equal(find('fasLine185').textContent,'185 帧档 → 181.917 FPS');
+  find('fasTargetPlus').onclick();assert.equal(find('fasTarget').value,'24');
+  find('fasTargetMinus').onclick();assert.equal(find('fasTarget').value,'0');
+  find('fasPick165').onclick();assert.equal(find('fasTargetValue').textContent,'165 FPS');
+  assert(find('fasLine120').hidden && !find('fasLine165').hidden);
+  slide('fasTarget',173);assert.equal(find('fasLineCustom').textContent,'173 帧档 → 170.117 FPS');
+  find('fasPick185').onclick();t.renderModeStatus();assert.equal(find('fasTarget').value,'185');
+  assert.equal(writes().length,0);await find('fasTuneSave').onclick();
+  assert.equal(writes()[0].length,7);assert(writes()[0].includes('FAS_TARGET_FPS=185'));
+  assert.equal(t.store.conf.FAS_TARGET_FPS,'185');assert.equal(config.FAS_ENABLED,'0');
+  find('fasTuneReset').onclick();await find('fasTuneSave').onclick();assert.equal(config.FAS_TARGET_FPS,'0');
+  t.store.status.fas_tune_api='2';t.renderModeStatus();find('fasTuneToggle').onclick();
+  assert(!find('fasTarget'));assert(find('fasMargin'));
+});
+
 test('FAS 高级调节需独立端、双能力和合法完整五键，旧一键开关不受影响', async () => {
   const {t,find,calls} = fasTuneContext();
   const c=t.store.conf, s=t.store.status;
@@ -138,7 +159,7 @@ test('FAS 智能模式仅可查看高级调节，策略或状态任意一端限�
   assert.deepEqual(calls,[['fas_games']]);
 });
 
-test('FAS 高级调节默认不生成表单，展开后可精调并实时换算三档保护线及上下限', async () => {
+test('FAS 高级调节默认不生成表单，展开后可精调并实时换算各档保护线及上下限', async () => {
   const {t,find,all,slide,text,writes,game} = fasTuneContext();
   t.openAdv('fas'); await tick();
   const toggle=find('fasTuneToggle'), panel=find('fasTunePanel');

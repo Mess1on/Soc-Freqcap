@@ -36,6 +36,7 @@ function fasReason(key) {
     charging:'充电保护', pressure:'CPU 压力过高或无法读取', topology:'无法核实调频域', activity:'等待主调频域稳定',
     residency:'无法核实线程驻留，暂不调频', low_target:'低帧目标高于当前均帧保护线', observe:'只采集呈现帧，不写频率',
     protected:'满血或开机保护，交还系统', unconfirmed:'未能确认稳定帧档', shift:'帧档变化，等待重新识别',
+    refresh:'当前刷新率不足以支持目标帧率', fps_mismatch:'实测帧档与手动目标不符，未试降',
     frequency:'没有可安全降低的频率', handoff:'等待日常限频交权', thread:'等待线程恢复', target:'帧率不稳定',
     drop:'检测到掉帧，撤回调频', external:'其他策略已接管', readback:'频率回读未确认', config:'设置变更或不可用',
     ok:'', cooldown:'冷却中，暂不调频'};
@@ -62,7 +63,7 @@ function fasReport(p) {
   else if (!live) state = '守护未运行或已暂停';
   else if (s.fas_mode !== enabled) state = '等待守护确认';
   else if (enabled === '0') { state = '已关闭'; detail = '可提前选择参与的游戏'; }
-  else if (s.fas_state === 'observe' && (!fasGame(s) || s.fas_tune_api !== '2' || s.fas_exclusive !== '0' ||
+  else if (s.fas_state === 'observe' && (!fasGame(s) || !['2','3'].includes(s.fas_tune_api) || s.fas_exclusive !== '0' ||
            s.fas_effective !== '0' || s.fas_pending !== '0' || s.handoff_pending !== '0' || s.fas_target !== '0' ||
            s.fas_actual !== '0' || s.fas_base !== '0' || s.fas_policy !== '-')) state = '等待守护确认';
   else {
@@ -94,7 +95,7 @@ function renderFas(body) {
   add(row,'span','thread-mark').innerHTML = FUNC_ICONS.fas;
   var label = add(row,'div','lbl');
   add(label,'b',null,'FAS 帧感调频');
-  add(label,'span',null,'自动识别帧档，掉帧时撤回调频');
+  p.targetLabel=add(label,'span',null,'自动识别帧档，掉帧时撤回调频');
   var master = makeSwitch(false,function (on) {
     if (!fasOpen(p) || !fasSupported() || fasSmart() || fasBusy()) return;
     if (on === (store.conf.FAS_ENABLED === '1')) return;
@@ -125,6 +126,11 @@ function renderFas(body) {
 }
 
 /* 高级调节仅在独立端确认能力后开放；预览使用同一套参数定义。 */
+var fasTargetField={key:'FAS_TARGET_FPS',id:'fasTarget',label:'目标帧率',min:0,max:240,rec:0,auto:24,unit:' FPS',
+  hint:'按游戏实际帧档选择，非屏幕刷新率。可选自动或 24–240 FPS。未匹配时不试降，不解锁游戏帧率。'};
+var fasExamples=[60,90,120,144,165,180,185,200,240];
+function fasManual() { return DEMO || store.status.fas_tune_api==='3'; }
+function fasFields() { return fasManual() ? [fasTargetField].concat(fasTuneFields) : fasTuneFields; }
 var fasTuneFields = [
   {key:'FAS_MARGIN_60_X10', id:'fasMargin', label:'帧率余量', min:0, max:30, rec:10,
     hint:'以 60 帧为基准。余量 1.0 在 90 帧时放宽 1.5 FPS，在 120 帧时放宽 2 FPS。', unit:' FPS'},
@@ -132,18 +138,18 @@ var fasTuneFields = [
     hint:'正值收紧，负值放宽。每 1‰ 对应 60 帧档的 0.060 FPS。', unit:'‰', signed:true},
   {key:'FAS_CORRECT', id:'fasCorrect', label:'实时修正', min:0, max:1, rec:1, flag:true,
     hint:'试降后按短窗均帧和较慢的 10% 帧判断是否提前撤回。关闭后仍保留严重掉帧保护。'},
-  {key:'FAS_LOW_FPS', id:'fasLow', label:'1% Low 目标', min:0, max:240, rec:0, auto:true, unit:' FPS',
+  {key:'FAS_LOW_FPS', id:'fasLow', label:'1% Low 目标', min:0, max:240, rec:0, auto:5, unit:' FPS',
     hint:'自动适配帧档与非整数节拍。手动可选 5–240 FPS；目标高于当前均帧保护线时不试降。'},
   {key:'FAS_OBSERVE', id:'fasObserve', label:'仅观察', min:0, max:1, rec:0, flag:true,
     hint:'打开总开关后只测呈现帧，不改 CPU 上限，不暂停游戏线程分配。关闭此项才允许 FAS 试降。'}
 ];
 var fasTuneDraft = {};
 function fasTuneValid(f,v) {
-  return typeof v === 'string' && /^(0|-?[1-9]\d*)$/.test(v) && +v >= f.min && +v <= f.max && (!f.auto || !+v || +v>=5);
+  return typeof v === 'string' && /^(0|-?[1-9]\d*)$/.test(v) && +v >= f.min && +v <= f.max && (!f.auto || !+v || +v>=f.auto);
 }
 function fasTuneSupported() {
-  return fasSupported() && store.status.fas_tune_api === '2' &&
-    fasTuneFields.every(function (f) { return fasTuneValid(f,store.conf[f.key]); });
+  return fasSupported() && (fasManual() || store.status.fas_tune_api === '2') &&
+    fasFields().every(function (f) { return fasTuneValid(f,store.conf[f.key]); });
 }
 function fasTuneFormat(f,v) {
   if (f.flag) return +v ? '开启' : '关闭';
@@ -153,7 +159,7 @@ function fasTuneFormat(f,v) {
 /* 只覆盖改过的字段；刷新、折叠、返回时保留未提交值，其他项始终跟随配置。 */
 function fasTuneValues(defaults) {
   var values = {};
-  fasTuneFields.forEach(function (f) {
+  fasFields().forEach(function (f) {
     var k = f.key;
     values[k] = defaults ? String(f.rec) : fasTuneDraft[k] != null ? fasTuneDraft[k] : store.conf[k];
   });
@@ -192,7 +198,8 @@ function fasTuneEntry(p) {
 function buildFasTune(p) {
   var add = fasNode, panel = p.tunePanel, ui = p.tuneUI = {};
   add(panel,'p','thread-info','对所有参与的游戏生效。FAS 关闭时也可预调，不会改变总开关或游戏选择。');
-  fasTuneFields.forEach(function (f) {
+  ui.manual=fasManual();
+  fasFields().forEach(function (f) {
     var item = add(panel,'div','fas-tune-item'), head = add(item,'div','fas-tune-head');
     add(head,'b',null,f.label);
     var ctl = ui[f.key] = {};
@@ -218,7 +225,7 @@ function buildFasTune(p) {
         var b = add(bar,'button',null,delta < 0 ? '−' : '+',f.id+(delta < 0 ? 'Minus' : 'Plus'));
         b.setAttribute('aria-label',f.label+(delta < 0 ? '减少' : '增加')+(f.auto ? '一档' : fasTuneFormat(f,1).replace(/^\+/,'')));
         b.onclick = function () {
-          if (!b.disabled) edit(f.auto && +ctl.input.value===0 ? 5 : f.auto && +ctl.input.value===5 && delta<0 ? 0 : +ctl.input.value + delta);
+          if (!b.disabled) edit(f.auto && +ctl.input.value===0 ? f.auto : f.auto && +ctl.input.value===f.auto && delta<0 ? 0 : +ctl.input.value + delta);
         };
         return b;
       }
@@ -227,19 +234,29 @@ function buildFasTune(p) {
       input.type = 'range'; input.min = f.min; input.max = f.max; input.step = 1;
       input.setAttribute('aria-label',f.label);
       input.addEventListener('input',function () {
-        if (f.auto && +input.value>0 && +input.value<5) input.value=+input.value<3?'0':'5';
+        if (f.auto && +input.value>0 && +input.value<f.auto) input.value=+input.value<f.auto/2?'0':String(f.auto);
         edit(input.value);
       });
       ctl.plus = step(1);
+    }
+    if (f===fasTargetField) {
+      var presets=add(item,'div','fas-targets');
+      ctl.presets=[0].concat(fasExamples).map(function(fps){
+        var btn=add(presets,'button',null,fps?String(fps):'自动','fasPick'+fps);
+        btn.setAttribute('aria-label',fps?fps+' FPS':'自动识别');
+        btn.onclick=function(){if(!btn.disabled) edit(fps);};
+        return {fps:fps,btn:btn};
+      });
     }
     ctl.input.id = f.id;
     add(item,'p',null,f.hint,f.id+'Hint');
     ctl.input.setAttribute('aria-describedby',f.id+'Hint');
     if (f.key === 'FAS_TARGET_PM') {
       var box = add(panel,'div',null,null,'fasTunePreview');
-      add(box,'p',null,'静态均帧保护线示例，并非锁帧');
+      ui.caption=add(box,'p',null,'静态均帧保护线示例，并非锁帧');
       var samples = add(box,'div','fas-tune-samples');
-      [60,90,120].forEach(function (fps) { ui[fps] = add(samples,'b',null,null,'fasLine'+fps); });
+      fasExamples.forEach(function (fps) { ui[fps] = add(samples,'b',null,null,'fasLine'+fps); });
+      ui.custom=add(samples,'b',null,null,'fasLineCustom');
       ui.limit = add(box,'p',null,null,'fasTuneLimit');
     }
   });
@@ -254,14 +271,14 @@ function buildFasTune(p) {
   ui.reset.onclick = function () {
     if (!fasTuneEditable(p)) return;
     var rec = fasTuneValues(true);
-    fasTuneDraft = fasTuneFields.some(function (f) { return rec[f.key] !== store.conf[f.key]; }) ? rec : {};
+    fasTuneDraft = fasFields().some(function (f) { return rec[f.key] !== store.conf[f.key]; }) ? rec : {};
     updateFasTune(p);
   };
   ui.save = add(actions,'button','btn primary','保存调节','fasTuneSave');
   ui.save.onclick = function () {
     if (!fasTuneEditable(p) || ui.save.disabled) return;
     var values = fasTuneValues();
-    if (!fasTuneFields.every(function (f) { return fasTuneValid(f,values[f.key]); })) return;
+    if (!fasFields().every(function (f) { return fasTuneValid(f,values[f.key]); })) return;
     var work = commit(values,{now:true});
     updateFas();
     return work;
@@ -271,20 +288,28 @@ function buildFasTune(p) {
 /* 保持原节点与输入焦点；只在展开时刷新数值，不把轮询当作重新进入页面。 */
 function updateFasTune(p) {
   var supported = fasTuneSupported(), ui = p.tuneUI;
+  p.targetLabel.textContent=supported && fasManual() ? '目标帧率：'+fasTuneFormat(fasTargetField,store.conf.FAS_TARGET_FPS)+' · 在高级调节中设置' : '自动识别帧档，掉帧时撤回调频';
+  if (ui && ui.manual!==fasManual()) {
+    p.tunePanel.innerHTML=''; p.tunePanel.hidden=true; p.tuneToggle.setAttribute('aria-expanded','false');
+    ui=p.tuneUI=null; delete fasTuneDraft.FAS_TARGET_FPS;
+  }
   p.tuneSlot.hidden = !supported;
   if (!supported) return;
   if (!p.tuneToggle) fasTuneEntry(p);
   var values = fasTuneValues(), smart = fasSmart(), busy = fasBusy();
   var waiting = uncertain && uncertain.patch.FAS_MARGIN_60_X10 != null;
   var writing = saving && inFlight.FAS_MARGIN_60_X10 != null;
-  var dirty = fasTuneFields.some(function (f) { return values[f.key] !== store.conf[f.key]; });
+  var dirty = fasFields().some(function (f) { return values[f.key] !== store.conf[f.key]; });
   var state = waiting ? '待确认' : writing ? '核验中…' : smart ? '只读' : dirty ? '未保存' : values.FAS_OBSERVE === '1' ? '仅观察' : '';
   if (p.tuneState.textContent !== state) p.tuneState.textContent = state;
   if (!ui || p.tunePanel.hidden) return;
   var locked = smart || busy;
-  fasTuneFields.forEach(function (f) {
+  fasFields().forEach(function (f) {
     var ctl = ui[f.key], input = ctl.input, v = values[f.key];
     input.disabled = locked;
+    if (ctl.presets) ctl.presets.forEach(function(x){
+      x.btn.disabled=locked; x.btn.setAttribute('aria-pressed',String(+v===x.fps));
+    });
     if (f.flag) { input.checked = v === '1'; return; }
     ctl.minus.disabled = locked || +v === f.min;
     ctl.plus.disabled = locked || +v === f.max;
@@ -299,10 +324,15 @@ function updateFasTune(p) {
   /* 和守护一样先算比例，再夹紧；显示值不参与控制。 */
   var scale = 3 * (1000 + +values.FAS_TARGET_PM) - 5 * +values.FAS_MARGIN_60_X10;
   var notes = [], blocked = [];
-  [60,90,120].forEach(function (fps) {
+  var target=+values.FAS_TARGET_FPS || 0;
+  ui.caption.textContent=target?'所选目标的均帧保护线，并非锁帧':'自动识别 · 常见帧档保护线示例，并非锁帧';
+  fasExamples.forEach(function(fps){ui[fps].hidden=!!target && target!==fps;});
+  ui.custom.hidden=!target || fasExamples.includes(target);
+  (target?[target]:fasExamples).forEach(function (fps) {
     var line = fps * clamp(scale,2850,3000) / 3000;
     var text = fps+' 帧档 → '+line.toFixed(3)+' FPS';
-    if (ui[fps].textContent !== text) ui[fps].textContent = text;
+    var output=ui[fps] || ui.custom;
+    if (output.textContent !== text) output.textContent = text;
     if (+values.FAS_LOW_FPS > line) blocked.push(fps);
   });
   if (scale <= 2850 || scale >= 3000) notes.push(scale <= 2850 ? '已达帧档的 95% 下限。' : '已达原帧档上限。');

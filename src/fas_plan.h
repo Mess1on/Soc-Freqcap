@@ -13,8 +13,8 @@
 #define FAS_EXCLUSIONS 512
 #define FAS_PKG_BYTES 160
 /* 帧率余量以 60 帧为基数，非 MHz；仅观察和控制共用呈现帧统计。 */
-struct fas_tuning { int margin_x10,trim_pm,correct,low_fps,observe; };
-static const struct fas_tuning fas_defaults={10,0,1,0,0};
+struct fas_tuning { int margin_x10,trim_pm,correct,low_fps,observe,target_fps; };
+static const struct fas_tuning fas_defaults={10,0,1,0,0,0};
 
 /* 不把小数目标取整后再作通过判断。 */
 struct fas_goal { double avg; int low; };
@@ -116,16 +116,19 @@ static enum fas_sample fas_decode(struct fas_ring *ring,char *text,int64_t now,s
  * 例如 120 Hz 下，60 帧是稳定的两拍，90 帧则可能是一拍、两拍交错。
  * 只在无限制时定档；升档或明显加速先结束旧会话，不猜测新目标。 */
 struct fas_cadence {
-  int fps, candidate, votes, n, faster;
+  int fps, candidate, votes, n, faster, requested;
   int64_t span, vote_span, dt[320];
 };
 static int fas_band(const struct fas_cadence *c,int64_t period) {
-  static const int rates[]={24,25,30,40,45,48,50,60,72,75,80,90,96,100,120,144,165,180,200,240};
+  static const int rates[]={24,25,30,40,45,48,50,60,72,75,80,90,96,100,120,144,165,180,185,200,240};
   if (c->n<8 || c->n>320 || c->span<300*FAS_MS || c->span>1400*FAS_MS ||
       period<3*FAS_MS || period>100*FAS_MS) return 0;
   double measured=c->n*1e9/c->span, best=0.012; int fps=0;
-  for(size_t i=0;i<sizeof rates/sizeof rates[0];i++) {
-    int f=rates[i]; if(period*f>1020*FAS_MS) continue;
+  /* 手动值只增加候选，不能覆盖更匹配的实际帧档，也不能把屏幕 Hz 当 FPS。 */
+  size_t count=sizeof rates/sizeof rates[0];
+  for(size_t i=0;i<=count;i++) {
+    int f=i<count?rates[i]:c->requested;
+    if(f<24 || f>240 || period*f>1020*FAS_MS) continue;
     double err=measured/f-1; if(err<0) err=-err;
     if (err<best) {best=err;fps=f;}
   }
@@ -153,7 +156,9 @@ static int fas_band(const struct fas_cadence *c,int64_t period) {
     if (drift>hi) hi=drift;
   }
   if (uniform && regular*100>=96*c->n) return fps;
-  if (!fractional || c->n<16 || lower<1 || turns-lower<.09 || turns-lower>.91 || one<2 || two<2 ||
+  /* 185 Hz 下的 60/90/180 FPS 会出现稀疏慢拍。保留双拍证据与相位校验，
+   * 不再因小数部分接近整数而一律拒绝。 */
+  if (!fractional || c->n<16 || lower<1 || one<2 || two<2 ||
       one+two!=c->n || hi-lo>1.09) return 0;
   return fps;
 }
@@ -169,7 +174,7 @@ static struct fas_goal fas_goals_for(int fps,int64_t period,const struct fas_tun
   double avg=fps*scale/3000.0;
   int low=t->low_fps ? t->low_fps : (fps*4+4)/5;
   int64_t frame=1000000000LL/fps,count=(frame+period/50)/period;
-  if(!t->low_fps && count>=1 && frame-count*period>period/20) {
+  if(!t->low_fps && count>=1 && frame-count*period>period/50) {
     int paced=(int)(990000000LL/((count+1)*period));
     if(paced<low) low=paced;
   }
@@ -185,7 +190,10 @@ static int fas_learn(struct fas_cadence *c,const struct fas_batch *b,int64_t per
     c->dt[c->n++]=dt; c->span+=dt;
   }
   /* 只按完整批次投票，避免一批数据被拆成多张票。 */
-  if(c->span>=300*FAS_MS && (c->n>=8 || c->span>=1100*FAS_MS)) {
+  /* 高刷分数节拍需要更长的观测窗，减少首尾半拍导致的误判。已定档后
+   * 仍按原短窗保护升档和掉帧；整拍的高帧游戏不额外等待。 */
+  int mixed=!c->fps && period<7000000 && c->n*period*100<c->span*99;
+  if(c->span>=(mixed?650:300)*FAS_MS && (c->n>=8 || c->span>=1100*FAS_MS)) {
     int band=fas_band(c,period);
     int64_t span=c->span;
     double speed=c->n*1e9/span;

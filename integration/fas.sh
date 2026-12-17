@@ -1,5 +1,18 @@
 FAS_FILE="$DATA/fas_excluded.txt"
-FAS_TUNE_KEYS='FAS_MARGIN_60_X10 FAS_TARGET_PM FAS_CORRECT FAS_LOW_FPS FAS_OBSERVE'
+FAS_TUNE_KEYS='FAS_MARGIN_60_X10 FAS_TARGET_PM FAS_CORRECT FAS_LOW_FPS FAS_OBSERVE FAS_TARGET_FPS'
+TUNE_AWK='
+  function tune_rule(k,a,b,d) { tune_min[k]=a; tune_max[k]=b; tune_default[k]=d }
+  BEGIN {
+    tune_rule("FAS_MARGIN_60_X10", 0, 30, 10)
+    tune_rule("FAS_TARGET_PM", -50, 10, 0)
+    tune_rule("FAS_CORRECT", 0, 1, 1)
+    tune_rule("FAS_LOW_FPS", 0, 240, 0)
+    tune_rule("FAS_TARGET_FPS", 0, 240, 0)
+    tune_rule("FAS_OBSERVE", 0, 1, 0)
+  }
+  function tune_valid(k,v) {
+    return (k in tune_default) && v ~ /^(0|-?[1-9][0-9]?[0-9]?)$/ && v+0 >= tune_min[k] && v+0 <= tune_max[k] && (k!="FAS_LOW_FPS" || v==0 || v+0>=5) && (k!="FAS_TARGET_FPS" || v==0 || v+0>=24)
+  }'
 fas_status() {
   # 与守护 CLOCK_BOOTTIME 一致，离线夹具复用已有的设备根目录前缀。
   read -r _up _idle 2>/dev/null < "${SOCFREQ_CONTEXT_ROOT:-}/proc/uptime" || _up=
@@ -37,7 +50,7 @@ fas_status() {
     {
       k=substr($0,1,index($0,"=")-1); key[NR]=k; row[NR]=$0
       # 能力只来自同一份状态文件的唯一声明，重复或错误值不能影响原有生效判断。
-      if (k=="fas_tune_api") { tune_count++; tune_v2=($0=="fas_tune_api=2"); next }
+      if (k=="fas_tune_api") { tune_count++; tune_v2=($0 ~ /^fas_tune_api=[23]$/); next }
       if (k=="fas_api") api_count++
       if (k in v && k ~ /^(fas_|cpu_cap|handoff_pending$|state$|reason$|screen$|strat$)/) bad=1
       v[k]=substr($0,length(k)+2)

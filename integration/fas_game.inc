@@ -24,7 +24,8 @@
           if (held!=fas.held || begin>=report) { publish_status();report=begin+700; }
           if (g_stop || !fas_fresh()) {fas_leave("config");break;}
           heartbeat();
-          long rest=begin+(fas.ring.period<6000000?300:410)-mono_ms();
+          /* 165 Hz 及以上预留帧环余量，避免跨 128 条后丢失上一批锚点。 */
+          long rest=begin+(fas.ring.period<=6200000?300:410)-mono_ms();
           if (daily_wait(rest<60?60:(int)rest)) {fas_leave("config");break;}
           /* 先等到下一采样点再复核线程，避免观察模式重入时立刻重复消费上一帧。 */
           if (!fas_reserved && cfg.thread_alloc_game && mono_ms()-fas.thread_check>=3000) break;

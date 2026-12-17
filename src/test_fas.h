@@ -104,7 +104,28 @@ static void sf_fas_plan_checks(void) {
   stats=fas_measure(&epoch);
   FCHK(stats.avg>59.49 && stats.avg<59.52 && stats.low>34.27 && stats.low<34.30,"保留孤立长帧并用最慢 4 个间隔算 1% Low");
   /* 先逐档核对整数节拍，再单独检查高刷新率下的分数节拍。 */
-  const int bands[]={24,25,30,40,45,48,50,60,72,75,80,90,96,100,120,144,165,180,200,240};
+  /* 按屏幕节拍量化时间戳，模拟每批帧数和相位变化。 */
+  const int paced[][2]={{165,60},{165,90},{165,120},{165,144},{185,60},{185,90},
+                        {185,120},{185,144},{185,165},{185,180},{185,185},{165,165},{185,110}};
+  for(size_t i=0;i<sizeof paced/sizeof paced[0];i++) {
+    int hz=paced[i][0],fps=paced[i][1],frame=0;
+    int64_t period=1000000000LL/hz;
+    struct fas_cadence sample={.requested=fps==110?110:0};
+    for(int step=1;step<=30 && !sample.fps;step++) {
+      data.n=0;
+      while(frame<step*fps*3/10) {
+        int ticks=(frame+1)*hz/fps-frame*hz/fps;
+        data.dt[data.n++]=ticks*period;frame++;
+      }
+      if(fas_learn(&sample,&data,period,0)<0) break;
+    }
+    if(sample.fps!=fps) fprintf(stderr,"cadence %dHz/%dFPS got %d\n",hz,fps,sample.fps);
+    FCHK(sample.fps==fps,"高刷整拍、分数拍及手动非内置档按呈现定档");
+  }
+  FCHK(fas_goals_for(165,6060606,&fas_defaults).avg==162.25 &&
+       fas_goals_for(185,5405405,&fas_defaults).avg>181.91 &&
+       fas_goals_for(180,5405405,&fas_defaults).low==91,"高刷保护线及稀疏慢拍的低帧线");
+  const int bands[]={24,25,30,40,45,48,50,60,72,75,80,90,96,100,120,144,165,180,185,200,240};
   for(unsigned i=0;i<sizeof bands/sizeof *bands;i++) {
     struct fas_cadence c={0};int f=bands[i];data.n=1;
     for(int j=0;j<f*3;j++) {
@@ -163,6 +184,7 @@ static void sf_fas_plan_checks(void) {
 #define FT_TOKEN "ActivityRecord{fa33 u0 org.example.play/.Game t7}"
 #define FT_LAYER "SurfaceView[org.example.play/.Game](BLAST)#88"
 static int ft_stop_source=-1,ft_hidden,ft_hot,ft_calls;
+static int ft_hz=100;
 static int ft_fake_dump(enum fas_source src,const char *layer,char *out,size_t cap) {
   ft_calls++;
   if ((int)src==ft_stop_source) return 0;
@@ -178,9 +200,10 @@ static int ft_fake_dump(enum fas_source src,const char *layer,char *out,size_t c
     case FAS_LIST: snprintf(out,cap,FT_LAYER "\n");break;
     case FAS_LATENCY: {
       if (!layer || strcmp(layer,FT_LAYER)) return 0;
-      int n=snprintf(out,cap,"10000000\n");
-      for(int j=60;j>=0;j--)
-        n+=snprintf(out+n,cap-n,"1 %lld 3\n",(long long)fas_mock_clock-j*10000000LL);
+      long long period=1000000000LL/ft_hz;
+      int n=snprintf(out,cap,"%lld\n",period);
+      for(int j=127;j>=0;j--)
+        n+=snprintf(out+n,cap-n,"1 %lld 3\n",(long long)fas_mock_clock-j*period);
       break;
     }
     case FAS_THERMAL: snprintf(out,cap,"IsStatusOverride: false\nThermal Status: %d\nHAL Ready: true\n",ft_hot?2:0);break;
@@ -216,7 +239,7 @@ static int ft_batch(int index) {
   char buf[256];
   snprintf(buf,sizeof buf,"cpu0\n1000000 1\n1600000 %d\ncpu2\n1000000 %d\n",100+index*25,50+index*3);
   sf_ta_file(TA_PROC "/100/time_in_state",buf);
-  fas_mock_clock+=400*FAS_MS;
+  fas_mock_clock+=(ft_hz*4/10)*(1000000000LL/ft_hz);
   if (fas.usage.at) fas.usage.at=mono_ms()-800;
   if(fas.stable_ms) fas.stable_ms=mono_ms()-4000;
   return fas_poll();
@@ -308,6 +331,31 @@ static void ft_snapshot_checks(void) {
   sf_ta_file(FT_MAX,"2000000\n");g_pol[0]=saved;
   unlink(g_msm_max_path);g_msm_ok=0;*g_msm_max_path=0;
   unlink(SNAP_FQM "/fqm_enable");unlink(SNAP_FQM "/fqm_dump_enable");unlink(SNAP_FQM "/fqm_dump");rmdir(SNAP_FQM);
+}
+static void ft_high_refresh_checks(void) {
+  char text[256];
+  const int speeds[]={165,185,240};
+  for(int i=0;i<3;i++) {
+    ft_hz=speeds[i];
+    snprintf(text,sizeof text,"STRATEGY=cap\nFAS_ENABLED=1\nFAS_TARGET_FPS=%d\n",ft_hz);
+    sf_ta_file(CFG_FILE,text);
+    FCHK(ft_trial() && fas.cadence.fps==ft_hz && fas.tune.target_fps==ft_hz && fas.goal.avg>120,
+         "手动高帧目标完成采样链路与模拟单域试降");
+    fas_leave("config");
+    FCHK(!g_cap_records_n && read_num(FT_MAX)==2000000,"高帧退出撤回试降");
+  }
+  ft_hz=165;
+  sf_ta_file(CFG_FILE,"STRATEGY=cap\nFAS_ENABLED=1\nFAS_TARGET_FPS=185\n");
+  FCHK(!ft_trial() && !strcmp(fas_reason,"refresh") && !g_cap_records_n,"165 Hz 不能以 185 FPS 为由试降");
+  sf_ta_file(CFG_FILE,"STRATEGY=cap\nFAS_ENABLED=1\nFAS_TARGET_FPS=120\n");
+  FCHK(!ft_trial() && !strcmp(fas_reason,"fps_mismatch") && !g_cap_records_n,"真实 165 帧不能误用手动 120 帧目标");
+  const char *bad[]={"23","241","0185","185.0","165\nFAS_TARGET_FPS=185",""};
+  for(size_t i=0;i<sizeof bad/sizeof bad[0];i++) {
+    snprintf(text,sizeof text,"STRATEGY=cap\nFAS_ENABLED=1\nFAS_TARGET_FPS=%s\n",bad[i]);
+    sf_ta_file(CFG_FILE,text);struct fas_tuning tune;
+    FCHK(!fas_read_config(&tune),"损坏或重复目标不回落自动控制");
+  }
+  ft_hz=100;fas_leave("config");
 }
 static void ft_observation_checks(void) {
   char report[2048];
@@ -420,6 +468,7 @@ static int sf_fas_checks(void) {
   FCHK(!fas_begin(stamp) && !ft_calls,"旧版开关不授予自动调频权限");
   sf_ta_file(CFG_FILE,"STRATEGY=cap\nFAS_ENABLED=1\n");
   ft_snapshot_checks();ft_residency_checks();ft_observation_checks();
+  ft_high_refresh_checks();
   sf_ta_file(CFG_FILE,"STRATEGY=cap\nFAS_ENABLED=1\n");stamp=cfg_stamp();
   FCHK(fas_begin(stamp) && fas_reserved && !access(GAME_LIST,F_OK),"新开关自动匹配已识别的名单游戏");
   int ok=1;for(int i=0;i<10;i++) ok &= ft_batch(i);

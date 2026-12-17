@@ -44,6 +44,10 @@
 .fas-tune-foot .btn{ flex:1 0 100px; font-size:14px; height:auto; min-height:44px; padding:6px; }
 #fasTuneMsg{ flex:1; min-width:0; }
 #fasTuneDiscard{ min-height:44px; font-size:var(--fs-sub); color:var(--accent); }
+.fas-targets{ display:grid; grid-template-columns:repeat(auto-fit,minmax(56px,1fr)); gap:6px; margin:6px 0; }
+.fas-targets button{ min-height:40px; border-radius:12px; background:var(--surface-2); color:var(--text); font-weight:600; }
+.fas-targets button[aria-pressed="true"]{ background:var(--accent); color:#fff; }
+.fas-targets button:disabled{ opacity:.55; }
 @media(max-width:380px){
   .fas-card.card.list{ padding:0 12px; }
   .fas-card .row{ gap:9px; }

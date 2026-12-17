@@ -1,3 +1,32 @@
+static int cfg_lookup(const char *text, const char *key, char *out) {
+  size_t len = strlen(key);
+  int auth = !strcmp(key,"FAS_ENABLED") || !strcmp(key,"FAS_TARGET_FPS") || !strcmp(key,"THREAD_ALLOC") ||
+             !strcmp(key,"THREAD_ALLOC_GAME") || !strcmp(key,"FAS_OBSERVE") || !strcmp(key,"STRATEGY");
+  int found = 0;
+  for (const char *p=text; p && *p;) {
+    const char *end = strchr(p, '\n');
+    if (!end) end = p + strlen(p);
+    const char *k = p;
+    p = *end ? end+1 : end;
+    while (k<end && isspace((unsigned char)*k)) k++;
+    if ((size_t)(end-k) <= len || memcmp(k,key,len)) continue;
+    if (k[len]!='=') {
+      /* 仅观察不能因为等号前误加了空格就被当作缺省的控制模式。 */
+      if ((!strcmp(key,"FAS_OBSERVE") || !strcmp(key,"FAS_TARGET_FPS")) &&
+          isspace((unsigned char)k[len])) return out ? -1 : 0;
+      continue;
+    }
+    if (!out) return 0;
+    const char *v=k+len+1;
+    if (auth && found) return -1;
+    if (v==end && !auth) continue;
+    if (end-v >= 512) return -1;
+    memcpy(out,v,end-v); out[end-v]=0;
+    if (!auth) return 0;
+    found=1;
+  }
+  return found ? 0 : -1;
+}
 /* 只接受规范的十进制整数，配置文件被手工写坏时按项使用推荐值。 */
 static int tune_option(const char *p,int lo,int hi,int fallback) {
   if(!*p || strlen(p)>3) return fallback;
@@ -27,6 +56,12 @@ static int fas_read_config(struct fas_tuning *tune) {
       *spec[i].value=tune_option(v,spec[i].lo,spec[i].hi,*spec[i].value);
   }
   if (tune->low_fps<5) tune->low_fps=0;
+  /* 旧配置缺项表示自动。显式目标损坏或重复时不能静默改用其他档位。 */
+  if (!cfg_lookup(text,"FAS_TARGET_FPS",NULL)) {
+    int fps=cfg_lookup(text,"FAS_TARGET_FPS",v) ? -1 : tune_option(v,0,240,-1);
+    if (fps && fps<24) ok=0;
+    else tune->target_fps=fps;
+  }
   /* 仅观察是禁写承诺：重复或损坏的显式值不能退回控制模式。 */
   if (!cfg_lookup(text,"FAS_OBSERVE",NULL) && (cfg_lookup(text,"FAS_OBSERVE",v) ||
       (strcmp(v,"0") && strcmp(v,"1")))) ok=0;

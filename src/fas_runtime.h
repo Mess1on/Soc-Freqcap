@@ -194,6 +194,8 @@ static const char *fas_apply(void) {
 
 /* 所有长窗必须由同图层、同活动的新增间隔构成。短窗只能提前撤，不能提前下发。 */
 static const char *fas_feedback(const struct fas_batch *batch) {
+  /* 只把用户选择当作预期帧档。观察仍上报实际档位，控制必须等两者匹配。 */
+  fas.cadence.requested=fas.tune.target_fps;
   if(fas.tune.observe) {
     /* 观察只用已核验的新增呈现时间，既不依赖 CPU 驻留，也不会进入试降分支。 */
     if(fas.held || fas.exclusive || fas_reserved) return "config";
@@ -209,12 +211,14 @@ static const char *fas_feedback(const struct fas_batch *batch) {
   }
   if(!fas.exclusive || !fas_reserved) return "config";
   int had=fas.cadence.fps;
+  if (fas.tune.target_fps && fas.ring.period*fas.tune.target_fps>1020*FAS_MS) return "refresh";
   int learned=fas_learn(&fas.cadence,batch,fas.ring.period,fas.held);
   if(learned<0) return "shift";
   if(!learned || !had) {
     /* 定档这一批只用于学习，不能同时作为通过稳帧检验的样本。 */
     if (!learned && mono_ms()-fas.start_ms>12000) return "unconfirmed";
     if(learned) {
+      if (fas.tune.target_fps && fas.cadence.fps!=fas.tune.target_fps) return "fps_mismatch";
       fas.goal=fas_goals_for(fas.cadence.fps,fas.ring.period,&fas.tune);
       if(fas.goal.avg<=0 || fas.goal.low<=0) return "config";
       if(fas.goal.low>fas.goal.avg) return "low_target";
@@ -331,7 +335,7 @@ static size_t fas_report(char *b,size_t cap,size_t n) {
   long live=valid?fas_node(&g_pol[fas.domain],"scaling_max_freq"):0;
   struct fas_stats stats=fas.last.count?fas.last:fas_measure(&fas.epoch);
   char a[24],l[24],pa[24],pl[24];
-  n=ps_append(b,cap,n,"fas_api=2\nfas_tune_api=2\nfas_fps=%d\nfas_last_fps=%d\n",fas.cadence.fps,fas_history.fps);
+  n=ps_append(b,cap,n,"fas_api=2\nfas_tune_api=3\nfas_fps=%d\nfas_last_fps=%d\n",fas.cadence.fps,fas_history.fps);
   return ps_append(b,cap,n,"fas_mode=%d\nfas_state=%s\nfas_reason=%s\nfas_at=%ld\n"
     "fas_frames=%d\nfas_avg=%s\nfas_low=%s\nfas_policy=%s\nfas_base=%ld\nfas_target=%ld\nfas_actual=%ld\n"
     "fas_effective=%d\nfas_pending=%d\nfas_exclusive=%d\nfas_last_pkg=%s\nfas_last_avg=%s\n"

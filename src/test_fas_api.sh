@@ -114,6 +114,16 @@ A conf_keys > "$T/out"
 for field in $tune_defaults; do has "${field%%=*}"; done
 tune_read $tune_defaults FAS_ENABLED=0 INTERVAL=8
 check cmp -s "$C" "$T/orig"
+# 新版目标与微调、低帧线分离；旧文件不落盘，六项可一次提交。
+tune_read FAS_TARGET_FPS=0
+for fps in 24 120 144 165 180 185 200 239 240 0; do
+  expect 'OK 6' conf_set_many $tune_defaults FAS_TARGET_FPS=$fps
+  tune_read FAS_TARGET_FPS=$fps FAS_ENABLED=0
+done
+for fps in -1 1 23 241 0185 165.0 +185; do reject conf_set_many FAS_ENABLED=1 FAS_TARGET_FPS=$fps; done
+reject conf_set_many FAS_TARGET_FPS=165 FAS_TARGET_FPS=185
+printf 'STRATEGY=cap\nFAS_ENABLED=1\nFAS_TARGET_FPS=165\nFAS_TARGET_FPS=185\n' > "$C"
+A conf_get > "$T/out"; has FAS_ENABLED=0
 cp "$T/orig" "$C"
 expect 'OK 0' conf_import_many FAS_MARGIN_X10=-7 FAS_TRIM_PM=12 FAS_LOW_PCT=81 FAS_COOLDOWN_S=15
 check cmp -s "$C" "$T/orig"
@@ -318,6 +328,8 @@ while IFS= read -r line; do has "$line"; done < "$T/base"
 absent '^(fas_secret|fas_last_extra)='
 # 同一个 fas_api=2 的新旧守护必须可区分，不能跨快照沿用、根据配置补值或从硬件导出推断。
 absent '^fas_tune_api='
+cp "$T/base" "$S"; printf 'fas_tune_api=3\n' >> "$S"; A status > "$T/out"
+has fas_tune_api=3; has fas_effective=1
 cp "$T/base" "$S"; printf 'fas_tune_api=2\n' >> "$S"; A status > "$T/out"
 has fas_api=2; has fas_tune_api=2; has fas_effective=1
 sed 's/^fas_state=.*/fas_state=observe/;s/^fas_reason=.*/fas_reason=observe/;s/^fas_exclusive=.*/fas_exclusive=0/;s/^fas_effective=.*/fas_effective=0/;s/^fas_policy=.*/fas_policy=-/;s/^fas_base=.*/fas_base=0/;s/^fas_target=.*/fas_target=0/;s/^fas_actual=.*/fas_actual=0/;/,fas,/d' "$T/base" > "$S"
