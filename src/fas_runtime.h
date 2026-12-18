@@ -11,6 +11,9 @@ struct fas_session {
   struct fas_tuning tune; /* 一个会话同一组阈值，热重载先撤回再重建。 */
   struct fas_cadence cadence;
   struct fas_correction correction;
+  struct fas_profile rule;
+  struct fas_dynamic control;
+  int base_temp,rechecked,misses,changes;
   struct fas_ring ring;
   struct fas_epoch epoch;
   struct fas_stats last;
@@ -18,8 +21,8 @@ struct fas_session {
   struct fas_map map;
   struct stat node;
   long start_ms,thermal_ms,at,base,floor,target,stable_ms,skip_until,thread_check;
-  int domain,exclusive,applied,held,verified;
-  uint64_t conf,exclusions,games,modes;
+  int domain,exclusive,applied,held,verified,restore_pending;
+  uint64_t conf,exclusions,rules,games,modes;
 };
 static struct fas_session fas;
 static struct {
@@ -37,7 +40,7 @@ static int fas_owned(void) {
       fas.domain<0 || fas.domain>=g_npol || !ta_in_game() || !fas.exclusive ||
       strcmp(g_game,fas.pkg) || cfg.fas_enabled!=1 || cfg.strategy || g_screen_off) return 0;
   const struct cap_record *r=cap_record_find(fas_path);
-  return r && r->cpu && !r->settle_until && r->wanted==fas.target && r->before==fas.base &&
+  return r && r->cpu && !r->preparing && !r->settle_until && r->wanted==fas.target && r->before==fas.base &&
          r->dev==fas.node.st_dev && r->ino==fas.node.st_ino && cap_identity(r)==1 &&
          read_num(fas_path)==fas.target && fas.target>0 && fas.target<fas.base;
 }
@@ -55,7 +58,7 @@ static void fas_stop(const char *why,long wait) {
   }
   if (*fas_path) {
     /* 仅首次结束会话时尝试恢复；遮挡和延迟交给既有账本重试，不在这里反复写。 */
-    if (*fas.pkg && cap_record_find(fas_path)) cap_restore_pending(fas_path);
+    if (*fas.pkg && !fas.restore_pending && cap_record_find(fas_path)) cap_restore_pending(fas_path);
     if (!cap_record_find(fas_path)) *fas_path=0;
   }
   if (*fas.pkg || fas.held) memset(&fas,0,sizeof fas);
@@ -84,7 +87,8 @@ static int fas_fresh(void) {
   uint64_t stamp;
   return fas_gate_open() && !strcmp(fas.pkg,g_game) && fas.conf && fas.conf==cfg_stamp() &&
          fas.games && fas.games==file_stamp(GAME_LIST) && fas.games==g_pkg_stamp &&
-         fas_exclusion_stamp(&stamp) && stamp==fas.exclusions && fas.modes==file_stamp(MODE_FILE) &&
+         fas_file_stamp(FAS_FILE,&stamp) && stamp==fas.exclusions &&
+         fas_file_stamp(FAS_RULES,&stamp) && stamp==fas.rules && fas.modes==file_stamp(MODE_FILE) &&
          fas.modes==g_mode_stamp && !game_protected(g_game) && screen_sig_read()==1;
 }
 static int fas_stable_map(void) {
@@ -127,9 +131,11 @@ static int fas_begin(uint64_t loaded) {
   if(screen_sig_read()!=1) {fas_leave("screen");return 0;}
   if (game_protected(g_game)) {fas_leave("protected");return 0;}
   uint64_t stamp=0;
-  int excluded=fas_blocked_game(g_game,&stamp);
+  int excluded=fas_read_rules(g_game,&stamp,NULL);
   if(excluded) {fas_leave(excluded>0?"excluded":"config");return 0;}
-  if (*fas.pkg && (strcmp(fas.pkg,g_game) || fas.exclusions!=stamp || !fas_fresh())) fas_leave("config");
+  struct fas_profile rule={0};uint64_t rules;
+  if(fas_read_rules(g_game,&rules,&rule)) {fas_leave("profile_error");return 0;}
+  if (*fas.pkg && (strcmp(fas.pkg,g_game) || fas.exclusions!=stamp || fas.rules!=rules || !fas_fresh())) fas_leave("config");
   /* 重载过程中如果配置被替换，内存值不能借新文件的时间戳继续调频。 */
   struct fas_tuning tune;
   if(!loaded || loaded!=cfg_stamp() || !g_pkg_stamp || g_pkg_stamp!=file_stamp(GAME_LIST) ||
@@ -150,7 +156,12 @@ static int fas_begin(uint64_t loaded) {
   if(fas_reserved && (ta_bad || ta_count)) {fas_stop("thread",0);return 0;}
   if (!*fas.pkg) {
     strcpy(fas.pkg,g_game);fas.exclusive=fas_reserved;
-    fas.tune=tune;
+    fas.tune=tune;fas.rule=rule;fas.rules=rules;
+    if(rule.avg && !tune.observe) {
+      /* 逐游戏目标是绝对下界，不再扣减全局余量，也不因游戏快于目标而拒绝。 */
+      fas.goal=(struct fas_goal){rule.avg,rule.low};
+      fas.control.changed=mono_ms();
+    }
     fas.start_ms=mono_ms();fas.domain=-1;fas.conf=loaded;fas.games=g_pkg_stamp;fas.exclusions=stamp;
     fas.modes=g_mode_stamp;
     fas_state="warmup";fas_reason="ok";
@@ -169,16 +180,21 @@ static int fas_test_pressure=0;
 static const char *fas_apply(void) {
   if(fas.tune.observe || !fas.exclusive || !fas_reserved || cfg.fas_enabled!=1 || fas.held || *fas_path ||
      !fas_fresh() || ta_count || ta_bad || release_pending_except_caps() || g_cap_records_n ||
-     fas.domain<0 || fas.domain>=g_npol || !fas.who.pid || fas.last.count<300 ||
-     !fas.cadence.fps || fas.cadence.votes || fas.cadence.faster || !fas.goal.avg || !fas.goal.low ||
-     fas.last.avg<fas.goal.avg || fas.last.low<fas.goal.low) return "handoff";
+     fas.domain<0 || fas.domain>=g_npol || !fas.who.pid || !fas.goal.avg || !fas.goal.low) return "handoff";
+  if(fas.rule.dynamic) {
+    if(fas.control.run<4 || fas.control.vote || fas.control.pid.output>=-.025 ||
+       mono_ms()-fas.control.changed<2000) return "handoff";
+  } else if(fas.last.count<300 || fas.last.pace!=FAS_STEADY ||
+            (!fas.rule.avg && (!fas.cadence.fps || fas.cadence.votes || fas.cadence.faster)) ||
+            fas.last.avg<fas.goal.avg || fas.last.low<fas.goal.low) return "handoff";
   long now=mono_ms();int64_t ns=fas_clock(CLOCK_MONOTONIC);
   if(!fas.ring.anchor || ns<fas.ring.anchor || ns-fas.ring.anchor>250*FAS_MS ||
      !fas.thermal_ms || now<fas.thermal_ms || now-fas.thermal_ms>1500 || now-fas.stable_ms<2000)
     return "timeout";
   if(!fas_identify(fas.pkg,&fas.who)) return "identity";
-  const char *why=fas_power(fas_pressure());
+  const char *why=fas_power(fas_pressure(),&fas.base_temp);
   if(why || (why=fas_policy_ready(now))) return why;
+  if(!fas.usage.at || now<fas.usage.at || now-fas.usage.at>950 || fas.usage.leader!=fas.domain) return "activity";
   struct policy *p=&g_pol[fas.domain];
   long current=fas_node(p,"scaling_cur_freq");
   if (fas.target<=fas.floor || fas.target>=fas.base || cpu_snapshot_busy(p,fas.base,now) ||
@@ -187,13 +203,106 @@ static const char *fas_apply(void) {
   int rc=cap_apply_checked(fas_path,fas.base,fas.base,fas.target,1,&fas.node);
   fas.held=rc==CAP_READY;
   if(!fas_owned() || !fas_fresh() || !fas_identify(fas.pkg,&fas.who)) return "readback";
-  fas.applied=1;fas.skip_until=mono_ms()+1200;
-  fas_state="trial";fas_reason="ok";
+  fas.applied=1;fas.skip_until=fas.rule.dynamic?0:mono_ms()+1200;
+  fas.control.changed=mono_ms();fas.control.run=0;
+  fas.epoch=(struct fas_epoch){0};fas.last=(struct fas_stats){0};
+  fas.rechecked=fas.misses=0;
+  fas_state="trial";fas_reason=fas.rule.dynamic?"dynamic":"ok";
   return NULL;
 }
 
-/* 所有长窗必须由同图层、同活动的新增间隔构成。短窗只能提前撤，不能提前下发。 */
+/* 动态路径的压力回退只撤自己的上限。撤账和原始边界都确认后才在同局重新投票；
+ * 外部遮挡、恢复未决、身份或证据变化仍走统一退出流程，不尝试写第二次。 */
+static const char *fas_dynamic_restore(long now,const char *reason) {
+  if(!fas_owned() || !fas_fresh()) return "external";
+  int pending=cap_restore_pending(fas_path);
+  fas.held=0;
+  if(pending || cap_record_find(fas_path)) {
+    /* 已尝试一次，交由外层恢复巡检继续跟踪。 */
+    fas.restore_pending=1;
+    return "readback";
+  }
+  *fas_path=0;
+  if(fas_node(&g_pol[fas.domain],"scaling_max_freq")!=fas.base) return "external";
+  fas.control=(struct fas_dynamic){.gear_at=fas.control.gear_at,.changed=now};
+  fas.correction=(struct fas_correction){0};
+  fas.epoch=(struct fas_epoch){0};fas.last=(struct fas_stats){0};
+  fas.stable_ms=now;fas_state="baseline";fas_reason=reason;
+  return NULL;
+}
+
+/* 动态与固定档验证互斥。同一批先处理失守，再决定能否试降。 */
+static const char *fas_dynamic_feedback(const struct fas_batch *batch) {
+  struct fas_pulse pulse;
+  long now=mono_ms();
+  int fresh=fas.usage.at && now>=fas.usage.at && now-fas.usage.at<=950 &&
+            fas.domain>=0 && fas.domain==fas.usage.leader;
+  if(!fresh) return "activity";
+  int ready=fas_pulse_take(&fas.correction,batch,fas.ring.period,fas.rule.avg,&pulse);
+  if(ready<0) return "sequence";
+  enum fas_move move=FAS_WAIT;
+  if(ready) {
+    int target=(int)fas.goal.avg;
+    fas.cadence.fps=pulse.band;
+    int next=fas_gear(&fas.control,fas.rule,target,pulse,now,fas.held);
+    if(next!=target) {
+      if(fas.held) {
+        const char *why=fas_dynamic_restore(now,"gear");
+        if(why) return why;
+      }
+      fas.goal.avg=next;fas.changes++;
+      fas.epoch=(struct fas_epoch){0};fas.last=(struct fas_stats){0};
+      fas_state="baseline";fas_reason="gear";return NULL;
+    }
+    if(fas.held && fas.rule.gear && target<fas.rule.avg && pulse.fps>target*1.10)
+      return fas_dynamic_restore(now,"shift");
+    move=fas_decide(&fas.control,pulse,fas.goal,fas.held,fresh,now);
+    if(move==FAS_RELEASE) return fas_dynamic_restore(now,"pressure_release");
+  }
+  fas.epoch.period=fas.ring.period;
+  struct fas_stats stats={0};
+  enum fas_action a=fas_evaluate(&fas.epoch,batch,fas.goal,fas.held,&stats);
+  if(a==FAS_BAIL) return fas.held?"drop":"sequence";
+  if(a!=FAS_COLLECT) {
+    fas.last=stats;
+    if(a==FAS_MISS || stats.pace==FAS_SCENE) {
+      if(fas.held) return stats.pace==FAS_SCENE?"scene":"drop";
+      fas.control.run=0;fas.control.pid=(struct fas_pid){0};
+      move=FAS_WAIT;
+    }
+  }
+  if(move==FAS_EASE && now-fas.stable_ms>=2000) return fas_apply();
+  fas_state=fas.held?"trial":"baseline";fas_reason="dynamic";
+  return NULL;
+}
+
+/* 双目标路径：短窗只允许提前归还；完整基线与试降后的复核窗绝不混算。 */
+static const char *fas_review(struct fas_stats result,enum fas_action action) {
+  fas.last=result;
+  if(!fas.rule.avg && (fas.cadence.votes || fas.cadence.faster)) return "shift";
+  if(fas.verified) {
+    if(result.pace==FAS_SCENE) return "scene";
+    if(action==FAS_MISS) {
+      if(++fas.misses>=2 || result.avg<.82*fas.goal.avg || result.low<.67*fas.goal.low) return "drop";
+      fas_reason="recheck";return NULL;
+    }
+    fas.misses=0;fas_reason="ok";return NULL;
+  }
+  if(result.pace==FAS_SCENE || action==FAS_MISS) {
+    if(!fas.rechecked && (!fas.held || result.pace==FAS_LOCAL_TAIL || result.pace==FAS_SCENE)) {
+      fas.rechecked=1;fas_reason="recheck";return NULL;
+    }
+    if(result.pace==FAS_SCENE) return "scene";
+    if(result.pace==FAS_REGULAR_LOW) return "regular_low";
+    return fas.held?"drop":"target";
+  }
+  if(!fas.held) return fas_apply();
+  fas.verified=1;fas.misses=0;fas_state="hold";fas_reason="ok";
+  return NULL;
+}
 static const char *fas_feedback(const struct fas_batch *batch) {
+  /* 全局手动值要求实测匹配；专属目标是下界，只为节拍识别增加候选。 */
+  fas.cadence.requested=fas.rule.avg?fas.rule.avg:fas.tune.target_fps;
   if(fas.tune.observe) {
     /* 观察只用已核验的新增呈现时间，既不依赖 CPU 驻留，也不会进入试降分支。 */
     if(fas.held || fas.exclusive || fas_reserved) return "config";
@@ -208,24 +317,38 @@ static const char *fas_feedback(const struct fas_batch *batch) {
     return NULL;
   }
   if(!fas.exclusive || !fas_reserved) return "config";
-  int had=fas.cadence.fps;
-  int learned=fas_learn(&fas.cadence,batch,fas.ring.period,fas.held);
-  if(learned<0) return "shift";
-  if(!learned || !had) {
-    /* 定档这一批只用于学习，不能同时作为通过稳帧检验的样本。 */
-    if (!learned && mono_ms()-fas.start_ms>12000) return "unconfirmed";
-    if(learned) {
-      fas.goal=fas_goals_for(fas.cadence.fps,fas.ring.period,&fas.tune);
-      if(fas.goal.avg<=0 || fas.goal.low<=0) return "config";
-      if(fas.goal.low>fas.goal.avg) return "low_target";
+  if(fas.rule.avg) {
+    if(!fas.rule.gear && fas.ring.period*fas.rule.avg>1020*FAS_MS) return "refresh";
+    if(fas.rule.dynamic) return fas_dynamic_feedback(batch);
+    /* 专属下界允许实测更快，但已定档后切场景不能沿用此前的上限或半窗。 */
+    if(fas_learn(&fas.cadence,batch,fas.ring.period,fas.held && fas.cadence.fps)<0) {
+      if(fas.held) return "shift";
+      fas.cadence=(struct fas_cadence){.requested=fas.rule.avg};
+      fas.epoch=(struct fas_epoch){0};fas.last=(struct fas_stats){0};fas.rechecked=0;
+      fas_reason="scene";return NULL;
     }
-    fas_state="warmup";fas_reason="learning";return NULL;
+  } else {
+    int had=fas.cadence.fps;
+    if(fas.tune.target_fps && fas.ring.period*fas.tune.target_fps>1020*FAS_MS) return "refresh";
+    int learned=fas_learn(&fas.cadence,batch,fas.ring.period,fas.held);
+    if(learned<0) return "shift";
+    if(!learned || !had) {
+      if(!learned && mono_ms()-fas.start_ms>12000) return "unconfirmed";
+      if(learned) {
+        if(fas.tune.target_fps && fas.cadence.fps!=fas.tune.target_fps) return "fps_mismatch";
+        fas.goal=fas_goals_for(fas.cadence.fps,fas.ring.period,&fas.tune);
+        if(fas.goal.avg<=0 || fas.goal.low<=0) return "config";
+        if(fas.goal.low>fas.goal.avg) return "low_target";
+      }
+      fas_state="warmup";fas_reason="learning";return NULL;
+    }
   }
   if(!fas.held) {
     if(strcmp(fas_state,"baseline")) fas.epoch=(struct fas_epoch){0};
-    fas_state="baseline";fas_reason="ok";
+    fas_state="baseline";fas_reason=fas.rechecked?"recheck":"ok";
   }
-  if(fas.held && fas.tune.correct && !fas_correct(&fas.correction,batch,fas.goal)) return "drop";
+  if(fas.held && fas.tune.correct && !fas_correct(&fas.correction,batch,fas.goal,fas.ring.period)) return "drop";
+  fas.epoch.period=fas.ring.period;
   /* 稳定期最后一批也丢弃，避免把新旧上限的帧混算。 */
   if (fas.held && fas.skip_until) {
     /* 过渡期不授权保持；严重掉帧保护仍要连续记录，即使关闭短窗修正。 */
@@ -240,12 +363,7 @@ static const char *fas_feedback(const struct fas_batch *batch) {
   enum fas_action action=fas_evaluate(&fas.epoch,batch,fas.goal,fas.held,&result);
   if(action==FAS_BAIL) return fas.held?"drop":"sequence";
   if(action==FAS_COLLECT) return NULL;
-  fas.last=result;
-  if(fas.cadence.votes || fas.cadence.faster) return "shift";
-  if(action==FAS_MISS) return fas.held?"drop":"target";
-  if(!fas.held) return fas_apply();
-  fas.verified=1;fas_state="hold";fas_reason="ok";
-  return NULL;
+  return fas_review(result,action);
 }
 
 static const char *fas_read_batch(void) {
@@ -259,7 +377,7 @@ static const char *fas_read_batch(void) {
   if(fas.ring.anchor && (fas_boot_ms()<fas.at || fas_boot_ms()-fas.at>1000)) return "timeout";
   const char *guard=NULL;
   if(fas.exclusive) {
-    guard=fas_power(fas_pressure());
+    guard=fas_power(fas_pressure(),&fas.base_temp);
     /* 不支持驻留统计的系统不启动昂贵的图层/窗口查询。不把缺测当成空闲。 */
     if (guard) return guard;
     guard=fas_policy_ready(start);
@@ -300,7 +418,7 @@ static long fas_retry_delay(const char *why) {
   if(!strcmp(why,"external") || !strcmp(why,"readback")) return 30000;
   if(!strcmp(why,"drop") || !strcmp(why,"target") || !strcmp(why,"low_target") ||
      !strcmp(why,"residency") || !strcmp(why,"topology") || !strcmp(why,"frequency") ||
-     !strcmp(why,"unconfirmed")) return 60000;
+     !strcmp(why,"regular_low") || !strcmp(why,"unconfirmed")) return 60000;
   return 6000;
 }
 static int fas_poll(void) {
@@ -331,7 +449,10 @@ static size_t fas_report(char *b,size_t cap,size_t n) {
   long live=valid?fas_node(&g_pol[fas.domain],"scaling_max_freq"):0;
   struct fas_stats stats=fas.last.count?fas.last:fas_measure(&fas.epoch);
   char a[24],l[24],pa[24],pl[24];
-  n=ps_append(b,cap,n,"fas_api=2\nfas_tune_api=2\nfas_fps=%d\nfas_last_fps=%d\n",fas.cadence.fps,fas_history.fps);
+  n=ps_append(b,cap,n,"fas_api=2\nfas_tune_api=4\nfas_fps=%d\nfas_last_fps=%d\n",fas.cadence.fps,fas_history.fps);
+  n=ps_append(b,cap,n,"fas_profile=%d\nfas_requested=%d\nfas_goal=%d\nfas_goal_low=%d\nfas_changes=%d\n",
+              fas.rule.avg?1+fas.rule.dynamic:0,fas.rule.avg?fas.rule.avg:fas.tune.target_fps,
+              fas.rule.avg?(int)fas.goal.avg:0,fas.goal.low,fas.changes);
   return ps_append(b,cap,n,"fas_mode=%d\nfas_state=%s\nfas_reason=%s\nfas_at=%ld\n"
     "fas_frames=%d\nfas_avg=%s\nfas_low=%s\nfas_policy=%s\nfas_base=%ld\nfas_target=%ld\nfas_actual=%ld\n"
     "fas_effective=%d\nfas_pending=%d\nfas_exclusive=%d\nfas_last_pkg=%s\nfas_last_avg=%s\n"

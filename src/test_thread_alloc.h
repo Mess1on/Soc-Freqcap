@@ -10,7 +10,7 @@ static int sf_ta_set(int tid, ta_mask m) {
   if (tid < 101 || tid >= 108) return 0;
   if (access(TA_JOURNAL, F_OK)) sf_ta_unlogged++;
   sf_ta_writes++;
-  if (sf_ta_error) return 0;
+  if (sf_ta_error==1 || sf_ta_error==tid) return 0;
   sf_ta_live[tid - 100] = sf_ta_changed ? 3 : m;
   return 1;
 }
@@ -54,9 +54,23 @@ static void sf_ta_pair(void) {
   sf_ta_start();
   ta_sample(3000, 100, 10123, 10, 1);
 }
+/* 虚拟逐核计数：低算力四核独立控制，其他核保持空闲。 */
+static void sf_ta_stat(int total,int low_idle) {
+  char text[768]; int n=0;
+  for (int i=0;i<8;i++) {
+    int idle=i<4 ? low_idle : total;
+    n+=snprintf(text+n,sizeof text-n,"cpu%d %d 0 0 %d 0 0 0 0 0 0\n",i,total-idle,idle);
+  }
+  sf_ta_file(TA_PROC "/stat",text);
+}
+static void sf_ta_rules(const char *text) {
+  sf_ta_file(TA_RULES ".tmp",text);
+  if (chmod(TA_RULES ".tmp",0600) || rename(TA_RULES ".tmp",TA_RULES)) { perror(TA_RULES); exit(2); }
+}
 static int sf_thread_checks(void) {
   if (strncmp(TMP_RUN, "/data/local/tmp/", 16) || strstr(TMP_RUN, "..") ||
-      !access(TA_JOURNAL, F_OK) || !access(TA_PROC, F_OK)) {
+      strncmp(SF_DATADIR,"/data/local/tmp/",16) || strstr(SF_DATADIR,"..") ||
+      !access(TA_JOURNAL,F_OK) || !access(TA_PROC,F_OK) || !access(TA_RULES,F_OK) || !access(TA_RULES ".tmp",F_OK)) {
     fprintf(stderr, "请使用未占用的隔离目录\n"); return 2;
   }
   ta_get = sf_ta_get; ta_set = sf_ta_set;
@@ -80,6 +94,41 @@ static int sf_thread_checks(void) {
   for (size_t i=0; i<sizeof shapes/sizeof *shapes; i++) {
     p = ta_choose(shapes[i].online, shapes[i].v);
     sf_check(p.maint == shapes[i].maint && p.io == shapes[i].io, shapes[i].name, NULL);
+  }
+  p=ta_choose(255,shapes[4].v);
+  sf_check(p.bands==4 && p.mid==124 && p.game==252 && p.peak==128 && ta_zone(p,TA_GAME_WORK,1)==124,
+           "四档图形区和作业区保留全部中档",NULL);
+  p=ta_choose(TA_BIT(63)|7,(long[TA_CPUS]){1024,975,940,[63]=915});
+  sf_check(p.bands==2 && p.peak==3 && p.low==(TA_BIT(63)|4) && p.maint==p.low,
+           "CPU63 与倒序分档，相邻差异不可串成一档",NULL);
+  p=ta_choose(15,(long[TA_CPUS]){300,600,600,1000});
+  sf_check(p.maint==7 && !ta_zone(p,TA_IO,1) && !ta_zone(p,TA_GAME_RENDER,1),"单低核仅自动维护可回退非峰值",NULL);
+  sf_check(ta_role_of("DiskWriter-2",0,0,0)==TA_IO && ta_role_of("queued-work",0,0,0)==TA_IO &&
+           ta_role_of("FileWriter",0,0,3)==TA_IO && !ta_role_of("FileWriter-",0,0,0) && !ta_role_of("DiskWriter-a",0,0,0),
+           "读写角色只认精确名和合法编号",NULL);
+  sf_check(ta_game_role_of("Job.worker_2",0,0,0)==TA_GAME_WORK && ta_game_role_of("TaskGraphBP 2",0,0,0)==TA_GAME_WORK &&
+           ta_game_role_of("GLThread 7",0,0,0)==TA_GAME_RENDER && ta_game_role_of("Render Thread-3",0,0,0)==TA_GAME_RENDER &&
+           !ta_game_role_of("GLThread_UI",0,0,0) && !ta_game_role_of("Job.worker--1",0,0,0) && !ta_role_of("GLThread 7",0,0,0),
+           "游戏图形及作业按场景和后缀隔离",NULL);
+  struct ta_request ranking[]={{10,TA_MAINT,4,30},{12,TA_GAME_RENDER,6,500},{13,TA_IO,4,10},{11,TA_IO,2,70},{9,TA_MAINT,4,30}};
+  qsort(ranking,5,sizeof *ranking,ta_order);
+  sf_check(ranking[0].tid==12 && ranking[1].tid==11 && ranking[2].tid==13 && ranking[3].tid==9 && ranking[4].tid==10,
+           "新请求先图形，再按目标宽度、成本、线程号排序",NULL);
+  struct ta_budget rooms={.measured=1,.spare={200,200,200,60}};
+  sf_check(ta_admit(&rooms,3,180,0) && rooms.spare[0]==110 && rooms.spare[1]==110 && !ta_admit(&rooms,6,111,0) &&
+           ta_admit(&rooms,6,110,0) && !ta_admit(&rooms,12,10,0) && ta_admit(&rooms,12,10,1),
+           "重叠区按核扣预算，持有请求只复核空闲，不能重复占用",NULL);
+  sf_check(ta_cost((struct ta_demand){0,0,100})==10 && ta_cost((struct ta_demand){21,10,300})==104 &&
+           ta_cost((struct ta_demand){50,60,100})>1000,"预算成本包含排队、向上取整及空载下限",NULL);
+  struct ta_options opts={.scan_s=7,.delay_s=2,.role={2,0,1,0}};
+  char entries[]="org.example.notes=12--,10\norg.other.app=--01,-\n";
+  sf_check(ta_profile_parse(entries,"org.example.notes",&opts) && opts.role[0]==2 && opts.role[1]==2 && opts.role[2]==1 &&
+           opts.role[3]==0 && opts.scan_s==7 && opts.delay_s==10,"单包继承且不能重新授权全局系统角色",NULL);
+  const char *bad_rows[]={"app.a=----,-\n","app.a=0000,01\n","app.a=0000,11\n","app.a=0030,-\n","app.a=12--,0",
+                         "app.a=12--,0\napp.a=--01,-\n","app.a=12--,0\napp..b=----,2\n","app.2a=2222,0\n","app.a=2222,9\r\n"};
+  for (unsigned i=0;i<sizeof bad_rows/sizeof *bad_rows;i++) {
+    char copy[128]; strcpy(copy,bad_rows[i]); struct ta_options tmp=opts;
+    sf_check(!ta_profile_parse(copy,"app.a",&tmp) && !memcmp(&tmp,&opts,sizeof tmp),"坏行整表拒绝且不部分覆盖",bad_rows[i]);
   }
   sf_check(ta_cpulist("1,4-5,63") == (TA_BIT(63)|50) && !ta_cpulist("0-64") && !ta_cpulist("7-3") &&
            !ta_cpulist("0-3,2") && !ta_cpulist("0-3,") && !ta_cpulist("0-3X"), "稀疏掩码与越界整组拒绝", NULL);
@@ -159,9 +208,11 @@ static int sf_thread_checks(void) {
            !ta_parse_stat("100 (bad) S 0 0",100,&s),"stat 解析空格、右括号及截断",NULL);
   for (int i=0; i<8; i++) sf_ta_cpu(i,shapes[2].v[i],i<6?2200000:3100000);
   sf_ta_file(TA_CPU "/online","0-7");
+  sf_check(ta_topology().source==TA_TOPO_CAPACITY,"优先使用每核容量来源",NULL);
   sf_check(ta_topology().io==127,"逐核算力优先于峰频",NULL);
   unlink(TA_CPU "/cpu2/cpu_capacity");
   sf_check(ta_topology().io==63,"缺一核容量时全组退回 policy 硬件峰频",NULL);
+  sf_check(ta_topology().source==TA_TOPO_FREQ,"容量缺失时使用每核硬件频率",NULL);
   unlink(TA_CPU "/cpu2/cpufreq/cpuinfo_max_freq");
   sf_check(!ta_topology().io,"两种数据都不完整时不分配",NULL);
   mkdir(TA_CPU "/cpufreq",0700); mkdir(TA_CPU "/cpufreq/policy17",0700); mkdir(TA_CPU "/cpufreq/policy1",0700);
@@ -170,6 +221,7 @@ static int sf_thread_checks(void) {
   sf_ta_file(TA_CPU "/cpufreq/policy1/affected_cpus","1,3,5,7");
   sf_ta_file(TA_CPU "/cpufreq/policy1/cpuinfo_max_freq","3100000");
   sf_check(ta_topology().game==170 && ta_topology().maint==85,"仅调频域时兼容乱序交错成员及非首核域号",NULL);
+  sf_check(ta_topology().source==TA_TOPO_POLICY,"无逐核节点时按调频域重建拓扑",NULL);
   sf_ta_file(TA_CPU "/cpufreq/policy1/affected_cpus","0 1 3 5 7");
   sf_check(!ta_topology().game,"调频域重叠不猜算力",NULL);
   sf_ta_file(TA_CPU "/cpufreq/policy1/affected_cpus","1 3 5");
@@ -368,6 +420,60 @@ static int sf_thread_checks(void) {
   cfg.threads.role[0]=2;ta_tick(1);
   sf_check(!ta_count && ta.why && !strcmp(ta.why,"roles_off"),"两类都由系统处理时不扫描并还原旧归属",NULL);
   cfg.threads=(struct ta_options){.scan_s=8};
+  sf_ta_pair(); sf_ta_rules("org.example.notes=22--,-\n");
+  sf_check(!ta_current() && ta.why && !strcmp(ta.why,"rules_changed"),"写前拦截规则代次更换",NULL);
+  ta_sample(3010,100,10123,10,1);
+  sf_check(!ta_count && !ta.n && sf_ta_live[1]==255 && sf_ta_live[2]==255 && ta.why && !strcmp(ta.why,"app_system"),
+           "未到采样期也撤回，专属全系统不扫描",NULL);
+  uint64_t gen=ta.profile.generation;
+  struct ta_profile profile;
+  sf_check(gen && ta_profile_load(&profile,g_fg,110123,gen) && !profile.options.role[0] && !profile.options.role[1],
+           "主用户规则不扩展到其他用户",NULL);
+  sf_check(ta_profile_load(&profile,"org.example.other",10123,gen) && !profile.options.role[0],"不跨包继承",NULL);
+  sf_ta_rules("org.example.notes=12--,3\n");
+  sf_check(!ta_profile_load(&profile,g_fg,10123,gen),"旧版本号不接受替换后的文件",NULL);
+  ta_sample(3100,100,10123,10,1); ta_sample(5100,100,10123,10,1);
+  sf_check(!ta_count && ta.n==1 && ta.not_before==6100,"新偏好重建延迟及角色筛选",NULL);
+  ta_sample(6100,100,10123,10,1);
+  sf_check(ta.maint==1 && !ta.io && sf_ta_live[1]==127 && !cfg.threads.role[0],"应用偏好不改全局调节",NULL);
+  sf_ta_rules("org.example.notes=0000,1\ninvalid\n"); ta_sample(6200,100,10123,10,1);
+  sf_check(!ta.pid && !ta_count && sf_ta_live[1]==255 && ta.why && !strcmp(ta.why,"rules_invalid"),"坏行撤回，不能借全局回退授权",NULL);
+  chmod(TA_RULES,0644); sf_check(!ta_rule_generation(&gen),"偏好权限过宽拒绝",NULL); chmod(TA_RULES,0600);
+  sf_check(!link(TA_RULES,TA_RULES ".tmp") && !ta_rule_generation(&gen),"偏好多链接拒绝",NULL);
+  unlink(TA_RULES ".tmp"); unlink(TA_RULES);
+  sf_check(!symlink(TA_CPU "/online",TA_RULES) && !ta_rule_generation(&gen),"偏好软链拒绝",NULL); unlink(TA_RULES);
+  sf_check(ta_rule_generation(&gen) && !gen,"删除偏好恢复全局",NULL);
+  struct ta_cpu_window cpu_window={0};
+  sf_check(!ta_spare(&cpu_window,3,1000).measured,"无逐核节点时按原安全策略降级",NULL);
+  sf_ta_file(TA_PROC "/stat","cpu0 2 0 0 3 0 0 0 0\ncpu1 2 0 0 3 0 0 0 0\n");
+  sf_check(ta_spare(&cpu_window,3,2000).measured<0,"首轮不推测有余量",NULL);
+  sf_ta_file(TA_PROC "/stat","cpu0 2 0 0 23 70 0 0 10 70 1\ncpu1 12 0 0 93 0 0 0 0\n");
+  rooms=ta_spare(&cpu_window,3,3000);
+  sf_check(rooms.measured==1 && rooms.spare[0]==200 && rooms.spare[1]==900,"只算真正空闲，不把 iowait 或 guest 重复计入",NULL);
+  sf_ta_stat(10,0); sf_check(ta_spare(&cpu_window,3,4000).measured<0,"逐核计数回退时不放行",NULL);
+  sf_ta_file(TA_PROC "/stat","cpu0 1 1 1 1 1 1 1 1\ncpu0 2 2 2 2 2 2 2 2\n");
+  sf_check(ta_spare(&cpu_window,1,5000).measured<0,"逐核重复拒绝",NULL);
+  sf_ta_file(TA_PROC "/stat","cpu0 1 1 1 1 1 1 1 1");
+  sf_check(ta_spare(&cpu_window,1,6000).measured<0,"无行尾的截断统计拒绝",NULL);
+  unlink(TA_PROC "/stat"); sf_check(ta_spare(&cpu_window,1,7000).measured<0,"已支持统计后丢失不能切回无预算模式",NULL);
+  sf_ta_stat(100,10); sf_ta_start(); sf_ta_stat(300,110); ta_sample(3000,100,10123,10,1);
+  sf_check(ta_active()==2 && !ta_pending(),"余量充足允许两类线程",NULL);
+  sf_ta_stat(500,110); ta_sample(5000,100,10123,10,1);
+  sf_check(!ta.maint && ta.io && sf_ta_live[1]==255 && ta.why && !strcmp(ta.why,"zone_busy"),"低档拥塞仅撤回受影响区域",NULL);
+  sf_ta_stat(700,210); ta_sample(7000,100,10123,10,1);
+  sf_check(!ta.maint && ta.io && sf_ta_writes==3,"撤回后四秒内不抢回",NULL);
+  sf_ta_stat(900,310); ta_sample(9000,100,10123,10,1);
+  sf_check(ta_active()==2 && sf_ta_writes==4,"冷却后重新评估",NULL);
+  sf_ta_cpu(2,760,2200000); sf_ta_stat(1100,410); ta_sample(11000,100,10123,10,1);
+  sf_check(!ta_count && ta.why && !strcmp(ta.why,"layout_changed"),"在线集合未变但算力区变化，撤回旧目标",NULL);
+  sf_ta_cpu(2,400,2200000); cfg.threads.role[1]=1;
+  sf_ta_stat(100,0); sf_ta_start(); sf_ta_stat(1100,103); sf_ta_error=101; ta_sample(3000,100,10123,10,1);
+  sf_check(ta.io && !ta.maint && sf_ta_writes==2 && sf_ta_live[2]==15,"首个请求被拒，不扣后续请求的预算",NULL);
+  sf_ta_error=0; sf_ta_stat(100,0); sf_ta_start(); sf_ta_stat(1100,103); ta_sample(3000,100,10123,10,1);
+  sf_check(ta.maint && !ta.io && sf_ta_writes==1,"共享预算只够一条时按稳定次序处理",NULL);
+  sf_ta_task(101,"Profile Saver",20,100,10123); sf_ta_error=101; sf_ta_stat(1300,203); ta_sample(5000,100,10123,10,1);
+  sf_check(ta_pending()==1 && !ta_active() && sf_ta_live[2]==255 && sf_ta_writes==2,"旧请求恢复失败阻止本轮新分配",NULL);
+  sf_ta_error=0; ta_release("wait"); cfg.threads.role[1]=0; unlink(TA_PROC "/stat");
   sf_ta_pair(); ta_sample(5000,200,10124,25,1);
   sf_check(!ta_count && sf_ta_writes==4,"切换进程先恢复旧范围",NULL);
   sf_ta_pair(); cfg.thread_alloc=0; ta_tick(1);

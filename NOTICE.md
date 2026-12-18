@@ -23,13 +23,12 @@ SPDX-License-Identifier: `PolyForm-Noncommercial-1.0.0`
 
 ## 二、来源与派生关系
 
-本项目的模块外壳、WebUI 与守护源自下列项目与分支；合并、改写后的整体自本提交起按
-PolyForm Noncommercial 1.0.0 分发，各上游项目的版权归其原作者所有。
+以下列出本项目的上游与各自作用。各上游的版权归原作者所有，本项目的非商业许可不替代上游许可。
 
 | 来源 | 许可 | 与本项目的关系 |
 |---|---|---|
 | [Kin](https://github.com/kktwo2923-creator/Kin) | GPL-3.0 | 智能调度控制端。本项目的调度交互、应用画像与前台检测思路对齐其实现。 |
-| [Smart-FAS](https://github.com/kktwo2923-creator/Smart-FAS/tree/6821eebdd6b2d045f42f71419245b9a68da3397d) | GPL-3.0 | FAS 的主要设计参考：呈现帧间隔、帧档核验、线程驻留选域和尾帧保护。本模块在 `socfreqd` 内实现，不打包上游守护或控制页面。 |
+| [Smart-FAS](https://github.com/kktwo2923-creator/Smart-FAS) | GPL-3.0 | **FAS 的主要上游**。本项目基于其逐游戏双目标、动态反馈、自动换挡、线程驻留选域和异常复核机制进行适配与优化。 |
 | 「动态智能限频」分支<br>（自适配动态限频 / `powerd_freqcap`） | GPL-3.0 | 同一作者的限频模块分支。本项目的限频策略、六态调度与前台检测调整来自该分支。 |
 | [Mess1on/Soc-Freqcap](https://github.com/Mess1on/Soc-Freqcap) | 见各版本附带许可 | 模块外壳、WebUI 与守护的原始实现，由 梦笙Mess1on & Ktwo 维护；后续修复与双端对齐在此继续。 |
 
@@ -39,6 +38,10 @@ PolyForm Noncommercial 1.0.0 分发，各上游项目的版权归其原作者所
 
 **Kin** —— 提供智能调度与前台识别的整体模型：六态负载判断、应用画像与按应用生效的调度档、
 无障碍前台推送，以及“App 只做界面、调度在守护”的分工。本项目的前台检测与调度交互参照这套模型实现。
+
+**Smart-FAS** —— 对齐版本为 [0.9.0-preview9（6821eeb）](https://github.com/kktwo2923-creator/Smart-FAS/tree/6821eebdd6b2d045f42f71419245b9a68da3397d)。双目标路径用真实呈现帧验证平均 FPS 和 1% Low；普通对局可按游戏选择短窗 PID 和本局换挡。两条路径共用 `socfreqd` 的前台核验、温压保护与频率账本，仅尝试一个 CPU 调频域的相邻下一档上限。未接入上游多域搜索、抬最低频、超大核救火、回放能效复核或提交帧遥测。
+
+上游源码及其衍生部分受 [GPL-3.0](https://github.com/kktwo2923-creator/Smart-FAS/blob/6821eebdd6b2d045f42f71419245b9a68da3397d/LICENSE) 约束。本模块不打包其独立守护或页面。分发前须核对代码复用范围与许可兼容性，不能以本项目的非商业条款替代 GPL 义务。
 
 **「动态智能限频」分支** —— 提供限频侧的实践基础：按簇百分比封顶、频点吸附、游戏时交还系统、
 动态封顶与辅助调速器等策略。本项目的封顶语义、六态调度参数与前台检测修正沿用该分支。

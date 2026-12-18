@@ -129,6 +129,160 @@ test('Fixed-cap page explains grey controls and offers a working strategy switch
   assert.deepEqual(writes,[['STRATEGY=cap']]);
 });
 
+function dynamicCapContext(app = true) {
+  const {t,get,s} = context(app ? {SOC_APP_NATIVE:{}} : {}), calls = [];
+  const conf = {STRATEGY:'cap', DYNAMIC_CAP:'0', LIMITER:'0', KERNEL_TUNE:'2', CHG_UNCAP:'1'};
+  const status = {alive:'1', state:'normal', screen:'on', strat:'0', dc_api:'1', dc_state:'off', dc_why:'off'};
+  const kv = data => Object.entries(data).map(([k,v])=>k+'='+v).join('\n');
+  const api = async (cmd,...args) => {
+    calls.push([cmd,...args]);
+    if (cmd==='conf_set_many') { conf.DYNAMIC_CAP=args[0].split('=')[1]; return 'OK'; }
+    if (cmd==='conf_get' || cmd==='conf_sync') return kv(conf);
+    if (cmd==='status') return kv(status);
+    throw Error(cmd);
+  };
+  t.store.ready = true; t.store.conf = {...conf}; t.store.status = {...status}; t.setApi(api);
+  const walk = n => [n,...n.children.flatMap(walk)];
+  const find = id => walk(get('advBody')).find(n=>n.id===id);
+  // 状态轮询按 ID 更新已挂载的开关和报告，不能另建同名空节点。
+  s.document.getElementById = id => find(id) || get(id);
+  const text = (n=find('dynamicCapStatus')) => walk(n).map(x=>x.textContent).filter(Boolean).join(' ');
+  const change = (on, input=find('dynamicCapEnabled')) => { input.checked=on; input.listeners.change[0](); };
+  t.go('tune');
+  get('funcGrid').children[3].children.find(n=>n.children[1].textContent==='限频策略').onclick();
+  return {t,get,s,conf,status,api,calls,find,text,change};
+}
+
+test('动态封顶在限频策略内；旧守护、无效配置、非独立端及智能模式均不可写', () => {
+  const {t,get,s,find,text,change,calls} = dynamicCapContext();
+  const input = find('dynamicCapEnabled'), c=t.store.conf, st=t.store.status;
+  assert.equal(t.route.adv,'capstrategy'); assert.equal(input.getAttribute('role'),'switch');
+  assert.equal(input.getAttribute('aria-label'),'动态封顶'); assert(!input.disabled && !input.checked);
+  assert.match(text(get('advBody')), /日常亮屏.*交互.*高负载.*超时.*每簇真实频表.*基础上限.*实际下限.*不强锁频.*内核参数调优/);
+  assert.doesNotMatch(text(get('advBody')), /约\s*960\s*MHz/);
+  assert.match(html, /id="verPill">V2\.6 Beta5<\/span>/);
+  delete st.dc_api; change(true); assert(!input.checked && input.disabled);
+  for (const api of [undefined, '0','01','2',1]) {
+    st.dc_api=api; t.renderModeStatus(); assert(input.disabled); change(true); assert.match(text(),/不支持动态封顶/);
+  }
+  st.dc_api='1';
+  for (const key of [undefined,'2','01']) {
+    c.DYNAMIC_CAP=key; t.renderModeStatus(); assert(input.disabled && !input.checked); change(true);
+  }
+  c.DYNAMIC_CAP='1'; c.STRATEGY='smart'; t.renderModeStatus();
+  assert(input.disabled && input.checked); assert.match(text(),/智能模式下只读/); change(false);
+  c.STRATEGY='cap'; st.strat='1'; t.renderModeStatus(); assert(input.disabled && input.checked); change(false);
+  st.strat='0'; t.renderModeStatus(); assert(!input.disabled && input.checked);
+  assert(s.sfBack()); change(false); assert.equal(t.route.tab,'tune'); assert.deepEqual(calls,[]);
+  const manager=dynamicCapContext(false); assert(manager.find('dynamicCapEnabled').disabled);
+  manager.change(true); assert.deepEqual(manager.calls,[]);
+});
+
+test('动态封顶本地预览默认关闭，切换不读写设备', () => {
+  const {t,find,change,calls,text}=dynamicCapContext();
+  t.go('tune'); t.boot(); t.openAdv('capstrategy');
+  assert.equal(t.store.conf.DYNAMIC_CAP,'0'); assert(!find('dynamicCapEnabled').checked);
+  change(true); assert(find('dynamicCapEnabled').checked); assert.match(text(),/本地预览/);
+  change(false); assert(!find('dynamicCapEnabled').checked); assert.deepEqual(calls,[]);
+});
+
+test('动态封顶只写一个键，配置回读不一致按实际值恢复，不更改辅助调速、充电和内核调优', async () => {
+  const {t,get,find,change,api,calls,conf,text} = dynamicCapContext();
+  conf.LIMITER='1'; await t.refreshConf(); calls.length=0;
+  const input = find('dynamicCapEnabled');
+  change(true); assert(input.disabled && !input.checked); assert.match(text(),/开关待确认/);
+  await tick(); assert.deepEqual(calls,[['conf_set_many','DYNAMIC_CAP=1'],['conf_get'],['status']]);
+  assert(input.checked && !input.disabled); assert.match(text(),/已暂停 · 辅助调速器已开启/);
+  assert.deepEqual({...t.store.conf},{STRATEGY:'cap', DYNAMIC_CAP:'1', LIMITER:'1', KERNEL_TUNE:'2', CHG_UNCAP:'1'});
+  t.setApi(async (cmd,...args)=>cmd==='conf_set_many'?'OK':api(cmd,...args));
+  change(false); await tick(); assert(input.checked && !input.disabled); assert.equal(t.store.conf.DYNAMIC_CAP,'1');
+  assert.match(get('toast').children.at(-1).textContent,/回读不一致/);
+  t.setApi(api); change(false); await tick(); assert(!input.checked); assert.match(text(),/未开启/);
+  assert.deepEqual(calls.slice(-3),[['conf_set_many','DYNAMIC_CAP=0'],['conf_get'],['status']]);
+});
+
+test('动态封顶等待配置回读期间，轮询不提前报成功，不重复提交、不丢滑条草稿', async () => {
+  const {t,get,find,api,change,text,calls}=dynamicCapContext();
+  await t.refreshConf(); let reply;
+  t.setApi((cmd,...args)=>cmd==='conf_get' ? new Promise(resolve=>{reply=resolve;}) : api(cmd,...args));
+  t.stageSliders({GPU_PCT:45}); change(true); await tick();
+  t.pollStatus(); await tick();
+  const input=find('dynamicCapEnabled'); assert(input.disabled && !input.checked); assert.match(text(),/开关待确认/);
+  change(true); reply(await api('conf_get')); await tick();
+  assert(input.checked && !input.disabled); assert.match(text(),/等待守护确认/);
+  assert.deepEqual(calls.filter(([cmd])=>cmd==='conf_set_many'),[['conf_set_many','DYNAMIC_CAP=1']]);
+  assert.equal(get('draftBar').hidden,false);
+});
+
+test('动态封顶保存或回读超时只对账不重发，离开页面后不重绘其他设置', async () => {
+  for (const fail of ['conf_set_many','conf_get']) {
+    const {t,api,find,get,text,change} = dynamicCapContext();
+    await t.refreshConf(); let writes=0;
+    t.setApi(async (cmd,...args)=>{
+      if (cmd==='conf_set_many') writes++;
+      if (cmd===fail) throw Error('调用超时');
+      return api(cmd,...args);
+    });
+    change(true); await tick(); const input=find('dynamicCapEnabled');
+    assert(t.uncertain && input.disabled && !input.checked); assert.match(text(),/待确认/);
+    t.openAdv('global'); const first=get('advBody').firstChild;
+    await t.reconcileUncertain(); await tick(); assert.equal(writes,1); assert.equal(t.uncertain,null);
+    assert.equal(t.route.adv,'global'); assert.equal(get('advBody').firstChild,first);
+    t.openAdv('capstrategy'); assert.equal(find('dynamicCapEnabled').checked, fail==='conf_get');
+  }
+});
+
+test('动态封顶轮询更新负载与各簇上限，按同下标核验归属，缺测或读回不符不报生效', async () => {
+  const {t,status,find,text,get}=dynamicCapContext();
+  t.store.conf.DYNAMIC_CAP='1';
+  const input=find('dynamicCapEnabled');
+  Object.assign(status,{dc_state:'idle',dc_why:'low',dc_load:'0,18,-1',
+    cpu_cap0:'3,1996800,960000,960000,base,0', dc_cpu0:'1996800,960000,960000,1',
+    cpu_cap1:'0,2649600,2649600,2649600,base,0', dc_cpu1:'2649600,0,2649600,0',
+    cpu_cap3:'2,2100000,1400000,1400000,base,0', dc_cpu3:'2100000,1400000,1400000,0'});
+  t.pollStatus(); await tick();
+  assert.equal(find('dynamicCapEnabled'),input); assert(input.checked);
+  assert.match(text(),/静置档 · 持续低载.*整机平均忙碌 0% · 最忙核 18% · PSI —/);
+  assert.match(text(),/基础上限 \/ 动态请求 \/ 系统回读（MHz）.*小核 1996.8 \/ 960 \/ 960 · 动态已确认/);
+  assert.match(text(),/超大核 2649.6 \/ 无 \/ 2649.6.*大核 2100 \/ 1400 \/ 1400 · 归属未确认/);
+  assert.match(text(get('policyList')),/动态封顶 静置档/);
+  assert.match(get('capReadbackRows').textContent,/小核.*动态请求 960 MHz，动态已确认/);
+  const title=find('dynamicCapStatus').firstChild; t.renderModeStatus(); assert.equal(find('dynamicCapStatus').firstChild,title);
+  for (const bad of [{dc_cpu0:'1996800,960000,960000,0'},{dc_cpu0:'1996800,960000,800000,1'},
+      {dc_cpu0:'900000,960000,960000,1'},{dc_cpu0:'1996800,960000,960000,2'},{dc_cpu0:'1996800,960000,960000'},
+      {cpu_cap0:'3,1996800,960000,960000,base,1'},{cpu_cap0:'9,1996800,960000,960000,base,0'},
+      {dc_why:'pending'},{cpu_cap0:status.cpu_cap1,cpu_cap1:status.cpu_cap0}]) {
+    t.store.status={...status,...bad}; t.renderModeStatus();
+    assert.match(text(),/静置档待确认/); assert.doesNotMatch(text(),/动态已确认/);
+  }
+  Object.assign(status,{dc_state:'mid',dc_load:'100,101,3'}); t.pollStatus(); await tick();
+  assert.match(text(),/中档.*整机平均忙碌 100% · 最忙核 — · PSI 3%/);
+  Object.assign(status,{dc_state:'restore',dc_why:'timeout'}); t.pollStatus(); await tick();
+  assert.match(text(),/等待恢复 · 本轮降档超时/); assert.doesNotMatch(text(),/动态已确认/);
+  delete status.dc_api; t.pollStatus(); await tick(); assert(input.disabled);
+  assert.doesNotMatch(text(),/960|动态已确认|整机平均/); assert.doesNotMatch(text(get('policyList')),/动态封顶/);
+});
+
+test('动态封顶遵循守护实际充电放宽状态，不把旧 CHG_UNCAP 当成暂停证据', () => {
+  const {t,text,calls} = dynamicCapContext(); t.store.conf.DYNAMIC_CAP='1';
+  const watch={...t.store.status,dc_state:'watch',dc_why:'sample',dc_load:'-1,-1,-1'};
+  function show(patch={}) { t.store.status={...watch,...patch}; t.renderModeStatus(); return text(); }
+  assert.match(show(),/观察中.*等待有效采样.*整机平均忙碌 — · 最忙核 — · PSI —/);
+  for (const [why,label] of [['touch','触控'],['interactive','交互'],['load','负载升高'],['pressure','排队压力'],
+      ['wait','等待负载'],['vendor','系统限制'],['cooldown','冷却'],['target','目标频点'],['unsupported','不支持'],
+      ['pending','回读确认'],['config','设置变化'],['limiter','辅助调速器'],['charging','充电'],['camera','相机']])
+    assert(show({dc_why:why}).includes(label),why);
+  for (const [patch,label] of [[{screen:'off'},/熄屏/],[{state:'game'},/不是日常/],[{state:'game',reason:'camera'},/相机/],
+      [{alive:'0'},/守护未运行/],[{paused:'1'},/已暂停/],[{chg:'1',dc_why:'charging'},/充电/],[{strat:'1'},/智能模式/]]) {
+    const msg=show(patch); assert.match(msg,label); assert.doesNotMatch(msg,/观察中|整机平均/);
+  }
+  assert.match(show({chg:'1'}),/观察中/);
+  t.store.conf.CHG_UNCAP='0'; assert.match(show({chg:'1'}),/观察中/);
+  t.store.conf.LIMITER='1'; t.store.conf.LIMITER_APPS='0'; assert.match(show(),/已暂停 · 辅助调速器已开启/);
+  assert.match(t.limiterStatus({...watch,lmwhy:'dynamic'},t.store.conf),/动态封顶暂停/);
+  assert.deepEqual(calls,[]);
+});
+
 test('限频模式首页只有同级入口，线程二级页独立保存、兼容旧后端且能返回', async () => {
   const {t,get,s} = context(), writes = [];
   t.store.ready = true;
@@ -338,6 +492,213 @@ test('线程调节跨页面草稿保留，错误回读不误报，超时只对�
   assert.equal(t.store.conf.THREAD_DELAY_SEC,'1');assert(find('taTuneSave').disabled);
 });
 
+function threadRuleContext() {
+  const e=threadContext(), {t,s,find,all,calls,mock}=e;
+  const db=new Map([['com.test.two','--01,-']]);
+  const bridge=async(cmd,...args)=>{
+    if (!cmd.startsWith('thread_')) return mock(cmd,...args);
+    calls.push([cmd,...args]);
+    const [pkg,old,value]=args;
+    if (cmd==='thread_apps') return ['com.test.one','com.test.two','com.test.other'].map(k=>k+'='+(+db.has(k))).join('\n')+'\n';
+    if (cmd==='thread_rule_get') return pkg+'='+(db.get(pkg)||'default')+'\n';
+    assert.equal(cmd,'thread_rule_set');
+    if ((db.get(pkg)||'default')!==old) throw Error('E/CONFLICT');
+    if (value==='default') db.delete(pkg); else db.set(pkg,value);
+    return 'OK '+pkg+'='+value+'\n';
+  };
+  t.setApi(bridge); Object.assign(t.store.status,{ta_rule_api:'1',ta_topology:'capacity'}); t.renderModeStatus();
+  const walk=n=>[n,...n.children.flatMap(walk)];
+  const field=id=>walk(s.document.body).find(n=>n.id==='taRule'+id);
+  const row=(pkg='com.test.one')=>all().find(n=>n.getAttribute('data-thread-pkg')===pkg);
+  const expand=()=>find('taAppsToggle').onclick();
+  const delay=value=>{const n=field('Delay');n.value=value;n.listeners.change[0]();};
+  return {...e,db,bridge,row,field,expand,delay};
+}
+test('按应用偏好单独声明能力，按需加载、搜索、分页，损坏列表不部分显示',async()=>{
+  const {t,calls,find,row,expand}=threadRuleContext();
+  for (const value of [undefined,'01',1,'0']) {
+    t.store.status.ta_rule_api=value;t.renderModeStatus();assert(find('taAppsCard').hidden);await expand();
+  }
+  assert.deepEqual(calls,[]);t.store.status.ta_rule_api='1';t.renderModeStatus();
+  assert(!find('taAppsCard').hidden && find('taAppsPanel').hidden);assert.match(find('taAppsHint').textContent,/逐核算力/);
+  await expand();assert(row() && row('com.test.other'));assert.equal(row('com.test.two').children[1].textContent,'专属');
+  const search=find('taAppsSearch');search.value='星河';search.listeners.input[0]();assert(row() && !row('com.test.two'));
+  search.value='';search.listeners.input[0]();
+  for (const tail of ['com.test.one=0','com.*=1','com.x=2','a.1=0']) {
+    t.setApi(async()=>`com.test.one=1\n${tail}`);await find('taAppsRefresh').onclick();
+    assert(!row());assert.match(find('taAppsNote').textContent,/失败/);
+  }
+  t.setApi(async cmd=>cmd==='thread_apps'?Array.from({length:60},(_,i)=>`com.p${i}=0`).join('\n'):'');
+  await find('taAppsRefresh').onclick();assert(!row('com.p59'));find('taAppsMore').onclick();assert(row('com.p59'));
+});
+test('按应用偏好独立写入并回读，恢复一包不改变其他应用、开关、FAS 和全局草稿',async()=>{
+  const {t,find,expand,row,field,db,calls,delay,writes}=threadRuleContext();
+  find('taTuneToggle').onclick();find('ta_THREAD_MAINT_2').onclick();await expand();await row('com.test.other').onclick();
+  assert(field('Reset').disabled && field('Save').disabled);assert.equal(field('Delay').value,'-');
+  field('_THREAD_MAINT_1').onclick();field('_THREAD_IO_2').onclick();
+  for(const bad of ['01','11','-1','']) {delay(bad);assert(field('Save').disabled);}
+  delay('10');const save=field('Save'), pending=save.onclick();save.onclick();
+  assert(save.disabled && find('taTuneSave').disabled && find('taAppsToggle').disabled);
+  await pending;await tick();assert(!field('Save'));assert.equal(db.get('com.test.other'),'12--,10');
+  assert.deepEqual(calls.filter(([c])=>c==='thread_rule_set'),[['thread_rule_set','com.test.other','default','12--,10']]);
+  await row('com.test.two').onclick();assert.equal(field('_THREAD_WORK_1').getAttribute('aria-pressed'),'true');
+  await field('Reset').onclick();await tick();assert(!db.has('com.test.two'));assert.equal(db.size,1);
+  await row('com.test.other').onclick();field('_THREAD_MAINT_-').onclick();field('_THREAD_IO_-').onclick();delay('-');
+  await field('Save').onclick();assert.equal(db.size,0);assert.equal(writes().length,0);
+  assert.equal(find('taTuneState').textContent,'未保存');assert.equal(t.store.conf.THREAD_ALLOC,'0');
+  assert.equal(t.store.conf.THREAD_ALLOC_GAME,'1');assert.equal(t.store.conf.FAS_ENABLED,'0');
+});
+test('线程偏好拒绝错误回执或回读，冲突和超时只补读一次且不重发',async()=>{
+  for (const fault of ['回执','错包','错值','超时','冲突','丢失']) {
+    const {t,expand,row,field,db,bridge,delay}=threadRuleContext();await expand();await row().onclick();delay('0');
+    let reads=0, writes=0;
+    t.setApi(async(cmd,...args)=>{
+      if(cmd==='thread_rule_set') {
+        writes++;if(fault==='冲突') db.set(args[0],'2222,-');
+        const result=await bridge(cmd,...args);if(fault==='超时') throw Error('timeout');
+        return fault==='回执'?'OK com.test.two=----,0':result;
+      }
+      if(cmd==='thread_rule_get') {reads++;if(fault==='丢失') throw Error('timeout');
+        if(fault==='错包') return 'com.test.two=----,0';if(fault==='错值') return args[0]+'=default';}
+      return bridge(cmd,...args);
+    });
+    await field('Save').onclick();assert.match(field('Msg').textContent,/未确认/);assert(field('Save').disabled);field('Save').onclick();
+    assert.equal(writes,1);assert.equal(reads,1);if(fault==='冲突') assert.equal(db.get('com.test.one'),'2222,-');
+  }
+});
+test('线程偏好严格校验包名、格式和策略；关闭或切页后旧回包不得覆盖新页面',async()=>{
+  const {t,s,expand,row,field,bridge,calls}=threadRuleContext();await expand();
+  for(const bad of ['com.test.two=default','com.test.one=----,-','com.test.one=----,11','com.test.one=--03,-','com.test.one=default\ncom.test.one=default']) {
+    t.setApi(async()=>bad);await row().onclick();assert(field('Save').disabled);assert.match(field('Msg').textContent,/读取失败/);s.sfBack();
+  }
+  let resolve;t.setApi(()=>new Promise(r=>{resolve=r;}));const late=row().onclick();s.sfBack();t.setApi(bridge);
+  await row('com.test.two').onclick();resolve('com.test.one=----,6');await late;
+  assert.equal(field('Package').textContent,'com.test.two');assert.equal(field('Delay').value,'-');
+  t.store.status.strat='1';t.renderModeStatus();assert(field('Reset').disabled && field('Delay').disabled);field('Reset').onclick();
+  assert(!calls.some(([cmd])=>cmd==='thread_rule_set'));t.store.status.strat='0';t.renderModeStatus();
+  t.setApi((cmd,...args)=>cmd==='thread_rule_set'?new Promise(r=>{resolve=r;}):bridge(cmd,...args));
+  const work=field('Reset').onclick();s.sfBack();t.go('tune');resolve('OK com.test.two=default');await work;
+  assert(!field('Save'));assert.equal(t.route.tab,'tune');
+});
+test('线程偏好本地预览不调用后端，拓扑和等待原因不冒充生效',async()=>{
+  const {t,get,expand,row,field,delay,calls}=threadRuleContext();
+  for(const [why,re] of [['rules_changed',/重新核验/],['rules_invalid',/无法核验/],['app_system',/交给系统/],['layout_changed',/布局/],['zone_busy',/繁忙/],['cpu_sample',/逐核空闲/]]) {
+    Object.assign(t.store.status,{ta_state:'wait',ta_scene:'game',ta_why:why,ta_active:'0'});t.renderModeStatus();
+    assert.match(get('threadAllocStatus').textContent,re);
+  }
+  t.setDemo();t.appData.all=[{pkg:'com.test.one'}];await expand();await row().onclick();delay('1');await field('Save').onclick();
+  await row().onclick();assert.equal(field('Delay').value,'1');await field('Reset').onclick();assert.deepEqual(calls,[]);
+});
+
+test('FAS 手动目标支持高刷和自定义帧档，保存后回读，旧接口保持五项',async()=>{
+  const {t,find,slide,writes,config}=fasTuneContext();
+  config.FAS_TARGET_FPS='0';t.store.status.fas_tune_api='3';
+  await t.refreshConf();t.openAdv('fas');await tick();find('fasTuneToggle').onclick();
+  assert.equal(find('fasTargetValue').textContent,'自动');
+  assert.equal(find('fasLine165').textContent,'165 帧档 → 162.250 FPS');
+  assert.equal(find('fasLine185').textContent,'185 帧档 → 181.917 FPS');
+  find('fasTargetPlus').onclick();assert.equal(find('fasTarget').value,'24');
+  find('fasTargetMinus').onclick();assert.equal(find('fasTarget').value,'0');
+  find('fasPick165').onclick();assert.equal(find('fasTargetValue').textContent,'165 FPS');
+  assert(find('fasLine120').hidden && !find('fasLine165').hidden);
+  slide('fasTarget',173);assert.equal(find('fasLineCustom').textContent,'173 帧档 → 170.117 FPS');
+  find('fasPick185').onclick();t.renderModeStatus();assert.equal(find('fasTarget').value,'185');
+  assert.equal(writes().length,0);await find('fasTuneSave').onclick();
+  assert.equal(writes()[0].length,7);assert(writes()[0].includes('FAS_TARGET_FPS=185'));
+  assert.equal(t.store.conf.FAS_TARGET_FPS,'185');assert.equal(config.FAS_ENABLED,'0');
+  find('fasTuneReset').onclick();await find('fasTuneSave').onclick();assert.equal(config.FAS_TARGET_FPS,'0');
+  t.store.status.fas_tune_api='2';t.renderModeStatus();find('fasTuneToggle').onclick();
+  assert(!find('fasTarget'));assert(find('fasMargin'));
+});
+
+async function ruleContext() {
+  const e=fasTuneContext(), {t,s,all,calls,mock}=e;
+  t.store.status.fas_tune_api='4'; e.config.FAS_TARGET_FPS='0'; t.store.conf={...e.config};
+  const rules=new Map([['com.test.two','185,100,1,1']]);
+  const bridge=async (cmd,pkg,old,v,...rest)=>{
+    if (cmd==='fas_rule_get') { calls.push([cmd,pkg]); return pkg+'='+(rules.get(pkg)||'default')+'\n'; }
+    if (cmd==='fas_rule_set') {
+      calls.push([cmd,pkg,old,v]);
+      if ((rules.get(pkg)||'default')!==old) throw Error('E/CONFLICT');
+      if (v==='default') rules.delete(pkg); else rules.set(pkg,v);
+      return 'OK '+pkg+'='+v+'\n';
+    }
+    return mock(cmd,...[pkg,old,v,...rest].filter(x=>x!==undefined));
+  };
+  t.setApi(bridge); t.openAdv('fas'); await tick();
+  const button=(pkg='com.test.one')=>all().find(n=>n.getAttribute('data-rule')===pkg);
+  const walk=n=>[n,...n.children.flatMap(walk)];
+  const field=name=>walk(s.document.body).find(n=>n.id==='fasRule'+name);
+  const fill=(name,v)=>{const input=field(name);input.value=String(v);input.listeners.input[0]();};
+  return {...e,bridge,rules,button,field,fill};
+}
+test('FAS v4 按需读写专属双目标，保存与恢复全局不改变参与状态或六项草稿',async()=>{
+  const {t,button,calls,field,fill,find,game,rules,change,writes}=await ruleContext();
+  assert.deepEqual(calls,[['fas_games']]);find('fasTuneToggle').onclick();find('fasPick185').onclick();
+  await button().onclick();assert.match(field('Info').textContent,/继承全局/);assert(field('Reset').disabled);
+  for (const [a,l] of [[14,5],[241,5],[60,61],[60,4],['015',5],[15,'5.0'],['',5]]) {
+    fill('Avg',a);fill('Low',l);assert(field('Save').disabled);field('Save').onclick();
+  }
+  for (const [a,l] of [[15,5],[240,240],[165,90]]) {fill('Avg',a);fill('Low',l);assert(!field('Save').disabled);}
+  assert(field('Gear').disabled);change(field('Dynamic'),true);change(field('Gear'),true);change(field('Dynamic'),false);
+  assert(field('Gear').disabled && !field('Gear').checked);change(field('Dynamic'),true);change(field('Gear'),true);
+  const save=field('Save'), result=save.onclick();save.onclick();assert(save.disabled && game('com.test.one').disabled && find('fasTuneSave').disabled);
+  await result;await tick();assert(!field('Save'));assert.equal(rules.get('com.test.one'),'165,90,1,1');
+  assert.deepEqual(calls.filter(([c])=>c==='fas_rule_set'),[['fas_rule_set','com.test.one','default','165,90,1,1']]);
+  await button('com.test.two').onclick();assert.match(field('Msg').textContent,/已排除/);assert.equal(field('Avg').value,'185');
+  assert(field('Gear').checked && field('Save').disabled);await field('Reset').onclick();await tick();
+  assert(!rules.has('com.test.two') && !game('com.test.two').checked);assert.equal(rules.get('com.test.one'),'165,90,1,1');
+  assert.equal(t.store.conf.FAS_ENABLED,'0');assert.equal(find('fasTarget').value,'185');assert.equal(writes().length,0);
+  await find('fasTuneSave').onclick();assert.equal(writes()[0].length,7);
+});
+test('FAS 专属面板智能只读，观察不授权，能力降级与旧弹窗不写入',async()=>{
+  const {t,button,field,rules,calls}=await ruleContext();
+  t.store.conf.FAS_OBSERVE='1';await button().onclick();assert.match(field('Msg').textContent,/仅观察/);
+  const old=field('Save');t.store.status.strat='1';t.renderModeStatus();assert(old.disabled && field('Avg').disabled);old.onclick();
+  t.store.status.strat='0';t.renderModeStatus();assert(!old.disabled);
+  t.store.status.fas_tune_api='3';t.renderModeStatus();assert(!field('Save') && button().hidden);old.onclick();button().onclick();
+  assert.equal(rules.size,1);assert.deepEqual(calls,[['fas_games'],['fas_rule_get','com.test.one']]);
+});
+test('FAS 专属写入必须回执与回读都一致，错包、冲突、超时仅补读且不重发',async()=>{
+  for (const fault of ['回执','错包','超时','冲突','错值','缺失']) {
+    const {t,button,field,bridge,get,rules}=await ruleContext();await button().onclick();let reads=0,writes=0;
+    t.setApi(async (cmd,...a)=>{
+      if(cmd==='fas_rule_set') {
+        writes++;if(fault==='冲突') rules.set(a[0],'120,80,0,0');
+        const ack=await bridge(cmd,...a); if(fault==='超时') throw Error('timeout');
+        return fault==='回执'?'OK com.test.two='+a[2]:ack;
+      }
+      if(cmd==='fas_rule_get') {reads++;if(fault==='缺失') throw Error('timeout');if(fault==='错包') return 'com.test.two=59,48,0,0';if(fault==='错值') return a[0]+'=default';}
+      return bridge(cmd,...a);
+    });
+    await field('Save').onclick(); assert.match(field('Msg').textContent,/未确认/);assert(field('Save').disabled);field('Save').onclick();
+    assert.equal(reads,1);assert.equal(writes,1);assert.equal(get('toast').children.length,0);
+  }
+});
+test('FAS 专属读取拒绝非法快照，关闭后迟到的数据不能污染另一款游戏',async()=>{
+  const {t,s,button,field,bridge}=await ruleContext();let resolve;
+  for (const bad of ['com.test.two=default','com.test.one=60,55,0,1','com.test.one=default\ncom.test.one=default','com.test.one=060,45,0,0']) {
+    t.setApi(async()=>bad);await button().onclick();assert(field('Save').disabled);assert.match(field('Msg').textContent,/读取失败/);s.sfBack();
+  }
+  t.setApi(()=>new Promise(r=>{resolve=r;}));const late=button().onclick();s.sfBack();t.setApi(bridge);
+  await button('com.test.two').onclick();resolve('com.test.one=default');await late;assert.equal(field('Avg').value,'185');
+  t.setApi((cmd,...a)=>cmd==='fas_rule_set'?new Promise(r=>{resolve=r;}):bridge(cmd,...a));
+  const writing=field('Reset').onclick();s.sfBack();t.go('tune');resolve('OK com.test.two=default');await writing;
+  assert(!field('Save'));assert.equal(t.route.tab,'tune');
+});
+test('FAS v4 非规则帧档须完整专属目标及上限回读，换挡不冒充实际帧档',async()=>{
+  const {t,find}=await ruleContext();const s=t.store.status;t.store.conf.FAS_ENABLED='1';
+  Object.assign(s,{fas_mode:'1',fas_state:'trial',fas_reason:'dynamic',fas_effective:'1',fas_exclusive:'1',fas_frames:'127',
+    cpucur_4:'2390000',fas_fps:'0',fas_avg:'165.4',fas_low:'100.8',fas_policy:'policy4',fas_base:'2500000',fas_target:'2390000',fas_actual:'2390000',
+    fas_profile:'2',fas_requested:'185',fas_goal:'165',fas_goal_low:'90',fas_changes:'1',cpu_cap0:'1,2390000,2390000,2390000,fas,0,3000000'});
+  t.renderModeStatus();assert.match(t.stateInfo(s).t,/FAS 调频中/);assert.match(find('fasDetail').textContent,/专属均帧 185.*本局目标 165.*换挡 1 次.*平均 165.4/);
+  assert.doesNotMatch(find('fasDetail').textContent,/帧档|验证后保持/);
+  for (const change of [{fas_goal:'190'},{fas_goal_low:'170'},{fas_changes:'0'},{fas_profile:'1'},{fas_fps:'bad'},{fas_tune_api:'3'},{cpucur_4:'2300000'}])
+    assert.doesNotMatch(t.stateInfo({...s,...change}).t,/FAS 调频中/);
+  Object.assign(s,{fas_state:'observe',fas_reason:'observe',fas_effective:'0',fas_exclusive:'0',fas_policy:'-',fas_base:'0',fas_target:'0',fas_actual:'0'});
+  delete s.cpu_cap0;t.renderModeStatus();assert.equal(find('fasState').textContent,'仅观察');assert.doesNotMatch(find('fasDetail').textContent,/本局目标/);
+});
+
 test('FAS 高级调节需独立端、双能力和合法完整五键，旧一键开关不受影响', async () => {
   const {t,find,calls} = fasTuneContext();
   const c=t.store.conf, s=t.store.status;
@@ -378,7 +739,7 @@ test('FAS 智能模式仅可查看高级调节，策略或状态任意一端限�
   assert.deepEqual(calls,[['fas_games']]);
 });
 
-test('FAS 高级调节默认不生成表单，展开后可精调并实时换算三档保护线及上下限', async () => {
+test('FAS 高级调节默认不生成表单，展开后可精调并实时换算各档保护线及上下限', async () => {
   const {t,find,all,slide,text,writes,game} = fasTuneContext();
   t.openAdv('fas'); await tick();
   const toggle=find('fasTuneToggle'), panel=find('fasTunePanel');
@@ -830,6 +1191,18 @@ test('GPU Boost reports the driver, absence, write failures and system handback 
   assert.equal(t.boostStatus(), '仅固定封顶模式生效');
 });
 
+test('GPU 抬频开关、下限请求、实际时钟与已有上限分开显示',()=>{
+  const {t,get}=context(); t.store.conf={GPU_BOOST_OFF:'1',STRATEGY:'cap'};
+  const s=t.store.status={alive:'1',state:'normal',screen:'on',gbo:'active',gbo_src:'kgsl',
+    gbo_detail:'dcvs,ok,0,0,bool,0;df,ok,0,160000000,hz,0',gbo_clock:'160000000,6',gpu_cap:'396000000,389000000,1100000000,1,0'};
+  const text=()=>{t.renderModeStatus();const walk=n=>[n.textContent,...n.children.flatMap(walk)];return walk(get('gpuBoostStatus')).join(' ');};
+  assert.match(text(),/上限已放宽.*无最低频请求.*160 MHz.*负载 6%.*上限回读 1100 MHz.*目标 389 MHz/);
+  s.gpu_cap='396000000,389000000,342000000,1,0';s.gbo_clock='342000000,101';
+  assert.match(text(),/保留系统更低/);assert.doesNotMatch(text(),/采样时钟|上限已放宽/);
+  s.gpu_cap='396000000,389000000,389000000,1,1';assert.match(text(),/上限待核/);
+  s.screen='off';assert.doesNotMatch(text(),/已确认|采样时钟|上限回读/);assert.equal(t.boostSummary(),'已交还');
+});
+
 test('GPU 概览简短、开关旁逐项展示读数；交权后不残留上轮数据', () => {
   const {t,s} = context();
   t.store.conf = {GPU_BOOST_OFF:'1',STRATEGY:'cap'};
@@ -1033,6 +1406,162 @@ test('Main app list renders category tag and deep sleep exposes its picker', asy
   t.setAppTab('doze');
   t.renderApps();
   assert.equal(get('appAddBtn').hidden, false);
+});
+
+async function appCapContext(mode='', category='video', native=true) {
+  const {t,get,s}=context(native ? {SOC_APP_NATIVE:{}} : {}), pkg='com.example.app', calls=[];
+  t.store.ready=true; t.route.tab='apps'; t.store.conf={STRATEGY:'cap'};
+  t.store.status={appcap_api:'1',state:'normal',strat:'0',cpu_6:'4320000',cpukey_6:'CPU_PCT_BIG',
+    cpucur_6:'2649600',policyfreq_6:'4320000 1958400 1689600',cpu_4:'3200000',cpukey_4:'CPU_PCT_MID2',
+    cpu_2:'2900000',cpukey_2:'CPU_PCT_MID',cpu_0:'3532800',cpukey_0:'CPU_PCT_LITTLE',
+    gpu_max:'1100000000',gpufreq:'1100000000 389000000 300000000',gpu_cap:'396000000,389000000,389000000,1,0'};
+  t.appData.all=[{pkg,label:'测试应用'}]; t.store.labels[pkg]='测试应用';
+  const db={mode,games:'',category};
+  t.setApi(async (cmd,...args)=>{
+    calls.push([cmd,...args]);
+    if(cmd==='games_list') return db.games;
+    if(cmd==='cat_get') return db.category+'='+pkg+'\n';
+    if(cmd==='modes_list') return db.read ? db.read() : (db.mode ? pkg+'='+db.mode+'\r\n' : '')+'com.other.app=full\n';
+    if(cmd!=='appcap_set') throw Error(cmd);
+    db.mode=args[2]==='default' ? '' : args[2];
+    return db.reply ? db.reply() : 'OK '+pkg+'='+args[2]+'\n';
+  });
+  await t.loadApps(); await t.loadCat(); t.renderApps(); calls.length=0;
+  const walk=n=>[n,...n.children.flatMap(walk)];
+  const sheet=()=>s.document.body.children.find(n=>n.id==='sfSheet');
+  const text=(n=sheet())=>walk(n).map(x=>x.textContent).filter(Boolean).join(' ');
+  const button=label=>walk(sheet()).find(n=>n.tagName==='BUTTON' && n.textContent===label);
+  const row=()=>get('appList').children.find(n=>n.className==='approw' && text(n).includes(pkg));
+  const sliders=()=>sheet().querySelectorAll('input[type=range]');
+  const open=()=>{row().onclick();button('专属限频').onclick();return sliders();};
+  return {t,s,pkg,db,calls,sheet,text,button,row,open,sliders};
+}
+
+test('应用场景进入五档专属限频，按真实频表下取、独立回读；保存重开及恢复跟随保留分类',async()=>{
+  const {t,pkg,calls,text,row,open,button,sheet}=await appCapContext();
+  const inputs=open();
+  assert.deepEqual(inputs.map(i=>i.getAttribute('aria-label')),['超大核上限','次大核上限','中核上限','小核上限','GPU 上限']);
+  assert(inputs.every(i=>+i.min===0 && +i.max===100 && +i.step===1 && !+i.value && !i.disabled));
+  assert.match(text(),/跟随原策略/); assert.doesNotMatch(text(),/不限/);
+  [45,0,0,60,32].forEach((v,i)=>{inputs[i].value=String(v); inputs[i].oninput();});
+  assert.match(text(),/硬件 4320 MHz → 1689.6 MHz 当前上限 2649.6 MHz/);
+  assert.match(text(),/硬件 1100 MHz → 300 MHz 当前上限 389 MHz/);
+  assert.deepEqual(calls,[]);
+  await button('保存').onclick();
+  const value='cap_45_0_0_60_32';
+  assert.deepEqual(calls,[['appcap_set',pkg,'default',value],['modes_list']]);
+  assert(!sheet());assert.match(text(row()),/超大核 45%.*小核 60%.*GPU 32%.*专属限频/);
+  assert.deepEqual(open().map(i=>+i.value),[45,0,0,60,32]);
+  button('恢复跟随').onclick(); button('取消').onclick();
+  assert.equal(calls.length,2); assert.equal(+open()[0].value,45);
+  button('恢复跟随').onclick(); assert.doesNotMatch(text(),/不限|45%/);
+  await button('保存').onclick();
+  assert.deepEqual(calls.slice(2),[['appcap_set',pkg,value,'default'],['modes_list']]);
+  assert.match(text(row()),/视频/); assert.doesNotMatch(text(row()),/专属/);
+  assert.deepEqual(Array.from(t.appData.apps,a=>a.pkg),['com.other.app']);
+});
+
+test('旧统一、双簇、空 CPU/GPU 档位正确预填并携带原文比较写入',async()=>{
+  for(const [old,values] of [['80',[80,80,80,80,0]],['80:40',[80,80,80,80,40]],[':40',[0,0,0,0,40]],
+    ['70/50:40',[70,0,0,50,40]],['80:',[80,80,80,80,0]],['70/50',[70,0,0,50,0]]]) {
+    const {open,button,pkg,calls}=await appCapContext(old), fields=open();
+    assert.deepEqual(fields.map(i=>+i.value),values);
+    fields[1].value='100';fields[2].value='1';values[1]=100;values[2]=1;
+    await button('保存').onclick();
+    assert.deepEqual(calls,[['appcap_set',pkg,old,'cap_'+values.join('_')],['modes_list']]);
+  }
+});
+
+test('只显示检测到的频率域，稀疏拓扑不移位，异常档位不提交',async()=>{
+  const {t,open,button,pkg,calls}=await appCapContext();
+  delete t.store.status.cpu_4; delete t.store.status.gpu_max;
+  const inputs=open();assert.equal(inputs.length,3);
+  for(const bad of ['-1','1.5','01','101','']) {
+    inputs[1].value=bad; await button('保存').onclick();assert.equal(calls.length,0);
+  }
+  inputs[1].value='56';await button('保存').onclick();
+  assert.deepEqual(calls,[['appcap_set',pkg,'default','cap_0_0_56_0_0'],['modes_list']]);
+});
+
+test('旧模块或非独立端不开放专属限频，智能模式及中途策略切换只读',async()=>{
+  for(const api of [undefined,'0','01','2',1,'1']) {
+    const {t,row,button}=await appCapContext('','video',api!=='1');
+    t.store.status.appcap_api=api;row().onclick();assert(!button('专属限频'));
+  }
+  const {t,open,text,button,calls}=await appCapContext('80');
+  t.store.conf.STRATEGY='smart'; const inputs=open();
+  assert.match(text(),/智能模式下只读/); assert(inputs.every(i=>i.disabled));
+  assert(button('保存').disabled && button('恢复跟随').disabled);
+  t.store.conf.STRATEGY='cap'; t.renderApps();assert(inputs.every(i=>!i.disabled));
+  inputs[0].value='45'; t.store.status.strat='1';await button('保存').onclick();
+  delete t.store.status.appcap_api;t.store.status.strat='0';await button('保存').onclick();
+  assert.deepEqual(calls,[]);
+});
+
+test('游戏名单、游戏分类、特殊模式及非法原值均不能用专属限频直接覆盖',async()=>{
+  for(const mode of ['game','games_list','full','keep','soff','FULL','cap_0_0_0_0_0','cap_10_5_01_0_0','cap_101_0_0_0_0','cap_45_0_0','0','70/0']) {
+    const {t,db,pkg,row,button,text,sliders}=await appCapContext(mode==='game'?'':mode,mode==='game'?'game':'video');
+    if(mode==='games_list'){db.games=pkg;await t.loadApps();t.renderApps();}
+    row().onclick(); assert(button('专属限频').disabled);button('专属限频').onclick();
+    assert.match(text(),/先.*场景/);assert(!sliders().length);
+  }
+});
+
+test('专属限频写后独立核对：拒绝错误回执、重复项、回读不符及假清除，超时不重发',async()=>{
+  for(const kind of ['ack','extra','mismatch','duplicate','fakeClear','invalid','timeout','readError','malformed']) {
+    const {db,pkg,calls,open,text,sheet,button}=await appCapContext('80');
+    if(kind==='ack') db.reply=()=>`OK com.other.app=default`;
+    if(kind==='extra') db.reply=()=>`OK ${pkg}=default\nOK`;
+    if(kind==='timeout') db.reply=()=>{throw Error('调用超时');};
+    if(kind==='mismatch') db.read=()=>pkg+'=80';
+    if(kind==='fakeClear') db.read=()=>pkg+'=default';
+    if(kind==='invalid') db.read=()=>'E/UNKNOWN';
+    if(kind==='malformed') db.read=()=>pkg+' =80';
+    if(kind==='duplicate') db.read=()=>`${pkg}=cap_80_80_80_80_1\n${pkg}=cap_80_80_80_80_1`;
+    if(kind==='readError') db.read=()=>{throw Error('读取失败');};
+    const fields=open();
+    if(kind==='duplicate') fields[4].value='1';else button('恢复跟随').onclick();
+    const save=button('保存');await save.onclick();await save.onclick();
+    assert(sheet() && save.disabled,kind);assert.match(text(),/保存未确认/);
+    assert.deepEqual(calls.map(x=>x[0]),['appcap_set','modes_list']);
+    if(kind==='timeout') assert.match(text(),/超时/);
+  }
+});
+
+test('专属限频仅单飞写入，旧弹层回读不会关闭新页或覆盖应用数据',async()=>{
+  const {t,db,s,calls,open,sheet,button,pkg}=await appCapContext();
+  let finish;db.read=()=>new Promise(resolve=>{finish=resolve;});
+  open()[0].value='75';const save=button('保存'), pending=save.onclick();await save.onclick();await tick();
+  assert(t.getSceneBusy());assert.deepEqual(calls.map(x=>x[0]),['appcap_set','modes_list']);
+  assert(s.sfBack());const next=t.openSheet('其他页面','',[]);
+  finish(pkg+'=cap_75_0_0_0_0');await pending;
+  assert.equal(sheet(),next.root);assert(!t.getSceneBusy());assert(!t.appData.apps.some(a=>a.pkg===pkg));
+});
+
+test('专属限频写入先于旧列表返回，重新打开仍显示已核验的五档值',async()=>{
+  const {t,db,open,button}=await appCapContext();
+  let finish; db.read=()=>new Promise(resolve=>{finish=resolve;});
+  const loading=t.loadApps(); delete db.read;
+  open()[0].value='75';await button('保存').onclick();
+  finish('');await loading;t.renderApps();
+  assert.deepEqual(open().map(i=>+i.value),[75,0,0,0,0]);
+});
+
+test('专属限频发生并发冲突后以独立回读为准，下一次编辑不使用旧档',async()=>{
+  const {db,calls,open,button,text,row}=await appCapContext('80');
+  db.reply=()=>{db.mode=':40';throw Error('E/CONFLICT');};
+  open()[0].value='75';await button('保存').onclick();
+  assert.match(text(),/保存未确认.*档位已变化/);assert.match(text(row()),/GPU 40%/);
+  button('取消').onclick(); assert.deepEqual(open().map(i=>+i.value),[0,0,0,0,40]);
+  assert.deepEqual(calls.map(x=>x[0]),['appcap_set','modes_list']);
+});
+
+test('专属限频演示模式在本地保存及清除，不调用模块',async()=>{
+  const {t,calls,open,button,text,row}=await appCapContext();t.setDemo();
+  open()[4].value='55';await button('保存').onclick();
+  assert.match(text(row()),/GPU 55%/);assert.equal(+open()[4].value,55);
+  button('恢复跟随').onclick();await button('保存').onclick();assert.match(text(row()),/视频/);
+  assert.deepEqual(calls,[]);
 });
 
 test('Doze distinguishes distant clocks, confirmed idle, maintenance and stopped guards', () => {

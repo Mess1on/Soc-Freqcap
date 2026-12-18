@@ -4,6 +4,7 @@
 #include "fas_plan.h"
 #include "fas_window.h"
 #define FAS_FILE SF_DATADIR "/fas_excluded.txt"
+#define FAS_RULES SF_DATADIR "/fas_rules.txt"
 #define FAS_TEXT (384*1024)
 #define FAS_LAYER 1024
 #ifdef SF_TEST
@@ -89,29 +90,41 @@ static int fas_dump(enum fas_source src,const char *layer,char *out,size_t cap,l
 #endif
 }
 
-/* 不存在是首次使用的正常状态。其余错误（包括悬空软链）一律拒绝。 */
-static int fas_exclusion_stamp(uint64_t *stamp) {
+/* 会话指纹同时核验打开的文件和路径，原子替换后旧描述符不能授权新会话。 */
+static uint64_t fas_generation(const struct stat *st) {
+  uint64_t time=(uint64_t)st->st_mtim.tv_sec*1000000000ULL+st->st_mtim.tv_nsec;
+  return time ^ ((uint64_t)st->st_size<<32) ^ (uint64_t)st->st_ino ^ (uint64_t)st->st_dev;
+}
+static int fas_file_ok(const struct stat *st,int profile) {
+  return S_ISREG(st->st_mode) && st->st_uid==geteuid() && st->st_nlink==1 &&
+         (profile ? (st->st_mode&07777)==0600 : !(st->st_mode&0022)) &&
+         st->st_size>=0 && st->st_size<=FAS_EXCLUSIONS*(FAS_PKG_BYTES+(profile?16:1));
+}
+static int fas_file_stamp(const char *path,uint64_t *stamp) {
   struct stat st;
   *stamp=0;
-  if(lstat(FAS_FILE,&st)) return errno==ENOENT;
-  if(!S_ISREG(st.st_mode) || st.st_uid!=geteuid() || (st.st_mode&0022) || st.st_nlink!=1 ||
-     st.st_size<0 || st.st_size>FAS_EXCLUSIONS*(FAS_PKG_BYTES+1)) return 0;
-  *stamp=file_stamp(FAS_FILE);
+  if(lstat(path,&st)) return errno==ENOENT;
+  if(!fas_file_ok(&st,!strcmp(path,FAS_RULES))) return 0;
+  *stamp=fas_generation(&st);
   return *stamp!=0;
 }
-static int fas_blocked_game(const char *pkg,uint64_t *stamp) {
-  if(!fas_exclusion_stamp(stamp)) return -1;
+/* 仅在建立会话时读全量；轮询中只核对代次。名单与逐游戏策略分别校验。 */
+static int fas_read_rules(const char *pkg,uint64_t *stamp,struct fas_profile *profile) {
+  const char *path=profile?FAS_RULES:FAS_FILE;
+  if(!fas_file_stamp(path,stamp)) return -1;
   if(!*stamp) return 0;
-  int fd=open(FAS_FILE,O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC);
+  int fd=open(path,O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC);
   if(fd<0) return -1;
-  struct stat st; static char data[FAS_EXCLUSIONS*(FAS_PKG_BYTES+1)+1];
-  int ok=!fstat(fd,&st) && S_ISREG(st.st_mode) && st.st_size>=0 && (uint64_t)st.st_size<sizeof data &&
-         st.st_uid==geteuid() && !(st.st_mode&0022) && st.st_nlink==1;
-  ssize_t n=ok?read(fd,data,sizeof data):-1;
+  static char data[FAS_EXCLUSIONS*(FAS_PKG_BYTES+16)+1];
+  size_t capacity=profile ? sizeof data : FAS_EXCLUSIONS*(FAS_PKG_BYTES+1)+1;
+  struct stat st;
+  int ok=!fstat(fd,&st) && fas_file_ok(&st,profile!=NULL) && fas_generation(&st)==*stamp;
+  ssize_t n=ok?read(fd,data,capacity):-1;
   close(fd);
   uint64_t next;
-  if(n<0 || n!=st.st_size || memchr(data,0,(size_t)n) || !fas_exclusion_stamp(&next) || next!=*stamp) return -1;
-  data[n]=0;return fas_excluded(data,pkg);
+  if(n<0 || n>=capacity || n!=st.st_size || memchr(data,0,(size_t)n) || !fas_file_stamp(path,&next) || next!=*stamp) return -1;
+  data[n]=0;
+  return profile ? (fas_profile_parse(data,pkg,profile)?0:-1) : fas_excluded(data,pkg);
 }
 
 struct fas_owner { int pid; unsigned uid; unsigned long long start; };
@@ -181,12 +194,14 @@ static int fas_thermal(char *text) {
   }
   return seen==7;
 }
-static const char *fas_power(int pressure) {
+static const char *fas_power(int pressure,int *reference) {
   char b[48];int64_t v;
   if (pressure<0 || pressure>=15) return "pressure";
   if (read_file(FAS_BAT "status",b,sizeof b) || strcmp(b,"Discharging")) return "charging";
   if (read_file(FAS_BAT "capacity",b,sizeof b) || !fas_value(b,&v) || v<=15 || v>100) return "battery";
   if (read_file(FAS_BAT "temp",b,sizeof b) || !fas_value(b,&v) || v<100 || v>=410) return "thermal";
+  if(!*reference) *reference=(int)v;
+  if(labs(v-*reference)>25) return "thermal";
   return NULL;
 }
 

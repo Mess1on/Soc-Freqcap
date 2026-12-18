@@ -333,7 +333,10 @@ restore_gpu_boost() {
       /sys/class/devfreq/gpufreq_core/min_freq|/sys/class/devfreq/gpufreq/min_freq|/sys/class/devfreq/mtk-mali/min_freq|\
       /sys/class/devfreq/mali0/min_freq|/sys/class/devfreq/13000000.mali/min_freq|/sys/class/devfreq/48000000.mali/min_freq)
         case "$_bn" in */min_clock_mhz|*/gpu_min_clock) _limit=10000 ;; */gpu_bottom_freq) _limit=10000000 ;; *) _limit=10000000000 ;; esac
-        [ "$_bw" = "$_ba" ] && [ "$_bw" -gt 0 ] && [ "$_bb" -gt "$_bw" ] && [ "$_bb" -le "$_limit" ] && _valid=1 ;;
+        # KGSL Devfreq 撤销下限投票写 0，驱动可能回显 0 或硬件最低频。
+        if [ "$_bw" = "$_ba" ] || { [ -n "$_bi" ] && [ "$_bn" = /sys/class/kgsl/kgsl-3d0/devfreq/min_freq ] && [ "$_ba" = 0 ]; }; then
+          [ "$_bw" -gt 0 ] && [ "$_bb" -gt "$_bw" ] && [ "$_bb" -le "$_limit" ] && _valid=1
+        fi ;;
       /sys/class/devfreq/*/min_freq)
         [ -n "$_bi" ] && printf '%s\n' "$_bn" | grep -Eq '^/sys/class/devfreq/([[:xdigit:]]{4,16}\.)?(mali|gpu)[0-9]?/min_freq$' &&
           [ "$_bw" = "$_ba" ] && [ "$_bw" -gt 0 ] && [ "$_bb" -gt "$_bw" ] && [ "$_bb" -le 10000000000 ] && _valid=1 ;;

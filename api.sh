@@ -24,6 +24,8 @@ DATA="${SOCFREQ_DATA_DIR:-/data/adb/soc_freqcap}"
 CONF="$DATA/socfreq.conf"
 LIST="$DATA/games.txt"
 FAS_FILE="$DATA/fas_excluded.txt"
+FAS_RULES="$DATA/fas_rules.txt"
+THREAD_RULES="$DATA/thread_rules.txt"
 MODES="$DATA/app_modes.conf"
 AI_CAPS_FILE="$DATA/ai_app_caps.conf"
 CAT="$DATA/app_categories.conf"
@@ -59,9 +61,9 @@ DS_SH="$ROOT/scripts/deep_sleep.sh"
 # 首次（或迁移漏了）时把模块目录里的那份搬进数据目录。
 # 搬而不是复制：模块目录里不留副本，升级时才不会拿旧默认值盖掉新数据。
 # 排除名单操作（包括已移除的旧命令）不能顺带搬走或初始化任何配置。
-_fas_cmd=0
-case "${1:-}" in fas_*) _fas_cmd=1 ;; esac
-if [ "$_fas_cmd" = 0 ] && { [ ! -d "$DATA" ] || [ ! -f "$CONF" ]; }; then
+_rule_cmd=0
+case "${1:-}" in fas_*|thread_*|appcap_set) _rule_cmd=1 ;; esac
+if [ "$_rule_cmd" = 0 ] && { [ ! -d "$DATA" ] || [ ! -f "$CONF" ]; }; then
   mkdir -p "$DATA" 2>/dev/null
   # 恢复默认要用出厂那份；模块目录里的 socfreq.conf 随后会被搬走/删掉，
   mkdir -p "$DATA/defaults" 2>/dev/null
@@ -79,7 +81,7 @@ if [ "$_fas_cmd" = 0 ] && { [ ! -d "$DATA" ] || [ ! -f "$CONF" ]; }; then
 fi
 # run/ 由守护写（journal、status），list_installed 也要在此放临时文件，
 case "${1:-}" in
-  ai_snapshot|ai_context|ai_mode|ai_app_apply|ai_cap_apply|fas_*) ;;
+  ai_snapshot|ai_context|ai_mode|ai_app_apply|ai_cap_apply|fas_*|thread_*) ;;
   *)
     mkdir -p "$RUN" 2>/dev/null
     chmod 0700 "$RUN" 2>/dev/null ;;
@@ -139,8 +141,9 @@ conf_read() {
 # 可写的键。区间在 cfg_set 里按键名分支，键增删时这里必须同步。
 KEYS='STRATEGY APP_SWITCH_TIER INTERVAL GAME_GRACE_SEC KERNEL_TUNE LIMITER LIMITER_APPS LIMITER_GAMES LIMITER_SAMPLE LIMITER_MARGIN LIMITER_SMOOTH LIMITER_PREFER GOV_UP_BIG GOV_DOWN_BIG GOV_UP_MID GOV_DOWN_MID GOV_UP_LITTLE GOV_DOWN_LITTLE GOV_WALT_FOLLOW FG_ACC CPU_PCT_BIG CPU_PCT_MID2 CPU_PCT_MID CPU_PCT_LITTLE CPU_MIN_PCT_BIG CPU_MIN_PCT_MID2 CPU_MIN_PCT_MID CPU_MIN_PCT_LITTLE GPU_PCT GPU_MIN_LOCK GPU_BOOST_OFF BG_LIGHT BIG_MIN BIG_OFFLINE CPU_MIN_LOCK CPU_FLOOR_M MIN_WINDOW_STEPS CAP_BACKEND SCREEN_UNCAP SCREEN_POLICY SOFF_INTERVAL SCREEN_STATE_PATH IDLE_CURRENT_MA IDLE_HOLD_CYCLE IDLE_INTERVAL WAKE_DELTA_MA BATT_CURRENT_PATH BATT_CURRENT_UNIT BOOT_FULL_S PSI_ADAPT PSI_GAIN PSI_STEP PSI_HOLD PSI_BACK TH_CAP TH_HIGH TH_LOW TH_STEP TH_MAX TH_BACK CHG_UNCAP CHG_PCT ADAPT_UP_MAX ADAPT_DOWN_MAX BATT_STEP BATT_LOW BATT_LOW_CUT BATT_CRIT BATT_CRIT_CUT FSM_CPU_DEEP_BIG FSM_CPU_DEEP_OTHER FSM_MIN_DEEP_BIG FSM_MIN_DEEP_OTHER FSM_GPU_DEEP FSM_CPU_LIGHT_BIG FSM_CPU_LIGHT_OTHER FSM_MIN_LIGHT_BIG FSM_MIN_LIGHT_OTHER FSM_GPU_LIGHT FSM_CPU_MOD_BIG FSM_CPU_MOD_OTHER FSM_MIN_MOD_BIG FSM_MIN_MOD_OTHER FSM_GPU_MOD FSM_CPU_HEAVY_BIG FSM_CPU_HEAVY_OTHER FSM_MIN_HEAVY_BIG FSM_MIN_HEAVY_OTHER FSM_GPU_HEAVY FSM_CPU_SUSTAIN_BIG FSM_CPU_SUSTAIN_OTHER FSM_MIN_SUSTAIN_BIG FSM_MIN_SUSTAIN_OTHER FSM_GPU_SUSTAIN FSM_CPU_GAME_BIG FSM_CPU_GAME_OTHER FSM_MIN_GAME_BIG FSM_MIN_GAME_OTHER FSM_GPU_GAME FSM_CPU_HI_IN FSM_CPU_HI_OUT FSM_CPU_MOD_IN FSM_CPU_MOD_OUT FSM_GPU_GAME_IN FSM_GPU_GAME_OUT FSM_GPU_HI_IN FSM_GPU_HI_OUT FSM_UP_S FSM_DOWN_S FSM_PAIR_S FSM_WARMUP_S FSM_DWELL_HEAVY_S FSM_DWELL_GAME_S FSM_DWELL_SUSTAIN_S FSM_THERMAL_HOLD_S FSM_TEMP_IN FSM_TEMP_OUT FSM_PSI_MOD FSM_PSI_HI FSM_SKIN_HI FSM_SKIN_LO FSM_ADPF_HI FSM_HR_SOFT FSM_HR_HARD FSM_GAME_HINT LOG_VERBOSE FSM_BOUNDS FSM_ALPHA FSM_CUR_HEAVY FSM_CUR_MOD FSM_LEARN FSM_LEARN_RATE PROBE_CADENCE QUIET_NIGHT QUIET_NIGHT_S IDLE_UCLAMP APP_PROFILE GAME_DND WIFI_PS CAMERA_HOLD CAMERA_HOLD_PCT CAMERA_HOLD_PKGS FSM_JOINT GAME_CPUSET_FIX AUTO_BATT BG_TRIM BG_TRIM_INTERVAL BOOT_TRIM CHARGE_SAVER COOL_PERF DRAIN_HIGH FSM_TICK_S QUIET_NIGHT_END QUIET_NIGHT_START SYS_TUNE'
 KEYS="$KEYS THREAD_ALLOC THREAD_ALLOC_GAME FAS_ENABLED PERF_STRENGTH KT_CPUSET KT_HISPEED KT_UP0 KT_UP1 KT_UP2 KT_UP3 KT_DN0 KT_DN1 KT_DN2 KT_DN3"
+KEYS="$KEYS DYNAMIC_CAP"
 KEYS="$KEYS FSM_BATTERY_BIAS FSM_LEARN_PROGRESS"
-FAS_TUNE_KEYS='FAS_MARGIN_60_X10 FAS_TARGET_PM FAS_CORRECT FAS_LOW_FPS FAS_OBSERVE'
+FAS_TUNE_KEYS='FAS_MARGIN_60_X10 FAS_TARGET_PM FAS_CORRECT FAS_LOW_FPS FAS_OBSERVE FAS_TARGET_FPS'
 THREAD_TUNE_KEYS='THREAD_SCAN_SEC THREAD_DELAY_SEC THREAD_MAINT THREAD_IO THREAD_RENDER THREAD_WORK'
 KEYS="$KEYS $FAS_TUNE_KEYS $THREAD_TUNE_KEYS"
 
@@ -158,6 +161,7 @@ TUNE_AWK='
     tune_rule("FAS_TARGET_PM", -50, 10, 0)
     tune_rule("FAS_CORRECT", 0, 1, 1)
     tune_rule("FAS_LOW_FPS", 0, 240, 0)
+    tune_rule("FAS_TARGET_FPS", 0, 240, 0)
     tune_rule("FAS_OBSERVE", 0, 1, 0)
     tune_rule("THREAD_SCAN_SEC", 2, 30, 8)
     tune_rule("THREAD_DELAY_SEC", 0, 10, 0)
@@ -167,7 +171,7 @@ TUNE_AWK='
     tune_rule("THREAD_WORK", 0, 2, 0)
   }
   function tune_valid(k,v) {
-    return (k in tune_default) && v ~ /^(0|-?[1-9][0-9]?[0-9]?)$/ && v+0 >= tune_min[k] && v+0 <= tune_max[k] && (k!="FAS_LOW_FPS" || v==0 || v+0>=5)
+    return (k in tune_default) && v ~ /^(0|-?[1-9][0-9]?[0-9]?)$/ && v+0 >= tune_min[k] && v+0 <= tune_max[k] && (k!="FAS_LOW_FPS" || v==0 || v+0>=5) && (k!="FAS_TARGET_FPS" || v==0 || v+0>=24)
   }'
 
 is_key() {
@@ -234,12 +238,13 @@ ensure_final_newline() {
 conf_put() {
   [ -f "$CONF" ] || : > "$CONF" || return 1
   case "$1" in
-    FAS_*|THREAD_*|STRATEGY|CPU_PCT_BIG|CPU_PCT_MID2|CPU_PCT_MID|CPU_PCT_LITTLE|GPU_PCT)
+    DYNAMIC_CAP|FAS_*|THREAD_*|STRATEGY|CPU_PCT_BIG|CPU_PCT_MID2|CPU_PCT_MID|CPU_PCT_LITTLE|GPU_PCT)
       # 缩进或注释中的同名文本不能阻止写入；只有手动改百分比才清除相应的智能设置。
       awk -v k="$1" -v v="$2" '
         { line=$0
           sub(/^[[:space:]]+/,"",line)
           if(k ~ /^(CPU_PCT_|GPU_PCT)/ && index(line,"AI_CAP_" k "=")==1) next;
+          if(k=="DYNAMIC_CAP" && line ~ /^DYNAMIC_CAP[[:space:]]+=/) next;
           if(index(line,k "=")==1) { if(!seen++) print k "=" v; next }
           print }
         END{ if(!seen) print k "=" v }' "$CONF" | write_atomic "$CONF"
@@ -275,11 +280,11 @@ fas_status() {
       return now>=t && now-t<=2000
     }
     function freq(x) { return x ~ /^[1-9][0-9]*$/ && length(x)<=10 }
-    function fps(x) { return x ~ /^[1-9][0-9]*$/ && length(x)<=3 && x+0>=24 && x+0<=240 }
+    function fps(x) { return x ~ /^[1-9][0-9]*$/ && length(x)<=3 && x+0>=(v4?15:24) && x+0<=240 }
     function confirmed( p,t,b,c) {
       # 历史档位不能替代本次采样，频率必须同时得到守护和硬件确认。
       if (bad || unavailable!="0:0" || hw["alive"] !~ /^1$/ || hw["paused"] !~ /^0$/ ||
-          v["fas_effective"] !~ /^1$/ || v["fas_mode"] !~ /^1$/ || !fps(v["fas_fps"]) || v["fas_pending"] !~ /^0$/ ||
+          v["fas_effective"] !~ /^1$/ || v["fas_mode"] !~ /^1$/ || !frame_ok || v["fas_pending"] !~ /^0$/ ||
           v["fas_exclusive"] !~ /^1$/ || v["handoff_pending"] !~ /^0$/ || caps!=1) return 0
       if (v["state"]!="game" || v["reason"]!="game" || v["screen"]!="on" || v["strat"] !~ /^0$/) return 0
       p=v["fas_policy"]; t=v["fas_target"]; b=v["fas_base"]
@@ -302,7 +307,9 @@ fas_status() {
     {
       k=substr($0,1,index($0,"=")-1); key[NR]=k; row[NR]=$0
       # 能力只来自同一份状态文件的唯一声明，重复或错误值不能影响原有生效判断。
-      if (k=="fas_tune_api") { tune_count++; tune_v2=($0=="fas_tune_api=2"); next }
+      if (k=="fas_tune_api") { tune_count++; tune_v2=($0 ~ /^fas_tune_api=[234]$/); v4=($0=="fas_tune_api=4"); next }
+      if (k=="ta_rule_api") { rule_count++; next }
+      if (k=="dc_api") { dc_count++; dc_ok=($0=="dc_api=1"); next }
       if (k=="fas_api") api_count++
       if (k in v && k ~ /^(fas_|cpu_cap|handoff_pending$|state$|reason$|screen$|strat$)/) bad=1
       v[k]=substr($0,length(k)+2)
@@ -312,6 +319,14 @@ fas_status() {
     }
     END {
       api=(v["fas_api"] ~ /^2$/); s=v["fas_state"]
+      v4=v4 && api && api_count==1 && tune_count==1
+      # 专属目标可在非规则节拍下运行，不能把设定值伪装成已识别的帧档。
+      profile=v4 && v["fas_profile"] ~ /^[12]$/ && fps(v["fas_requested"]) && fps(v["fas_goal"]) && \
+              v["fas_goal"]+0<=v["fas_requested"]+0 && v["fas_goal_low"] ~ /^[1-9][0-9]?[0-9]?$/ && \
+              v["fas_goal_low"]+0>=5 && v["fas_goal_low"]+0<=v["fas_goal"]+0 && \
+              v["fas_changes"] ~ /^(0|[1-9][0-9]*)$/ && length(v["fas_changes"])<=10 && \
+              (v["fas_goal"]==v["fas_requested"] || v["fas_changes"]+0>0) && (v["fas_profile"]==2 || v["fas_changes"]==0)
+      frame_ok=(v4 && v["fas_profile"] !~ /^0$/) ? profile && (v["fas_fps"] ~ /^0$/ || fps(v["fas_fps"])) : fps(v["fas_fps"]) && v["fas_fps"]+0>=24
       active=(s=="trial" || s=="hold")
       invalid=(s !~ /^(off|smart|waiting|warmup|blocked|baseline|trial|hold|pending|cooldown|observe)$/ || v["fas_mode"] !~ /^[01]$/)
       if (s=="observe" && (api_count!=1 || tune_count!=1 || !tune_v2 || bad || caps ||
@@ -336,6 +351,9 @@ fas_status() {
       }
       for (i=1;i<=NR;i++) {
         k=key[i]
+        if (k=="ta_rule_api" && (rule_count!=1 || row[i]!="ta_rule_api=1")) continue
+        if (k ~ /^dc_/ && (dc_count!=1 || !dc_ok)) continue
+        if (k ~ /^fas_(profile|requested|goal|goal_low|changes)$/ && (!v4 || stale || invalid || bad)) continue
         if (k=="fas_tune_api") {
           if (api && api_count==1 && tune_count==1 && tune_v2) print row[i]
         } else if (k ~ /^fas_/) {
@@ -362,7 +380,7 @@ st_status() {
   [ -n "$_hw" ] || die "DUMP" 3
   # 高级能力只能由状态文件声明，不能让硬件导出里的同名字段绕过白名单。
   case "$_hw" in
-    *fas_tune_api*) printf '%s\n' "$_hw" | sed '/^[[:space:]]*fas_tune_api[[:space:]]*=/d' ;;
+    *fas_tune_api*|*ta_topology*|*ta_tune_api*|*ta_rule_api*|*dc_*) printf '%s\n' "$_hw" | sed -E '/^[[:space:]]*(fas_tune_api|ta_topology|ta_tune_api|ta_rule_api|dc_[a-z0-9_]+)[[:space:]]*=/d' ;;
     *) printf '%s\n' "$_hw" ;;
   esac
   _disabled=$(module_disabled && echo 1 || echo 0)
@@ -375,12 +393,17 @@ st_status() {
     # export 已由核心查过锁与真实进程，旧 status 文件不能证明 daemon 仍在。
     if printf '%s\n' "$_hw" | grep -Fxq 'alive=0'; then break; fi
     [ -f "$_f" ] || continue
-    _st=$(grep -E '^(state|screen|soff|soff_keep|soff_game|game_pkg|reason|fg|fgsrc|fgtype|alpha|acnf|abkt|app_mode|app_big|app_little|app_gpu|pid|capbe|dlt|batt|bcut|stall|psib|avg10|psiv|temp|skin|adpf|cur|pw|chg|psi|th|psifrz|strat|ntier|smart|fsm|prime|still|sup|cat|src|gsrc|fsmrs|fsmw|hr|hrv|hrs|hrh|catcpu|catgpu|lrn|lim|lmsrc|lmwhy|limt0|liml0|limt1|liml1|limt2|liml2|supup|supfall|supbusy|suprel|supstuck0|supstuck1|supstuck2|supstuck3|tick|fgprobe|gminw|cminw|cminf|cminpaused|cming|kt_active|kt_writes|lmwant|ta_(tune_api|state|why|scene|active|pending|maint|io|render|work|candidates)|gbo|gbo_src|gbo_detail|handoff_pending|learn_gen|learn_note|energy_mj|energy_seconds|stat_(power|meter|on_ms|off_ms|off_uah|idle_ms|idle_uah|trials|releases|sleep_caps|gpu_yields|cpu_ms)|telemetry_ms|relief|smart_cpu|smart_gpu|smart_temp|cpu_cap[0-9]+|gpu_cap|fas_(api|tune_api|mode|state|reason|fps|frames|avg|low|policy|base|target|actual|effective|pending|exclusive|last_pkg|last_fps|last_avg|last_low|last_frames|last_reason|last_applied|at))=' "$_f" 2>/dev/null | tr '\000' '?')
+    # 先把 NUL 标成非法字符，避免部分 grep 提前截断后把残缺行当作有效能力。
+    _snapshot=$(LC_ALL=C tr '\000' '?' < "$_f" 2>/dev/null) || die DUMP 3
+    _st=$(grep -E '^(state|screen|soff|soff_keep|soff_game|game_pkg|reason|fg|fgsrc|fgtype|alpha|acnf|abkt|app_mode|app_big|app_little|app_gpu|pid|capbe|dlt|batt|bcut|stall|psib|avg10|psiv|temp|skin|adpf|cur|pw|chg|psi|th|psifrz|strat|ntier|smart|fsm|prime|still|sup|cat|src|gsrc|fsmrs|fsmw|hr|hrv|hrs|hrh|catcpu|catgpu|lrn|lim|lmsrc|lmwhy|limt0|liml0|limt1|liml1|limt2|liml2|supup|supfall|supbusy|suprel|supstuck0|supstuck1|supstuck2|supstuck3|tick|fgprobe|gminw|cminw|cminf|cminpaused|cming|kt_active|kt_writes|lmwant|dc_(api|state|why|load|cpu[0-9]+)|ta_(tune_api|rule_api|state|why|scene|topology|active|pending|maint|io|render|work|candidates)|gbo|gbo_src|gbo_detail|gbo_clock|handoff_pending|learn_gen|learn_note|energy_mj|energy_seconds|stat_(power|meter|on_ms|off_ms|off_uah|idle_ms|idle_uah|trials|releases|sleep_caps|gpu_yields|cpu_ms)|telemetry_ms|relief|smart_cpu|smart_gpu|smart_temp|cpu_cap[0-9]+|gpu_cap|fas_(api|tune_api|profile|requested|goal|goal_low|changes|mode|state|reason|fps|frames|avg|low|policy|base|target|actual|effective|pending|exclusive|last_pkg|last_fps|last_avg|last_low|last_frames|last_reason|last_applied|at))=' <<EOF_STATUS
+$_snapshot
+EOF_STATUS
+    )
     [ -n "$_st" ] && break
   done
   if [ -n "$_st" ]; then
     case "$_st" in
-      *fas_*) fas_status || die DUMP 3 ;;
+      *fas_*|*ta_rule_api=*|*dc_*) fas_status || die DUMP 3 ;;
       *) printf '%s\n' "$_st" ;;
     esac
   else
@@ -501,7 +524,10 @@ cfg_get() {
       # 与 cfg_get 一样只跳过行首空白，空赋值不占位，非空坏值不向后找替代值。
       t = k; sub(/^[[:space:]]+/, "", t)
       if (t ~ /^FAS_OBSERVE[[:space:]]+$/) { invalid_switch["FAS_OBSERVE"]=1; next }
-      if (t ~ /^(FAS_ENABLED|FAS_OBSERVE|THREAD_ALLOC|THREAD_ALLOC_GAME)$/) {
+      if (t ~ /^FAS_TARGET_FPS[[:space:]]+$/) { invalid_switch["FAS_ENABLED"]=1; next }
+      if (t=="FAS_TARGET_FPS" && (++seen_switch[t]>1 || !tune_valid(t,substr($0,i+1)))) invalid_switch["FAS_ENABLED"]=1
+      if (t ~ /^DYNAMIC_CAP[[:space:]]+$/) { invalid_switch["DYNAMIC_CAP"]=1; next }
+      if (t ~ /^(DYNAMIC_CAP|FAS_ENABLED|FAS_OBSERVE|THREAD_ALLOC|THREAD_ALLOC_GAME)$/) {
         val[t]=substr($0,i+1)
         if (++seen_switch[t]>1 || val[t] !~ /^[01]$/) invalid_switch[t]=1
         next
@@ -513,6 +539,7 @@ cfg_get() {
       if (t=="STRATEGY") {
         if (++strategies>1 || substr($0,i+1) !~ /^(cap|smart)$/) {
           invalid_switch["FAS_ENABLED"]=invalid_switch["THREAD_ALLOC"]=invalid_switch["THREAD_ALLOC_GAME"]=1
+          invalid_switch["DYNAMIC_CAP"]=1
         }
         k=t
       }
@@ -528,6 +555,7 @@ cfg_get() {
       if (invalid_switch["FAS_OBSERVE"]) val["FAS_ENABLED"]="0"
       for (t in tune_default) if (!tune_valid(t, val[t])) val[t] = tune_default[t]
       if (!strategies || val["FAS_ENABLED"] !~ /^1$/) val["FAS_ENABLED"] = "0"
+      if (!strategies || val["DYNAMIC_CAP"] !~ /^1$/) val["DYNAMIC_CAP"] = "0"
       for (i = 1; i <= n; i++) {
         k = ks[i]
         if (mode == "export" && (!(k in val) ||
@@ -595,7 +623,7 @@ cfg_set() {
       BIG_OFFLINE)    is_switch "$_v" || die "RANGE" ;;
       CPU_MIN_LOCK)   is_switch "$_v" || die "RANGE" ;;
       CPU_FLOOR_M)    [ "$_v" -ge 0 ] && [ "$_v" -le 10000000 ] || die "RANGE" ;;
-      THREAD_ALLOC_GAME|THREAD_ALLOC) is_switch "$_v" || die "RANGE" ;;
+      DYNAMIC_CAP|THREAD_ALLOC_GAME|THREAD_ALLOC) is_switch "$_v" || die "RANGE" ;;
       FAS_ENABLED)    is_switch "$_v" || die "RANGE" ;;
       LIMITER)        is_switch "$_v" || die "RANGE" ;;
       LIMITER_APPS)   is_switch "$_v" || die "RANGE" ;;
@@ -752,7 +780,7 @@ cmd_conf_import_many() {
   _auth_keys=' '
   for _kv in "$@"; do
     case "${_kv%%=*}" in
-      STRATEGY|THREAD_*|FAS_ENABLED|FAS_OBSERVE)
+      STRATEGY|DYNAMIC_CAP|THREAD_*|FAS_ENABLED|FAS_OBSERVE|FAS_TARGET_FPS)
         case "$_auth_keys" in *" ${_kv%%=*} "*) die BAD_KV ;; esac
         _auth_keys="$_auth_keys${_kv%%=*} " ;;
     esac
@@ -1285,11 +1313,88 @@ fas_games() {
     ' - "$LIST") || die NO_PM 8
 }
 
+# 每款游戏独立双目标。旧档案不迁移；完整验证后才允许原子替换。
+fas_rules_read() {
+  _rules=
+  ai_plain_path "$1" || return 1
+  [ -f "$1" ] || return 0
+  [ "$(stat -c '%u:%h:%a' -- "$1")" = "$(id -u):1:600" ] && [ "$(stat -c %s -- "$1")" -le 90112 ] || return 1
+  _rules=$(awk -F '=' '
+    NF!=2 || NR>512 || length($1)>160 || $1 !~ /^[A-Za-z][A-Za-z0-9_]*([.][A-Za-z][A-Za-z0-9_]*)+$/ || seen[$1]++ {exit 1}
+    $2 !~ /^[1-9][0-9][0-9]?,[1-9][0-9]?[0-9]?,[01],[01]$/ {exit 1}
+    {split($2,v,","); if(v[1]+0<15 || v[1]+0>240 || v[2]+0<5 || v[2]+0>v[1]+0 || v[4]+0>v[3]+0) exit 1; print}
+  ' "$1") || return 1
+  fas_print "$_rules" | cmp -s - "$1"
+}
+# 线程偏好单独存放，读写与 FAS 共用同一套旧值检查和提交事务。
+thread_rules_read() {
+  _rules=
+  ai_plain_path "$1" || return 1
+  [ -f "$1" ] || return 0
+  [ "$(stat -c '%u:%h:%a' -- "$1")" = "$(id -u):1:600" ] && [ "$(stat -c %s -- "$1")" -le 86528 ] || return 1
+  _rules=$(awk -F '=' '
+    NF!=2 || NR>512 || length($1)>160 || $1 !~ /^[A-Za-z][A-Za-z0-9_]*([.][A-Za-z][A-Za-z0-9_]*)+$/ || seen[$1]++ {exit 1}
+    $2 !~ /^[-012][-012][-012][-012],(-|[0-9]|10)$/ || $2=="----,-" {exit 1}
+    {print}' "$1") || return 1
+  fas_print "$_rules" | cmp -s - "$1"
+}
+cmd_thread_rules() (
+  LC_ALL=C; export LC_ALL
+  case "$1:$#" in
+    thread_apps:1) ;;
+    thread_rule_get:2|thread_rule_set:4) fas_pkg "$2" || die BAD_PKG ;;
+    *) die BAD_ARGS ;;
+  esac
+  _enabled=$(pm list packages -e --user 0 </dev/null 2>&1) || die NO_PM 8
+  _packages=$(printf '%s\n' "$_enabled" | awk '
+    { sub(/\r$/,"") }
+    !/^package:[^[:space:]]+$/ {exit 1}
+    {p=substr($0,9); if (length(p)<=160 && p ~ /^[A-Za-z][A-Za-z0-9_]*([.][A-Za-z][A-Za-z0-9_]*)+$/ && !seen[p]++) print p}
+  ') || die NO_PM 8
+  if [ "$1" = thread_apps ]; then
+    thread_rules_read "$THREAD_RULES" || die BAD_RULE
+    fas_print "$_packages" | THREAD_ROWS="$_rules" awk '
+      BEGIN {n=split(ENVIRON["THREAD_ROWS"],a,"\n");for(i=1;i<=n;i++){split(a[i],v,"=");custom[v[1]]=1}}
+      {print $0 "=" (($0 in custom)?1:0)}'
+    return
+  fi
+  fas_print "$_packages" | grep -Fxq -e "$2" || die NOT_INSTALLED
+  app_rule_cmd "$@"
+)
+app_rule_cmd() {
+  case "$1" in
+    thread_rule_*) _rule_file=$THREAD_RULES; _reader=thread_rules_read ;;
+    fas_rule_*) _rule_file=$FAS_RULES; _reader=fas_rules_read ;;
+    *) die BAD_ARGS ;;
+  esac
+  "$_reader" "$_rule_file" || die BAD_RULE
+  _old=$(fas_print "$_rules" | awk -F '=' -v p="$2" '$1==p {print $2}') || die BAD_RULE
+  case "$1" in *_get) printf '%s=%s\n' "$2" "${_old:-default}"; return ;; esac
+  # 与界面一致：智能模式只读。持写锁后再检查，防止打开面板后切换策略。
+  ai_plain_path "$CONF" && [ -f "$CONF" ] && awk '
+    /^[[:space:]]*STRATEGY[[:space:]]*=/ {n++; if ($0 !~ /^[[:space:]]*STRATEGY=cap$/) bad=1}
+    END {exit (n!=1 || bad)}' "$CONF" || die STRATEGY
+  [ "$3" = "${_old:-default}" ] || die CONFLICT
+  case "$4" in default) ;; ''|*[!0-9,-]*) die RANGE ;; esac
+  [ "${#4}" -le 11 ] || die RANGE
+  _new=$(fas_print "$_rules" | awk -F '=' -v p="$2" -v val="$4" '$1!=p {print} END {if(val!="default") print p "=" val}') || die WRITE 5
+  umask 077
+  _tmp=$(mktemp "$DATA/.fas-rule.XXXXXX") || die WRITE 5
+  trap 'rm -f -- "$_tmp"' EXIT
+  trap 'exit 1' HUP INT TERM
+  chmod 0600 "$_tmp" && fas_print "$_new" > "$_tmp" || die WRITE 5
+  "$_reader" "$_tmp" && [ "$_rules" = "$_new" ] || die RANGE
+  ai_plain_path "$_rule_file" && mv -fT -- "$_tmp" "$_rule_file" || die WRITE 5
+  [ -f "$_rule_file" ] && "$_reader" "$_rule_file" && [ "$_rules" = "$_new" ] || die VERIFY 6
+  printf 'OK %s=%s\n' "$2" "$4"
+}
+
 # 只在副本写入；子 shell 的清理钩子不覆盖外层 API 写锁的释放钩子。
 cmd_fas() (
   LC_ALL=C; export LC_ALL
   case "$1:$#" in
     fas_games:1) ;;
+    fas_rule_get:2|fas_rule_set:4) fas_pkg "$2" || die BAD_PKG ;;
     fas_game:3) fas_pkg "$2" || die BAD_PKG; is_switch "$3" || die RANGE ;;
     *) die BAD_ARGS ;;
   esac
@@ -1297,6 +1402,7 @@ cmd_fas() (
   fas_games
   if [ "$1" = fas_games ]; then fas_print "$_games"; return; fi
   fas_print "$_games" | grep -Fxq -e "$2=0" -e "$2=1" || die NOT_GAME
+  case "$1" in fas_rule_get|fas_rule_set) app_rule_cmd "$@"; return ;; esac
   # 只增删当前包；保留未安装、已停用或后来移出游戏名单的其他排除项。
   _new=$(fas_print "$_rows" | awk -v pkg="$2" -v on="$3" '
     $0==pkg { found=1; if (on==1) next }
@@ -1375,12 +1481,59 @@ modes_list() {
       rest = substr($0, i + 1)
       sub(/#.*/, "", rest)
       gsub(/^[ \t]+|[ \t]+$/, "", pkg)
-      gsub(/[ \t]+$/, "", rest)
+      gsub(/^[ \t]+|[ \t]+$/, "", rest)
       if (!pkg || rest == "") next
       print pkg "=" rest
     }'
   return 0
 }
+
+# 独立 App 五轴手工档：只替换当前包，不触碰游戏、分类、AI 或线程规则。
+# 写入锁由分发层持有；子进程的临时文件清理不覆盖外层解锁钩子。
+appcap_set() (
+  [ "$#" = 3 ] || die BAD_ARGS
+  LC_ALL=C; export LC_ALL
+  pkg=$1; expected=$2; value=$3
+  fas_pkg "$pkg" || die BAD_PKG
+  ai_plain_path "$MODES" && ai_plain_path "$CONF" && ai_plain_path "$LIST" || die BAD_RULE
+  [ -f "$CONF" ] && awk '
+    /^[[:space:]]*STRATEGY[[:space:]]*=/ {n++; if ($0 !~ /^[[:space:]]*STRATEGY=cap$/) bad=1}
+    END {exit (n!=1 || bad)}' "$CONF" || die STRATEGY
+  [ -f "$LIST" ] && awk -v p="$pkg" '{sub(/#.*/,"");gsub(/^[[:space:]]+|[[:space:]]+$/,""); if($0==p)exit 1}' "$LIST" || die GAME
+  case "$value" in
+    default) ;;
+    cap_*) [ "${#value}" -le 23 ] && printf '%s\n' "$value" | awk -F_ '
+      NR!=1 || NF!=6 || $1!="cap" {exit 1}
+      {for(i=2;i<=6;i++){if($i !~ /^(0|[1-9][0-9]?|100)$/)exit 1; sum+=$i} if(!sum)exit 1}' || die RANGE ;;
+    *) die RANGE ;;
+  esac
+  case "$expected" in
+    default|cap_*) ;;
+    *[!0-9/:]*) die CONFLICT ;;
+    *) is_mode_val "$expected" || die CONFLICT ;;
+  esac
+  input=/dev/null
+  if [ -f "$MODES" ]; then
+    input=$MODES
+    [ "$(stat -c %s "$input")" -le 262144 ] && tr -d '\000' < "$input" | cmp -s - "$input" || die BAD_RULE
+  fi
+  old=$(modes_list | awk -F= -v p="$pkg" '$1==p {if(++n>1 || NF!=2)exit 1;print $2}') || die CONFLICT
+  [ "${old:-default}" = "$expected" ] || die CONFLICT
+  tmp=$(mktemp "$DATA/.appcap.XXXXXXXX") || die WRITE 5
+  trap 'rm -f -- "$tmp"' EXIT
+  trap 'exit 1' HUP INT TERM
+  awk -v p="$pkg" -v v="$value" '
+    { i=index($0,"="); k=substr($0,1,i-1); gsub(/^[[:space:]]+|[[:space:]]+$/,"",k)
+      if (i && k==p) next
+      if ($0 !~ /^[[:space:]]*(#|$)/ && i>1) count++
+      print }
+    END { if(v!="default"){if(count>=512)exit 1; print p "=" v} }' "$input" > "$tmp" || die WRITE 5
+  [ "$(stat -c %s "$tmp")" -le 262144 ] && chmod 0644 "$tmp" && ai_plain_path "$MODES" &&
+    mv -fT -- "$tmp" "$MODES" || die WRITE 5
+  actual=$(modes_list | awk -F= -v p="$pkg" '$1==p {if(++n>1)exit 1;print $2}') || die VERIFY 6
+  [ "${actual:-default}" = "$value" ] || die VERIFY 6
+  printf 'OK %s=%s\n' "$pkg" "$value"
+)
 
 modes_set() {
   _p=${1:-}
@@ -2940,14 +3093,16 @@ cmd_ai_cap_apply() {
 case "${1:-}" in
   ai_apply|ai_app_apply|ai_cap_apply)
     [ ! -L "$DATA" ] && [ ! -L "$WRITE_LOCK" ] && ai_plain_path "$CONF" || die WRITE 5 ;;
-  fas_games) [ ! -L "$DATA" ] || die BAD_EXCLUDED ;;
-  fas_game)
+  fas_games|fas_rule_get) [ ! -L "$DATA" ] || die BAD_EXCLUDED ;;
+  thread_apps|thread_rule_get) [ ! -L "$DATA" ] || die BAD_RULE ;;
+  fas_game|fas_rule_set|thread_rule_set|appcap_set)
     [ -d "$DATA" ] && [ ! -L "$DATA" ] && [ ! -L "$WRITE_LOCK" ] &&
       [ ! -L "$WRITE_LOCK/pid" ] || die WRITE 5 ;;
 esac
 # 所有会改配置/名单/系统状态的入口共用一把锁，覆盖整个读改写过程。
 case "${1:-}" in
-  conf_sync|conf_set|conf_set_many|conf_import_many|ai_apply|ai_app_apply|ai_cap_apply|preset_apply|games_add|games_del|fas_game|\
+  conf_sync|conf_set|conf_set_many|conf_import_many|ai_apply|ai_app_apply|ai_cap_apply|preset_apply|games_add|games_del|fas_game|fas_rule_set|\
+  thread_rule_set|appcap_set|\
   modes_set|modes_del|cat_set|cat_set_many|cat_move|app_scene_set|reset_all|pkg|ovr_clear|ds_set|\
   ds_white_add|ds_white_del|ds_seed_builtin|start|stop|restart|pause|resume|safemode_off)
     api_write_lock ;;
@@ -2979,13 +3134,15 @@ case "${1:-}" in
   ai_app_apply) shift; cmd_ai_app_apply "$@" ;;
   ai_cap_apply) shift; cmd_ai_cap_apply "$@" ;;
   conf_import_many) shift; cmd_conf_import_many "$@" ;;
-  fas_games|fas_game) cmd_fas "$@" ;;
+  fas_games|fas_game|fas_rule_get|fas_rule_set) cmd_fas "$@" ;;
+  thread_apps|thread_rule_get|thread_rule_set) cmd_thread_rules "$@" ;;
   # 默认只列"这台机上真装了的"。要用全量预设名单时传 all。
   games_list) [ "${2:-}" = all ] && list_all || list_installed ;;
   games_suggest) games_suggest ;;
   games_add)  list_add "${2:-}" ;;
   games_del)  list_del "${2:-}" ;;
   modes_list) modes_list ;;
+  appcap_set) shift; appcap_set "$@" ;;
   apps_list)  apps_list "${2:-}" ;;
   mode_apps)  mode_apps "${2:-}" ;;
   builtin_white) builtin_white ;;

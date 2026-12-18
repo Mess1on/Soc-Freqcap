@@ -670,7 +670,8 @@ console.log('\n== 出厂默认（熄屏轻巡检常开 / 充电不封顶 / 电�
      !/touch_wake|chmod\(|thermal_pwrlevel|max_pwrlevel/.test(boostSrc),
      'GPU Boost 不改触摸、权限、热控和最高档');
   ok(/cfg\.gpu_boost_off && !cfg\.strategy && !g_screen_off && reclaim_caps_allowed\(\)/.test(csrc) &&
-     /boost_commit\(g_boost_owned\|bit\)[\s\S]*?boost_write_checked\(i,s,s->target\)/.test(boostSrc) &&
+     /s->alt=boost_vote\(i,s->target\);[\s\S]*?boost_commit\(g_boost_owned\|bit\)[\s\S]*?boost_write_checked\(i,s,s->alt\)/.test(boostSrc) &&
+     /i==GB_HZ && boost_min_freq\(GB_KGSL "devfreq\/available_frequencies"\)==target \? 0 : target;/.test(boostSrc) &&
      /if \(boost_save\(mask\)\) return -1;/.test(boostSrc), '日用亮屏才工作，每个节点写前留账');
   ok(csrc.includes('gbo_detail=%s') && apiSrc.includes('|gbo_detail|') &&
      html.includes('boostSummary()') && html.includes('renderBoostReport(n, s, c)'),
@@ -2491,32 +2492,36 @@ console.log('\n== 分应用档位 ==');
   ok(/MODES="\$DATA\/app_modes\.conf"/.test(apiSrc),
      'api.sh 的 MODES 与守护同一路径');
 
-  /* 优先级：命中判断必须在 game 与 boost 都排除之后。
-   * 用 has_mode = (!game && !boost && ...) 这个式子当锚点——
-   * 顺序一旦改回去，这行就变了，断言才会红。 */
-  ok(/int has_mode = \(!game && !boost && fg\[0\]\)[\s\S]{0,120}?mode_lookup\(fg, &mpct, &mbig, &mlit, &mgpu\) : 0;/.test(csrc),
-     '优先级 游戏名单 > 满血窗口 > 应用专属（判断式是这条的唯一锚点）',
-     (csrc.match(/int has_mode[\s\S]{0,160}/) || ['没找到'])[0]);
-  ok(csrc.indexOf('int game = foreground_pkg') < csrc.indexOf('int has_mode ='),
-     '先算游戏再算应用档位（顺序反了应用档位会永久压住游戏名单）');
+  /* 先识别名单游戏，满血与扫码保护分支必须在提交应用档之前结束本轮。 */
+  const gameAt=mainLoop.indexOf('int game = fg_rc == 0 && is_game(fg);');
+  const manualAt=mainLoop.indexOf('const struct app_mode *manual=!game && !fg_rc ? app_mode_for(fg) : NULL;');
+  const boostAt=mainLoop.indexOf('if (boost) {',manualAt);
+  const applyAt=mainLoop.indexOf('if (custom) app_caps_apply(next_caps);');
+  ok(manualAt>=0 && boostAt>manualAt && applyAt>boostAt &&
+     /hand_back_full\([\s\S]*?continue;\s*\}/.test(mainLoop.slice(boostAt,applyAt)) &&
+     mainLoop.indexOf('if (is_full) {',boostAt)>boostAt && mainLoop.indexOf('if (is_full) {',boostAt)<applyAt,
+     '游戏名单、满血窗口、扫码交权在专属档提交之前');
+  ok(gameAt>=0 && manualAt>gameAt, '先算游戏再算应用档位（顺序反了应用档位会永久压住游戏名单）');
 
   // 换档必须 force：巡检的 cur<=cap 跳过逻辑对"升档"方向是坏的
-  ok(/int caps_changed = \(want_pct != g_app_pct\) \|\|/.test(csrc) &&
-     /apply_normal\(caps_changed \|\| adapt_changed(?: \|\| cat_changed)?\)/.test(csrc),
-     '档位变了就强制重写（含稳态巡检那一处）',
-     (csrc.match(/apply_normal\([^)]*\)/g) || []).join(' , '));
+  ok(mainLoop.includes('memcmp(&next_caps,&g_app_caps,sizeof next_caps)!=0') &&
+     mainLoop.includes('int gpu_changed = (want_gpu != g_app_gpu);') &&
+     mainLoop.includes('apply_normal_ex(daily_refresh || returning || caps_changed || gpu_changed || cfg_changed ||'),
+     '档位变更强制巡检，覆盖新格式的中间 CPU 档和独立 GPU');
   ok((csrc.match(/apply_normal\(0\)/g) || []).length === 0,
      '没有残留的 apply_normal(caps_changed || adapt_changed(?: || cat_changed)?)(0)（换档必须能强制生效）');
 
   // 改完全局配置要把生效中的档位盖回去（施加点已从 reload_if_changed 挪到主循环，
   // 因为生效值还要叠加实时偏移，必须等本轮传感器算完）
   {
-    const body = (csrc.match(/if \(cfg_changed \|\| adapt_changed(?: \|\| smart_changed)?(?: \|\| cam_changed)?\) \{[\s\S]*?\n    \}/) || [''])[0];
-    ok(/if \(g_app_pct > 0 \|\| g_app_big > 0 \|\| g_app_little > 0\)[\s\S]{0,120}?set_caps_tiers\(g_app_pct, g_app_big, g_app_little,/.test(body),
-       '重算块里 assign_pct 之后重新套上生效中的应用档位（含分核）', body ? '' : '重算块没抠到');
-    ok(body.indexOf('assign_pct') < body.indexOf('set_caps_tiers(g_app_pct'),
-       '顺序对：先按全局重算，再用应用档位盖上去');
-    ok(/apply_normal(caps_changed || adapt_changed(?: || cat_changed)?)\(1\)/.test(body), '重算块里带 force（升档方向不吃 cur<=cap 跳过）');
+    const refreshAt=mainLoop.indexOf('if (recalc) {');
+    const reapply=mainLoop.indexOf('if (caps_changed || (has_mode && (recalc || returning)))');
+    const submit=mainLoop.indexOf('apply_normal_ex(daily_refresh || returning || caps_changed || gpu_changed || cfg_changed ||');
+    ok(refreshAt>=0 && mainLoop.slice(refreshAt,reapply).includes('assign_pct(g_pol, g_npol);') &&
+       !mainLoop.slice(refreshAt,reapply).includes('set_caps_tiers(g_app_pct'), '重算时不提前套用上一包的专属档');
+    ok(reapply>refreshAt && applyAt>reapply && mainLoop.slice(reapply,submit).includes('set_caps_tiers(want_pct,want_big,want_little,'),
+       '先按全局重算，再应用当前包新旧两种手工档');
+    ok(submit>applyAt && mainLoop.slice(submit,submit+210).includes('adapt_changed || cat_changed'), '配置、实时偏移及分类变化强制复核上限');
   }
 
   // 数字档：CPU 段和 GPU 段分开取；两段都可以缺省（0 = 跟随全局）
@@ -2534,8 +2539,9 @@ console.log('\n== 分应用档位 ==');
      '守护认 full（大小写都收，和 api.sh 一致）');
   ok(/if \(pct < 1 \|\| pct > 100\) continue;/.test(csrc),
      '越界数字整条丢掉（写的一侧本来就该挡，读的一侧不能拿它当档位）');
-  ok(/g_modes\[i\]\.pct = pct;/.test(csrc) && /g_modes\[i\]\.gpu = gpuv;/.test(csrc)
-     && /dup = 1;/.test(csrc),
+  ok(csrc.includes('while (idx<g_nmode && strcmp(g_modes[idx].pkg,pkg)) idx++;') &&
+     csrc.includes('g_modes[idx]=(struct app_mode){.pct=pct,.big=bigv,.little=litv,.gpu=gpuv,.caps=caps};') &&
+     csrc.includes('if (idx==g_nmode) g_nmode++;'),
      '同一包重复出现取后一条，不追加第二行（CPU/GPU 两段一起覆盖）');
 
   /* api.sh 侧：包名不能拼进正则。

@@ -48,6 +48,7 @@ struct boost_slot {
 struct boost_control {
   int selected, watch, tries, samples, met;
   long live, retry, since, last, candidate;
+  long reset_at, last_try;
   const char *state;
 };
 static struct boost_slot boost_slots[GB_COUNT];
@@ -94,7 +95,7 @@ static const char *boost_detail(void) {
     if (!g->selected || !g->state) continue;
     int i=g->selected-1;
     long wait=g->retry>now ? g->retry-now : 0;
-    if (!strcmp(g->state,"backoff") && g->tries>=2) wait=-1;
+    if (g->reset_at) wait=1;
     int len=snprintf(buf+n,sizeof buf-n,"%s%s,%s,%ld,%ld,%s,%ld",n ? ";" : "",
                      ids[k],g->state,g->live,boost_slots[i].target,boost_unit(i),wait);
     if (len<0 || (size_t)len>=sizeof buf-n) { buf[n]=0; break; }
@@ -416,7 +417,8 @@ static int boost_restore_snapshot(void) {
     }
     if ((mask & (1u<<i)) || (n==7 && (!s.ino || s.until<0 || s.until>now+5))) goto bad;
     int legacy=n==4 && i==GB_OPP && s.target==99 && s.before>=0 && s.before<=255 && s.alt>=-1 && s.alt<=255;
-    if (!legacy && (s.target!=s.alt || !boost_valid_pair(i,s.before,s.target))) goto bad;
+    int released=n==7 && i==GB_HZ && s.alt==0 && boost_valid_pair(i,s.before,s.target);
+    if (!legacy && !released && (s.target!=s.alt || !boost_valid_pair(i,s.before,s.target))) goto bad;
     rows[i]=s; mask|=1u<<i;
   }
   if (ferror(f) || !mask || (g_boost_owned & ~mask)) goto bad;
@@ -471,11 +473,8 @@ static int camera_is(const char *pkg);
 static int boost_test_load=-1;
 #endif
 static int boost_load;
-static int boost_quiet(struct boost_control *g,long now,long cur) {
-  if (!g_fg[0] || strcmp(g_fg,boost_fg) || strcmp(g_state,"normal") || g_screen_off || g_game[0] ||
-      g_cam_hold || camera_is(g_fg) || g_cpu_reacquire_at>mono_ms()) {
-    g->samples=0; return 0;
-  }
+static int gpu_guard_daily(void);
+static int boost_light(void) {
   if (boost_load==-2) {
 #ifdef SF_TEST
     boost_load=boost_test_load;
@@ -483,7 +482,14 @@ static int boost_quiet(struct boost_control *g,long now,long cur) {
     boost_load=gpu_busy_pct();
 #endif
   }
-  if (boost_load<0 || boost_load>15) { g->samples=0; return 0; }
+  return boost_load>=0 && boost_load<=15;
+}
+static int boost_quiet(struct boost_control *g,long now,long cur) {
+  if (!g_fg[0] || strcmp(g_fg,boost_fg) || strcmp(g_state,"normal") || g_screen_off || g_game[0] ||
+      g_cam_hold || camera_is(g_fg) || g_cpu_reacquire_at>mono_ms()) {
+    g->samples=0; return 0;
+  }
+  if (!boost_light()) { g->samples=0; return 0; }
   long gap=cfg.interval>3 ? 2L*cfg.interval : 6;
   if (!g->samples || cur!=g->candidate || now-g->last>gap || now<g->last) {
     g->samples=1; g->since=now; g->candidate=cur;
@@ -494,7 +500,8 @@ static int boost_quiet(struct boost_control *g,long now,long cur) {
 
 static void boost_yield(struct boost_control *g,long now) {
   g->watch=1; g->met=0; g->samples=0;
-  g->retry=now+(g->tries ? 30 : 5);
+  g->reset_at=0;
+  g->retry=now+(g->tries>=2 ? 120 : g->tries ? 30 : 5);
 }
 
 /* GED command 节点和实际 kHz 镜像同时存在时要一致，禁止只凭命令回显报成功。 */
@@ -502,6 +509,20 @@ static int boost_verified(int i,long cur) {
   if (i!=GB_OPP || !boost_probe(GB_GED "gpu_cust_boost_freq")) return 1;
   return cur==boost_slots[i].target && boost_opp_khz>0 &&
          boost_number(GB_GED "gpu_cust_boost_freq")==boost_opp_khz;
+}
+
+/* 仅当已确认的控制被改回原值，才允许两次低载读数走短窗。 */
+static int boost_reset_ready(struct boost_control *g,long cur,long ms) {
+  if (!g->reset_at) return 0;
+  if (cur!=g->candidate || ms-g->reset_at>2000 || strcmp(g_fg,boost_fg) ||
+      !gpu_guard_daily() || !boost_light()) { g->reset_at=0; return 0; }
+  return ms>=g->reset_at;
+}
+
+/* KGSL 的 Devfreq 最低频是独立投票。只有该实例频表确认单位时才用 0 撤票，
+ * 兼容回显 0 或硬件最低频的内核。MHz 入口仍使用有效频点，不能盲写 0。 */
+static long boost_vote(int i,long target) {
+  return i==GB_HZ && boost_min_freq(GB_KGSL "devfreq/available_frequencies")==target ? 0 : target;
 }
 
 static const char *boost_apply_one(int i,long now) {
@@ -512,7 +533,7 @@ static const char *boost_apply_one(int i,long now) {
   long cur,got=-1;
   g->live=-1;
   if (stat(boost_paths[i],&st) || !S_ISREG(st.st_mode)) {
-    g->samples=0;
+    g->samples=0; g->reset_at=0;
     if (boost_scan_at>now+5) boost_scan_at=now+5;
     return "denied";
   }
@@ -524,15 +545,19 @@ static const char *boost_apply_one(int i,long now) {
   }
   s->dev=st.st_dev; s->ino=st.st_ino;
   int rd=boost_read(i,&cur);
-  if (rd) { g->samples=0; return rd<0 ? "denied" : "invalid"; }
+  if (rd) { g->samples=0; g->reset_at=0; return rd<0 ? "denied" : "invalid"; }
   g->live=cur;
   if (s->target<0) { g->samples=0; return "table"; }
-  if ((g_boost_owned & bit) && cur!=s->target) {
+  if ((g_boost_owned & bit) && cur!=s->target && cur!=s->alt) {
     if (now<s->until) return "pending";
+    int reset=g->met && !s->until && cur==s->before && !g->tries && !strcmp(g_fg,boost_fg);
     if (boost_commit(g_boost_owned & ~bit)) return "denied";
     s->until=0;
     g_boost_yields++;
     boost_yield(g,now);
+    if (reset && gpu_guard_daily() && boost_light()) {
+      g->reset_at=mono_ms()+450; g->candidate=cur;
+    }
   }
   int freq=!boost_index(i) && !boost_switch(i);
   if (freq && cur && (cur>s->target*100 || s->target>cur*100)) { g->samples=0; return "invalid"; }
@@ -540,6 +565,7 @@ static const char *boost_apply_one(int i,long now) {
     if (!boost_verified(i,cur)) return now<s->until ? "pending" : "fail";
     if (s->until) { s->until=0; if (boost_save(g_boost_owned)) return "denied"; }
     g->met=1; g->watch=0; g->samples=0; g->retry=0;
+    g->reset_at=0;
     return "ok";
   }
   /* 刚退出游戏/满血应用，先让厂商撤销临时地板，不能把过渡值当作还原基线。 */
@@ -547,11 +573,15 @@ static const char *boost_apply_one(int i,long now) {
   if (boost_conflict(k)) { boost_yield(g,now); return "lock"; }
   if (!boost_valid_pair(i,cur,s->target)) { g->samples=0; return "invalid"; }
   if (g->watch) {
-    if (g->tries>=2) return "backoff";
-    if (!boost_quiet(g,now,cur)) return g->tries && now<g->retry ? "backoff" : "watch";
-    g->tries++; g->samples=0;
+    if (g->tries>=2) {
+      if (now<g->retry) return "backoff";
+      g->tries=0; g->samples=0;
+    }
+    if (!boost_reset_ready(g,cur,mono_ms()) && !boost_quiet(g,now,cur))
+      return g->tries && now<g->retry ? "backoff" : "watch";
+    g->tries++; g->last_try=now; g->samples=0; g->reset_at=0;
   }
-  s->before=cur; s->alt=s->target; s->until=now+3;
+  s->before=cur; s->alt=boost_vote(i,s->target); s->until=now+3;
   if (boost_commit(g_boost_owned|bit)) { s->until=0; return "denied"; }
   rd=boost_read(i,&got);
   if (rd || got!=cur || stat(boost_paths[i],&st) || !boost_same(&st,s)) {
@@ -560,29 +590,29 @@ static const char *boost_apply_one(int i,long now) {
     s->until=0;
     return rd<0 ? "denied" : rd ? "invalid" : "watch";
   }
-  int rc=boost_write_checked(i,s,s->target), error=errno;
+  int rc=boost_write_checked(i,s,s->alt), error=errno;
   rd=boost_read(i,&got);
   g->live=rd ? -1 : got;
-  if (stat(boost_paths[i],&st) || !boost_same(&st,s)) return "stale";
-  if (rc && !rd && got!=cur) {
-    /* 写调用已失败，不能把竞争方的同步改值当成本模块的写入。 */
+  if (rc) {
+    /* 拒写时即使外部写入同值或回读失败也不能认领。 */
     if (boost_commit(g_boost_owned & ~bit)) return "denied";
-    s->until=0; boost_yield(g,now); return "watch";
+    s->until=0; boost_yield(g,now);
+    if (!rd && got!=cur) return "watch";
+    return !strcmp(boost_write_result(rc,error,rd,1),"inaccessible") ? "denied" : "fail";
   }
-  if (!rc && !rd && got==s->target && boost_verified(i,got)) {
+  if (stat(boost_paths[i],&st) || !boost_same(&st,s)) return "stale";
+  if (!rd && (got==s->target || got==s->alt) && boost_verified(i,got)) {
     s->until=0; g->met=1; g->watch=0; g->retry=0;
     if (boost_save(g_boost_owned)) return "denied";
     log("禁止 GPU Boost：%s %ld→%ld",boost_paths[i],cur,got);
     return "ok";
   }
-  /* 异步写入成功但暂未生效，保留预记账；失败时只撤掉确认未写入的项。 */
-  if (!rc || rd) { g->retry=s->until; return "pending"; }
-  if (boost_commit(g_boost_owned & ~bit)) return "denied";
-  s->until=0; boost_yield(g,now);
-  return !strcmp(boost_write_result(rc,error,rd,1),"inaccessible") ? "denied" : "fail";
+  /* 只有完整提交才允许保留异步回读凭据。 */
+  g->retry=s->until; return "pending";
 }
 
 static void boost_off_restore(void) {
+  g_gpu.reset_at=0;
   if ((g_boost_owned || boost_probe(GPU_BOOST_SNAP)) && boost_restore_snapshot()) {
     memset(boost_groups,0,sizeof boost_groups);
     for (int i=0;i<GB_COUNT;i++) if (g_boost_owned & (1u<<i)) {
@@ -612,6 +642,7 @@ static void boost_off_apply(void) {
     struct boost_control *g=&boost_groups[k];
     if (!g->selected) continue;
     int i=g->selected-1;
+    if (g->met && g->tries && now-g->last_try>=120) g->tries=0;
     g->state=boost_apply_one(i,now);
     if (!strcmp(g->state,"ok")) {
       success++; if (boost_switch(i)) has_switch=1;

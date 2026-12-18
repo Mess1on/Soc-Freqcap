@@ -3686,6 +3686,7 @@ sf_algo_tests:
 #include "test_ktune.h"
 #include "test_thread_alloc.h"
 #include "test_fas.h"
+#include "test_dynamic_cap.h"
 static int sf_pmu_probe(void) {
   g_npol = detect_policies(g_pol);
   lim_build_map();
@@ -3707,6 +3708,7 @@ static int sf_pmu_probe(void) {
 
 int main(int argc, char **argv) {
   if (argc == 2 && !strcmp(argv[1], "fas")) return sf_fas_checks();
+  if (argc == 2 && !strcmp(argv[1], "dynamic")) return sf_dynamic_checks();
   if (argc == 2 && !strcmp(argv[1], "threads")) return sf_thread_checks();
   if (argc == 2 && !strcmp(argv[1], "perf")) return sf_pmu_probe();
   if (argc == 3 && !strcmp(argv[1], "ktune")) return sf_ktune_checks(argv[2]);

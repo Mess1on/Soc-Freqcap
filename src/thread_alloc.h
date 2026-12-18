@@ -1,27 +1,30 @@
 #ifndef SF_THREAD_ALLOC_H
 #define SF_THREAD_ALLOC_H
 #include "thread_owner.h"
+#include "thread_profiles.h"
+#include "thread_budget.h"
 
-/* 跟随主守护巡检，发现新线程与复核旧线程分开。即使有数千个线程也限制单轮开销。 */
+/* 线程分配只跟随主守护巡检，不创建第二个常驻线程；候选、负载和写入分开。 */
 #define TA_SCAN_MAX 128
 struct ta_watch {
   int tid, yielded, denied, steady;
   struct ta_stat last;
   struct ta_runtime runtime;
   ta_mask candidate, baseline;
-  long at;
+  long at, retry_at;
+  unsigned cost;
 };
 static struct {
   int pid, n, maint, io, render, work, game;
-  const char *why;
+  const char *why, *state, *topology;
   unsigned uid;
-  unsigned long long start;
-  /* 对应本次已核验快照中的计时进程位置，只用于判断是否需要撤回旧会话。 */
-  unsigned long long timers;
+  unsigned long long start, timers;
   struct ta_watch watch[TA_MAX];
+  struct ta_profile profile;
+  struct ta_cpu_window counters;
+  struct ta_plan layout;
   DIR *tasks;
   long next_scan, next_sample, not_before;
-  const char *state;
 } ta;
 
 static int ta_in_game(void) {
@@ -108,7 +111,7 @@ static struct ta_plan ta_policy_topology(ta_mask online) {
     seen |= group;
   }
   closedir(dir);
-  return ok && seen == online ? ta_choose(online, scores) : (struct ta_plan){0};
+  return ok && seen == online ? ta_with_source(ta_choose(online, scores), TA_TOPO_POLICY) : (struct ta_plan){0};
 }
 
 /* 优先逐核容量，缺失时整组回退到硬件峰值，绝不使用限频后的 scaling_max。 */
@@ -127,7 +130,7 @@ static struct ta_plan ta_topology(void) {
       score[i] = strtol(text, &end, 10);
       if (*end || score[i] <= 0 || score[i] > (pass ? 10000000 : 65536)) { complete = 0; break; }
     }
-    if (complete) return ta_choose(online, score);
+    if (complete) return ta_with_source(ta_choose(online, score), pass ? TA_TOPO_FREQ : TA_TOPO_CAPACITY);
   }
   return ta_policy_topology(online);
 }
@@ -290,6 +293,9 @@ static int ta_keep_daily(const long *ids, int n) {
 
 /* 写前重读进程集合，空窗与切换都不允许拿旧快照继续写。 */
 static int ta_current(void) {
+  uint64_t gen;
+  if (!ta_rule_generation(&gen) || ta.profile.generation!=gen || strcmp(ta.profile.pkg,g_fg))
+    return ta_reject("rules_changed");
   if (game_protected(g_fg) || g_mode_stamp!=file_stamp(MODE_FILE) ||
       g_pkg_stamp!=file_stamp(GAME_LIST) || g_fast_key.games_stamp!=g_pkg_stamp) return 0;
 #ifdef SF_TEST
@@ -391,9 +397,9 @@ static int ta_discover(long now) {
     struct ta_stat s;
     if (ta_stat_read(ta.pid,tid,&s)!=1) continue;
     enum ta_role role=ta_role_for(s.name,0,s.nice,s.policy,game);
-    if (!role || cfg.threads.role[role-1]==2) continue;
+    if (!role || ta.profile.options.role[role-1]==2) continue;
     if (role==TA_GAME_WORK) {
-      if (workers>=TA_MAX-2 && cfg.threads.role[TA_GAME_RENDER-1]!=2) continue;
+      if (workers>=TA_MAX-2 && ta.profile.options.role[TA_GAME_RENDER-1]!=2) continue;
       workers++;
     }
     ta.watch[ta.n++] = (struct ta_watch){ .tid=tid,.last=s,.at=now,
@@ -402,115 +408,157 @@ static int ta_discover(long now) {
   return 1;
 }
 
-/* 只观察白名单中的工作线程，不沿线程树推断继承关系。外部接管后，本次
- * 前台会话不再向该线程写入；撤回失败保留凭据，不能视为已交还。 */
-static void ta_sample(long now, int pid, unsigned uid, unsigned long long start, int pressure) {
-  int game = ta_in_game();
-  if (ta_bad || ta_pending() || (ta.pid && (ta.pid != pid || ta.uid != uid || ta.start != start || ta.game != game)))
-    ta_release("wait");
-  if (ta_bad || ta_count > ta_active()) return;
-  if (!pid) { ta_release("wait"); return; }
-  if (now < ta.next_sample) return;
-  if (!ta.pid) ta.not_before=now+cfg.threads.delay_s*1000L;
-  ta.pid = pid; ta.uid = uid; ta.start = start; ta.game = game; ta.why = NULL;
-  ta.next_sample = now + 1000;
-  if (!ta_discover(now)) { ta_release("unavailable"); return; }
-  if (!ta.n) { ta.state = "idle"; return; }
-  /* 发现时已经读过初始计数。首拍没有差分，不再重读所有 stat 和整机拓扑。 */
-  if (!ta_count) {
-    int fresh=0;
-    for (int i=0;i<ta.n;i++) fresh+=ta.watch[i].at==now;
-    if (fresh==ta.n) { ta.state="sample"; return; }
+/* 先复核所有已持有请求，再按优先顺序使用本轮剩余容量。候选只存 tid，
+ * 因为删除观察项会移动数组尾部；任何待恢复的旧请求都能阻止本轮新写。 */
+struct ta_request {
+  int tid;
+  enum ta_role role;
+  int width;
+  unsigned cost;
+};
+static int ta_order(const void *a,const void *b) {
+  const struct ta_request *x=a,*y=b;
+  if ((x->role==TA_GAME_RENDER)!=(y->role==TA_GAME_RENDER)) return x->role==TA_GAME_RENDER?-1:1;
+  if (x->width!=y->width) return x->width-y->width;
+  if (x->cost!=y->cost) return x->cost<y->cost?-1:1;
+  return x->tid-y->tid;
+}
+static void ta_confirm(enum ta_role role) {
+  switch (role) {
+    case TA_MAINT: ta.maint++;break;
+    case TA_IO: ta.io++;break;
+    case TA_GAME_RENDER: ta.render++;break;
+    case TA_GAME_WORK: ta.work++;break;
+    default: break;
   }
-  struct ta_plan plan = ta_topology();
-  long hz = sysconf(_SC_CLK_TCK);
-  int skip = 0, denied = 0, warm = 0, busy = 0, missing = 0, no_topology = 0;
-  int blocked = pressure >= 15 || (game && pressure < 0);
-  if (blocked) ta.why = game && pressure < 0 ? "no_pressure" : "pressure";
-  int restore_pending=0;
-  ta.maint = ta.io = ta.render = ta.work = 0;
-  for (int i = ta.n - 1; i >= 0; i--) {
-    struct ta_watch *w = &ta.watch[i];
+}
+static int ta_same_layout(struct ta_plan a,struct ta_plan b) {
+  return a.online==b.online && a.source==b.source && a.low==b.low && a.mid==b.mid && a.peak==b.peak;
+}
+static void ta_sample(long now,int pid,unsigned uid,unsigned long long start,int pressure) {
+  int game=ta_in_game();
+  uint64_t generation;
+  if (!ta_rule_generation(&generation)) { ta_release("unavailable");ta.why="rules_invalid";return; }
+  if (ta_bad || ta_pending() || (ta.pid && (ta.pid!=pid || ta.uid!=uid || ta.start!=start ||
+      ta.game!=game || strcmp(ta.profile.pkg,g_fg) || generation!=ta.profile.generation))) ta_release("wait");
+  if (ta_bad || ta_pending()) return;
+  if (pid<=1) { ta_release("wait");return; }
+  if (now<ta.next_sample) return;
+  if (!ta.pid) {
+    if (!ta_profile_load(&ta.profile,g_fg,uid,generation)) {
+      ta_release("unavailable");ta.why="rules_invalid";return;
+    }
+    ta.not_before=now+ta.profile.options.delay_s*1000L;
+    ta.pid=pid;ta.uid=uid;ta.start=start;ta.game=game;
+  }
+  ta.why=NULL;
+  const struct ta_options *options=&ta.profile.options;
+  int first=game?2:0;
+  if (options->role[first]==2 && options->role[first+1]==2) {
+    ta.state="yield";ta.why="app_system";ta.next_scan=ta.next_sample=now+8000;return;
+  }
+  ta.next_sample=now+1000;
+  if (!ta_discover(now)) { ta_release("unavailable");return; }
+  if (!ta.n) { ta.state="idle";return; }
+  struct ta_plan plan=ta_topology();
+  int changed=ta.layout.online && !ta_same_layout(ta.layout,plan);
+  ta.layout=plan;ta.topology=ta_source_name(plan.source);
+  if (changed) ta.counters.online=0;
+  struct ta_budget budget=ta_spare(&ta.counters,plan.online,now);
+  long hz=sysconf(_SC_CLK_TCK);
+  int skip=0,denied=0,warm=0,busy=0,missing=0,no_topology=0;
+  int blocked=pressure>=15 || (game && pressure<0);
+  if (blocked) ta.why=pressure<0?"no_pressure":"pressure";
+  else if (changed) ta.why="layout_changed";
+  else if (plan.online && budget.measured<0 && ta.counters.supported) ta.why="cpu_sample";
+  struct ta_request queue[TA_MAX];int n=0;
+  ta.maint=ta.io=ta.render=ta.work=0;
+  for (int i=ta.n-1;i>=0;i--) {
+    struct ta_watch *w=&ta.watch[i];
+    int idx=ta_find(w->tid), owned=idx>=0;
+    if (!owned && w->at==now) { warm++;continue; }
     struct ta_stat s;
-    int idx = ta_find(w->tid);
-    int rc = ta_stat_read(pid, w->tid, &s);
-    if (rc != 1 || s.start != w->last.start || strcmp(w->last.name, s.name) ||
-        !ta_role_for(s.name, 0, s.nice, s.policy, game)) {
-      if (idx>=0 && !ta_restore(idx)) restore_pending=1;
-      if (rc < 0) missing++;
-      ta.watch[i] = ta.watch[--ta.n];
-      continue;
+    int rc=ta_stat_read(pid,w->tid,&s);
+    enum ta_role role=rc==1 ? ta_role_for(s.name,w->tid==pid,s.nice,s.policy,game) : TA_SYSTEM;
+    if (!role || s.start!=w->last.start || strcmp(s.name,w->last.name)) {
+      if (owned) ta_restore(idx);
+      if (rc<0) missing++;
+      ta.watch[i]=ta.watch[--ta.n];continue;
     }
-    if (w->yielded || w->denied) { skip++; denied += w->denied; continue; }
-    enum ta_role role = ta_role_for(s.name, 0, s.nice, s.policy, game);
-    /* 先检出外部接管，避免高负载和外部改写恰好同时发生时下拍再次申请。 */
-    ta_mask live = idx >= 0 ? ta_get(w->tid) : 0;
-    if (idx >= 0 && live && live != ta_owned[idx].applied && plan.online &&
-        live != (ta_owned[idx].applied & plan.online)) {
-      ta_drop(idx); w->yielded = 1; skip++; continue;
+    if (w->yielded || w->denied) { skip++;denied+=w->denied;continue; }
+    ta_mask live=owned?ta_get(w->tid):0;
+    if (owned && live && plan.online && live!=ta_owned[idx].applied && live!=(ta_owned[idx].applied&plan.online)) {
+      ta_drop(idx);w->yielded=1;skip++;continue;
     }
-    long dt = now - w->at;
-    struct ta_runtime cur=dt ? ta_runtime_read(pid,w->tid) : w->runtime;
-    int light=ta_runtime_ok(role,idx>=0,w->runtime,cur,w->last.ticks,s.ticks,dt,hz);
-    w->runtime=cur;
-    ta_mask zone=ta_zone(plan,role,cfg.threads.role[role-1]);
-    int usable = zone != 0;
-    /* 游戏两次有效样本必须对应同一实际目标，不能跨切组或热插拔攒票。 */
-    ta_mask allowed=0, target=0;
-    if (usable && light && !blocked) {
+    struct ta_runtime cur=ta_runtime_read(pid,w->tid);
+    struct ta_demand d=ta_delta(w->runtime,cur,w->last.ticks,s.ticks,now-w->at,hz);
+    w->runtime=cur;w->last=s;w->at=now;
+    int light=ta_load_ok(role,owned,d.run,d.wait,d.span);
+    ta_mask zone=ta_zone(plan,role,options->role[role-1]);
+    ta_mask allowed=0,before=0,target=0;
+    if (zone && light && !blocked && !changed && budget.measured>=0 && now>=w->retry_at) {
       allowed=ta_allowed(pid,w->tid,1);
-      if (idx<0) live=ta_get(w->tid);
-      target=ta_target(plan,zone,allowed,idx>=0 ? ta_owned[idx].before : live);
+      if (!owned) live=ta_get(w->tid);
+      before=owned?ta_owned[idx].before:live;
+      target=ta_target(plan,zone,allowed,before);
     }
-    ta_mask before=idx>=0 ? ta_owned[idx].before : live;
-    if (w->candidate!=target || w->baseline!=before) w->steady=0;
-    w->candidate=target; w->baseline=before;
-    w->steady=target ? (w->steady<2 ? w->steady+1 : 2) : 0;
-    w->last = s; w->at = now;
-    if (!w->steady || (game && w->steady < 2) || ta_bad ||
-        (idx >= 0 && (live != ta_owned[idx].applied || (ta_owned[idx].before & ~plan.online)))) {
-      if (idx>=0 && !ta_restore(idx)) restore_pending=1;
-      if (!usable) no_topology++;
-      else if (light && !blocked && (!allowed || !live)) missing++;
-      else if (light && !blocked && !target) skip++;
-      else if (!dt || (game && w->steady == 1)) warm++;
-      else busy++;
+    unsigned cost=ta_cost(d);
+    if (w->baseline!=before || w->candidate!=target) w->steady=0;
+    unsigned peak_cost=w->steady && w->cost>cost ? w->cost : cost;
+    w->cost=cost;w->baseline=before;w->candidate=target;
+    w->steady=target ? (w->steady<2?w->steady+1:2) : 0;
+    if (!target || (game && w->steady<2) || ta_bad) {
+      if (owned) {
+        ta_restore(idx);
+        if (!blocked && !light) w->retry_at=now+4000;
+      }
+      if (!zone) no_topology++;
+      else if (blocked || changed || !light || now<w->retry_at) busy++;
+      else if (budget.measured<0) warm++;
+      else if (!allowed || !live) missing++;
+      else if (!target) skip++;
+      else warm++;
       continue;
     }
-    /* 只推迟新写入。负载、遮挡、撤回从第一拍就正常复核。 */
-    if (idx<0 && now<ta.not_before) { warm++; ta.why="delay"; continue; }
-    if (idx >= 0) {
-      struct ta_owner *r = &ta_owned[idx];
+    if (owned) {
       unsigned actual;
-      if (ta_task_uid(pid,w->tid,&actual)!=1 || actual!=uid || r->applied!=target) {
-        if (!ta_restore(idx)) restore_pending=1;
-        w->steady=0; missing++; continue;
+      if (live!=target || ta_owned[idx].applied!=target || ta_task_uid(pid,w->tid,&actual)!=1 || actual!=uid) {
+        ta_restore(idx); w->steady=0;missing++;continue;
       }
-    } else {
-      if (restore_pending || ta_bad) { skip++; continue; }
-      struct ta_owner r = { pid, w->tid, uid, start, s.start, before, target };
-      int result = ta_commit(r, &s, plan);
-      if (result != 1) {
-        if (result == -1) { w->denied = 1; denied++; }
-        else if (result == -2) { w->yielded=1; missing++; if (ta_find(w->tid)>=0) restore_pending=1; }
-        else w->yielded = 1;
-        skip++;
-        continue;
+      if (!ta_admit(&budget,target,peak_cost,1)) {
+        ta_restore(idx);w->steady=0;w->retry_at=now+4000;ta.why="zone_busy";busy++;continue;
       }
+      ta_confirm(role);continue;
     }
-    if (role == TA_MAINT) ta.maint++;
-    else if (role == TA_IO) ta.io++;
-    else if (role == TA_GAME_RENDER) ta.render++;
-    else if (role == TA_GAME_WORK) ta.work++;
+    if (now<ta.not_before) { warm++;ta.why="delay";continue; }
+    queue[n++]=(struct ta_request){w->tid,role,__builtin_popcountll(target),peak_cost};
   }
-  if (ta_active()) ta.state = (skip || missing || denied || no_topology) ? "partial" : "active";
-  else if (no_topology && no_topology == ta.n) ta.state = "topology";
-  else if (denied) ta.state = "denied";
-  else if (missing) ta.state = "unavailable";
-  else if (blocked) ta.state = "busy";
+  if (n>1) qsort(queue,n,sizeof queue[0],ta_order);
+  for (int j=0;j<n;j++) {
+    if (ta_pending() || ta_bad) break;
+    int i=0;
+    while (i<ta.n && ta.watch[i].tid!=queue[j].tid) i++;
+    if (i==ta.n) continue;
+    struct ta_watch *w=&ta.watch[i];
+    struct ta_budget proposed=budget;
+    if (!ta_admit(&proposed,w->candidate,queue[j].cost,0)) {
+      w->steady=0;busy++;ta.why="zone_busy";continue;
+    }
+    struct ta_owner r={pid,w->tid,uid,start,w->last.start,w->baseline,w->candidate};
+    int result=ta_commit(r,&w->last,plan);
+    if (result==1) { budget=proposed;ta_confirm(queue[j].role);continue; }
+    if (result==-1) { w->denied=1;denied++; }
+    else { w->yielded=1;if (result==-2) missing++; }
+    skip++;
+  }
+  if (ta_active()) ta.state=(skip || missing || denied || no_topology || busy)?"partial":"active";
+  else if (no_topology && no_topology==ta.n) ta.state="topology";
+  else if (denied) ta.state="denied";
+  else if (missing) ta.state="unavailable";
+  else if (blocked) ta.state="busy";
   else {
-    ta.state = skip ? "yield" : warm ? "sample" : busy ? "busy" : "idle";
-    if (!skip && !warm && busy && !ta.why) ta.why = "load";
+    ta.state=skip?"yield":warm?"sample":busy?"busy":"idle";
+    if (!skip && !warm && busy && !ta.why) ta.why="load";
   }
 }
 
@@ -522,7 +570,8 @@ static void ta_tick(int known) {
                        !strcmp(why, "handback") || !strcmp(why, "camera"));
     ta_release(pause ? why : "wait"); ta.why = why; return;
   }
-  ta.why = NULL;
+  const char *last_why=ta.why;
+  ta.why=NULL;
   int pid = ta_primary(g_fg, &g_fast_key);
   struct ta_stat leader;
   unsigned uid;
@@ -534,6 +583,7 @@ static void ta_tick(int known) {
     ta_release("unavailable"); ta.why = "identity"; return;
   }
   if (!ta_allowed(pid, pid, 1)) { ta_release("unavailable"); ta.why = "cpuset"; return; }
+  ta.why=last_why; /* 事件早于下一次采样时，保留上次实际让位原因。 */
   ta_sample(mono_ms(), pid, uid, leader.start, psi_cpu_pct());
   /* 写入期间切换窗口时，不能把本轮较早核验过的线程留给旧前台。 */
   if (ta.pid && ta_count && !ta_current()) {
