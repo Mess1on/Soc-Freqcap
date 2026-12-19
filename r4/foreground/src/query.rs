@@ -96,7 +96,10 @@ impl Query {
             }
             Err(io::ErrorKind::TimedOut.into())
         })();
-        if let Ok(success) = result { return success; } // try_wait reaped it
+        if let Ok(success) = result {
+            // try_wait already observed termination; wait returns the cached status.
+            return child.wait().is_ok() && success;
+        }
         let _ = child.kill();
         let cleanup = Instant::now() + Duration::from_millis(40);
         while Instant::now() < cleanup {

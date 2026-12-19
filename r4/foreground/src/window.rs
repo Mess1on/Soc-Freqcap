@@ -163,7 +163,9 @@ impl Input {
         if !s.starts_with("displayId=") { self.done = true; return; }
         let Some(rest) = s.strip_prefix("displayId=0,") else { return };
         self.done = true;
-        let Some(title) = rest.trim_start().strip_prefix("name='") else { return };
+        let Some(title) = rest.trim_start().strip_prefix("name='")
+            .or_else(|| rest.split_once(" name='").map(|(_, value)| value))
+        else { return };
         let Some((name, _)) = title.split_once('\'') else { return };
         let Some(pkg) = component(name) else { return };
         self.overlay = auxiliary(pkg);
