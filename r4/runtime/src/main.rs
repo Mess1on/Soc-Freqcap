@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-use socfreqd_runtime::{dispatch,Paths,Config,daemon::{Daemon,Input},policy::Frame,mono_ms};
+use socfreqd_runtime::{dispatch,Paths,config::Config,daemon::{Daemon,Input},policy::Frame,mono_ms};
 use sf_foreground::Observer;
 use sf_sensors::Monitor;
 use std::process::ExitCode;
 use std::path::Path;
-use std::time::Duration;
 
 fn run_daemon()->Result<(),i32>{
     let paths=Paths::android();
