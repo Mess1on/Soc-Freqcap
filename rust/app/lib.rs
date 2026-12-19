@@ -10,7 +10,7 @@ mod smart;
 mod frames;
 mod opp;
 mod downonly;
-mod policy_core;
+// Pure decisions are imported by the adapters from r4/core-crate.
 mod foreground;
 mod games;
 mod threads;

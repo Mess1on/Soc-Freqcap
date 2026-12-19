@@ -31,7 +31,7 @@ internal fun MainActivity.kinReadHardware(s: KinSession) {
     kinFetch(s, "读取完整频点", {
         val st = fields(api("status"))
         val hw = kinHardware(studioFields(api(KinApi.CONTEXT)), st)
-        check(hw.mode == conf["STRATEGY"] || hw.mode.isEmpty()) { "调度模式已改变，请返回策略页刷新。" }
+        check(hw.mode == conf["STRATEGY"] || hw.mode.isEmpty()) { "调度模式已改变，请返回「功能」页刷新。" }
         hw
     }) { hw -> s.hardware = hw; render() }
 }
@@ -41,7 +41,7 @@ private fun MainActivity.kinPrepare(t: KinTarget): KinInput {
     check(st.running() && st["screen"] == "on" && st["state"] == "normal" && st["handoff_pending"] == "0") {
         "守护未接管亮屏常态，或处于保护中，请稍后再试。"
     }
-    check(st["strat"] == "1" && conf["STRATEGY"] == "smart") { "模式已变化，请返回策略页刷新。" }
+    check(st["strat"] == "1" && conf["STRATEGY"] == "smart") { "模式已变化，请返回「功能」页刷新。" }
     return kinInput(t, studioFields(api(*t.prepareCommand())), st)
 }
 
@@ -146,7 +146,7 @@ internal fun MainActivity.kinPreview(s: KinSession) {
             ask("提交${t.title}？", "$text\n将重新核对模式、状态、频表与配置指纹。只有一致时才提交 ${edits.size} 项更改。", "写入") {
                 if (!started || !studioReady || route != "ai_kin_preview" || studio.kin !== s || s.advice !== advice || s.prepared !== b) return@ask
                 if (policyData.drafts[if (t.kind == "state") "state:${t.suffix}" else "cat:${t.id}"]?.isNotEmpty() == true) {
-                    s.clear(); s.message = "原策略页有未保存的草稿，请先处理。"; back(); return@ask
+                    s.clear(); s.message = "该目标有未保存的草稿，请先保存或撤销。"; back(); return@ask
                 }
                 val at = s.at
                 // Consume the preview before dispatch. A failed, interrupted or ambiguous write is not retryable.

@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 set -euo pipefail
+core=r4/core-crate/Cargo.toml
+cargo test --manifest-path "$core" --offline | tee out/r4-core.txt
+cargo clippy --manifest-path "$core" --all-targets --offline -- -D warnings
 python3 rust/ci/wire.py
 M=rust/app/Cargo.toml
 mkdir -p build/tmp
@@ -64,3 +67,4 @@ export PATH="$ndkbin:$PATH"
 pwsh -File tools/check_loadable.ps1 candidate/socfreqd static | tee out/loader.txt
 sha256sum candidate/socfreqd | tee out/arm64.sha256
 if test -f rust/ci/arm.sh; then bash rust/ci/arm.sh; fi
+bash rust/ci/r4-review.sh

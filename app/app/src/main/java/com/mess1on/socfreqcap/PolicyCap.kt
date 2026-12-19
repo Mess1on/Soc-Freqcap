@@ -53,7 +53,7 @@ internal fun MainActivity.capPage() {
             }
         }
     }
-    note("预览值按频表计算。实际生效的上限请看概览中的节点读回。")
+    note("预览值按频表计算。实际生效的上限请看首页中的节点读回。")
     val patch=when {
         target!=null->target.filterKeys{it in supported || it=="PERF_STRENGTH"}
         f.pending && f.patch.keys.any{it in supported} && "PERF_STRENGTH" in conf->f.patch+("PERF_STRENGTH" to strength.toString())

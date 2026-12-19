@@ -74,13 +74,13 @@ internal fun MainActivity.kinHome(s: KinSession) {
         }
     }
     if (s.message.isNotBlank()) note(s.message)
-    if (!pSmart) note("状态和分类仅在智能调度生效后可调。请在策略页切换模式，再回来读取。")
+    if (!pSmart) note("状态和分类仅在智能调度生效后可调。请先在「功能 → 调度模式」切换，再回来读取。")
     if (t?.id in listOf("news", "audio")) note("新闻、音频需要配套模块支持，不会借用其他分类写入。")
     if (t != null) {
         val b = s.prepared
         val draftKey = if (t.kind == "state") "state:${t.suffix}" else "cat:${t.id}"
         val hasDraft = policyData.drafts[draftKey]?.isNotEmpty() == true
-        if (hasDraft) note("请先在原策略页保存或撤销该目标的草稿。")
+        if (hasDraft) note("请先在对应的状态或分类页保存或撤销草稿。")
         if (s.request != null) {
             button(if (s.pending) "核对并重试原请求" else "查看待发送数据", !busy) { go("ai_kin_review", "发送前核对") }
         } else if (s.advice != null) {

@@ -4,6 +4,11 @@
 //! This module has no C ABI, device I/O, sysfs access or mutable global state.
 //! Platform adapters may call it, but the business decisions live here.
 
+#![forbid(unsafe_code)]
+
+mod limits;
+pub use limits::*;
+
 const MAX_FREQ: i64 = 10_000_000;
 
 /// Parse the numeric prefix accepted by the historical frequency-table reader.
@@ -45,10 +50,22 @@ pub fn down_ceiling(
             limit = limit.min(value);
         }
     }
-    frequencies(opps)
-        .filter(|&freq| freq <= limit && freq <= MAX_FREQ)
-        .max()
-        .unwrap_or(0)
+    // R3 writes reject the whole table if even one token is malformed.
+    // The permissive prefix reader is only for older preview and gap operations.
+    let mut best = 0;
+    for token in opps.split(u8::is_ascii_whitespace).filter(|v| !v.is_empty()) {
+        if token.len() > 8 || !token.iter().all(u8::is_ascii_digit) {
+            return 0;
+        }
+        let freq = token.iter().fold(0_i64, |n, &b| n * 10 + i64::from(b - b'0'));
+        if !(1..=MAX_FREQ).contains(&freq) {
+            return 0;
+        }
+        if freq <= limit {
+            best = best.max(freq);
+        }
+    }
+    best
 }
 
 /// Select an OPP at or below `want`; `prior` is retained when no match exists.
@@ -164,7 +181,7 @@ pub fn gpu_policy(input: GpuPolicyInput) -> GpuPolicyDecision {
     let manual = input.app_pct > 0;
     let mut base = if manual {
         input.app_pct
-    } else if !smart && input.fixed_pct > 0 {
+    } else if input.strategy == 0 && input.fixed_pct > 0 {
         input.fixed_pct
     } else {
         input.global_pct
@@ -202,7 +219,7 @@ pub fn gpu_frequency(table: &[i64], hardware_max: i64, low: i64, pct: i32) -> i6
     if table.is_empty() || !(1..=100).contains(&pct) || hardware_max <= 0 {
         return low;
     }
-    let limit = hardware_max * i64::from(pct) / 100;
+    let limit = (i128::from(hardware_max) * i128::from(pct) / 100) as i64;
     table
         .iter()
         .copied()
@@ -245,7 +262,8 @@ mod tests {
             thermal_protect: 65, charging: false, charge_floor: 0,
         });
         assert_eq!(normal.base_pct, 60);
-        assert_eq!(normal.delta_pct, -8);
+        // R3 gpu_target: -3 battery, -5 thermal step, -5 above high.
+        assert_eq!(normal.delta_pct, -13);
 
         let manual = gpu_policy(GpuPolicyInput {
             app_pct: 80, strategy: 0, fixed_pct: 50, global_pct: 70, screen_off: false,

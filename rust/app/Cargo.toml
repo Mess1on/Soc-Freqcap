@@ -15,6 +15,9 @@ lto = true
 codegen-units = 1
 opt-level = 3
 
+[dependencies]
+policy_core = { package = "socfreqd-r4-policy-core", path = "../../r4/core-crate" }
+
 [features]
 daemon = []
 shadow = []

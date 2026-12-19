@@ -54,8 +54,8 @@ internal class BackgroundEditor(private val ui:MainActivity){
         picking=bundle?.getBoolean("paper.pick")==true
         val returnToEditor=picking || bundle?.getBoolean("paper.editor")==true
         if(returnToEditor && !editing){
-            ui.index=3
-            ui.history=mutableListOf(roots[3].copy(),Screen("theme","外观"),Screen("wallpaper","自定义背景"))
+            ui.index=roots.indexOfFirst { it.name=="about" }
+            ui.history=wallpaperStack(bundle?.getBoolean("paper.settings")==true, bundle?.getBoolean("paper.theme")==true)
             ui.render(false)
         }
         task("读取背景",{PaperStore.load(context,lowRam)}){loaded->
@@ -68,7 +68,13 @@ internal class BackgroundEditor(private val ui:MainActivity){
         }
     }
     private var waiting:android.net.Uri?=null
-    fun saveInstance(out:Bundle){out.putBoolean("paper.pick",picking);out.putBoolean("paper.editor",editing)}
+    fun saveInstance(out:Bundle){
+        out.putBoolean("paper.pick",picking);out.putBoolean("paper.editor",editing)
+        if(editing){
+            out.putBoolean("paper.settings",ui.history.any { it.name=="settings" })
+            out.putBoolean("paper.theme",ui.history.any { it.name=="theme" })
+        }
+    }
     fun open(){
         draft=state;dirty=false
         ui.go("wallpaper","自定义背景")

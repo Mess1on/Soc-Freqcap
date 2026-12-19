@@ -65,7 +65,7 @@ internal val MainActivity.pSmart get() = conf["STRATEGY"] == "smart"
 internal fun MainActivity.modeHint(smart: Boolean = false) {
     when {
         !ready || demo -> note("只读预览 · 未连接可写模块")
-        smart && !pSmart -> note("只读 · 在策略页切换到智能调度后可调整")
+        smart && !pSmart -> note("只读 · 在「功能 → 调度模式」切换到智能调度后可调整")
         !smart && !pCap -> note(if (conf["STRATEGY"] == "cap") "等待守护载入固定限频，请刷新状态" else "只读 · 切回固定限频后可调整，设置已保留")
         !active -> note("守护未运行 · 保存后下次启动生效")
     }
@@ -101,36 +101,13 @@ private fun MainActivity.policyHome() {
         row(this,"性能画像",if(restrictedCpu)"仅调节 GPU 额外上限" else "单独编辑、预览和启用",icon="layers"){go("ai_profiles","性能画像")}
     }
     if(restrictedCpu)restrictedCpuCard()
-    fun smartGroup() {
-        section("智能调度", if (pSmart) "" else "只读")
-        card {
-            row(this, "六态与智能设置", if (restrictedCpu) "GPU 档位、温度阈值" else "负载上限、学习、温度阈值", icon = "layers") { go("smart", "智能策略") }
-            row(this, "智能监控", icon = "chart") { go("monitor", "智能监控") }
-        }
-    }
-    fun capGroup() {
-        section("固定限频", if (pCap) "" else "只读")
-        card {
-            row(this, "限频策略", if (restrictedCpu) "$frequencyTitle、熄屏与交权" else "性能强度、分簇与核心控制", icon = "sliders") { go("cap", "限频策略") }
-            if (!capOnly) {
-                row(this, "线程分配", icon = "cpu") { go("threads", "线程分配") }
-                row(this, "内核参数调优", icon = "gear") { go("tuning", "内核参数调优") }
-            }
-            val gameTitle = if (capOnly) "FAS 帧率观察" else "FAS 帧感调频"
-            row(this, gameTitle, icon = "game") { go("fas", gameTitle) }
-            if (restrictedCpu) row(this, "频率读回", "CPU 系统读数与 GPU 实际上限", icon = "chart") { go("readback", "上限明细") }
-            else if (capOnly) row(this, "CPU / WALT", "只跟随已确认的 CPU 上限", status.waltSummary(), "cpu") { go("readback", "上限明细") }
-        }
-    }
-    if (pSmart) smartGroup() else capGroup()
-    section("通用")
+    // All tools are reachable directly from 功能. Keep the active mode's next step here.
     card {
-        row(this, "AI 调节", icon = "star") { go("ai", "AI 调节") }
-        row(this, "全局配置", if (restrictedCpu) "低电与夜间" else if (capOnly) "辅助调速、低电与夜间" else "辅助调速、低电与夜间、系统优化", icon = "bolt") { go("global", "全局配置") }
-        row(this, "分类上限", icon = "app") { go("categories", "分类上限") }
-        row(this, "后台与休眠", icon = "moon") { go("sleep", "后台与休眠") }
+        if (pSmart) row(this, "智能策略", "六态与智能设置", icon = "layers") { go("smart", "智能策略") }
+        else row(this, "限频策略", if (capOnly) "频率上限、熄屏与交权" else "性能强度、分簇与核心控制", icon = "sliders") { go("cap", "限频策略") }
+        if (capOnly && !restrictedCpu) row(this, "CPU / WALT", "只跟随已确认的 CPU 上限", status.waltSummary(), "cpu") { go("readback", "上限明细") }
+        else row(this, "上限明细", icon = "chart") { go("readback", "上限明细") }
     }
-    if (pSmart) capGroup() else smartGroup()
 }
 
 // 每页一个提交范围。仅保留变更的键，未修改的项始终跟随最新快照。
