@@ -1,0 +1,13 @@
+[package]
+name = "socfreqd-r4-policy-core"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = 3
