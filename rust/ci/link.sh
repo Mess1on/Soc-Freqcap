@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+set -euo pipefail
+python3 rust/ci/wire.py
+M=rust/app/Cargo.toml
+mkdir -p build/tmp
+# Keep formatted copies for review. Do not edit the Git checkout or recording.
+cp -r rust build/review
+for f in build/review/{app/opp,app/runtime,smart/mod,adaptive/mod,frames/mod}.rs; do rustfmt --edition 2021 "$f"; done
+(cd build/review; tar czf ../../out/review.tgz */*.rs)
+cargo test --manifest-path "$M" | tee out/test.txt
+cargo clippy --manifest-path "$M" --all-targets --features daemon -- -D warnings
+cargo build --manifest-path "$M" --release
+cp rust/app/target/release/libpolicy.a build/libpolicy.a
+flags=(-D_GNU_SOURCE -include limits.h -O2 -ffp-contract=off -Itools/include -ffunction-sections -fdata-sections -Wl,--gc-sections)
+libs=(-lz -ldl -lpthread -lm)
+for unit in adaptive frames smart; do
+  extra=()
+  if [[ $unit == smart ]]; then extra=(src/{adapt,icon,appinfo}.c tools/props_fallback.c); fi
+  cc "${flags[@]}" -Isrc rust/"$unit"/compare.c "${extra[@]}" build/libpolicy.a "${libs[@]}" -o build/"$unit"
+  timeout 30 build/"$unit" | tee out/"$unit.txt"
+done
+cargo build --manifest-path "$M" --release --features daemon
+host=(build/wired/{socfreqd,adapt,icon,appinfo}.c tools/props_fallback.c)
+cc "${flags[@]}" "${host[@]}" rust/app/target/release/libpolicy.a "${libs[@]}" -o build/cli/socfreqd
+rust-anything app replay build/cli --build ./socfreqd | tee out/cli-candidate.txt
+cp build/cli/rust/app-cases/replay-report.md out/replay.md
+if test -f rust/ci/parity.sh; then bash rust/ci/parity.sh; fi
+ndk="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+if [[ ! -d $ndk/toolchains ]]; then ndk=$(find "$ANDROID_HOME/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1); fi
+ndkbin="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
+cc="$ndkbin/aarch64-linux-android26-clang"
+rustup target add aarch64-linux-android
+cargo build --manifest-path "$M" --release --features daemon --target aarch64-linux-android
+mkdir candidate
+"$cc" -O2 -ffp-contract=off -static -include limits.h -fdata-sections -ffunction-sections -Wl,--gc-sections,-z,max-page-size=16384 build/wired/{socfreqd,adapt,icon,appinfo}.c rust/app/target/aarch64-linux-android/release/libpolicy.a -lz -lm -ldl -llog -o build/socfreqd
+"$ndkbin/llvm-nm" build/socfreqd | grep -E ' [Tt] (main|sf_|rs_)' | tee out/linked-symbols.txt
+"$ndkbin/llvm-strip" build/socfreqd -o candidate/socfreqd
+node tools/fix_tls_align.js candidate/socfreqd
+export PATH="$ndkbin:$PATH"
+pwsh -File tools/check_loadable.ps1 candidate/socfreqd static | tee out/loader.txt
+sha256sum candidate/socfreqd | tee out/arm64.sha256
+if test -f rust/ci/arm.sh; then bash rust/ci/arm.sh; fi

@@ -1,0 +1,22 @@
+[package]
+name = "socfreqd-policy"
+version = "0.1.0"
+publish = false
+edition = "2021"
+
+[lib]
+name = "policy"
+path = "lib.rs"
+crate-type = ["staticlib", "rlib"]
+
+[profile.release]
+panic = "abort"
+lto = true
+codegen-units = 1
+opt-level = 3
+
+[features]
+daemon = []
+shadow = []
+
+[workspace]

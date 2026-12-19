@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Generated only in the lab from the exact C definitions. No second daemon or IPC.
+#[path = "../../build/oracle/rust/decision-rs/src/lib.rs"]
+mod decision;
+#[path = "../adaptive/mod.rs"]
+mod adaptive;
+#[path = "../smart/mod.rs"]
+mod smart;
+#[path = "../frames/mod.rs"]
+mod frames;
+mod opp;
+pub mod runtime;
