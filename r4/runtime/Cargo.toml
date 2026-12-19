@@ -9,6 +9,7 @@ libc = "0.2"
 sf-resources = { path = "../resources" }
 sf-device = { path = "../device" }
 sf-events = { path = "../events" }
+sf-diagnostics = { path = "../diagnostics" }
 policy_core = { package = "socfreqd-r4-policy-core", path = "../core-crate" }
 
 [profile.release]

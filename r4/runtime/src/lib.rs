@@ -118,6 +118,10 @@ fn active(p:&Paths,kin:bool)->Option<String> {
 pub fn dispatch(p:&Paths,args:&[OsString])->Option<i32> {
     let cmd=args.first()?.as_bytes();
     if matches!(cmd,b"label"|b"labels"|b"icon"|b"iconpath"|b"score") {return sf_resources::dispatch(args);}
+    if matches!(cmd,b"gpu_boost_info"|b"ktune_info") {
+        let argv=args.iter().map(|v|String::from_utf8_lossy(v.as_bytes()).into_owned()).collect::<Vec<_>>();
+        return sf_diagnostics::dispatch(&argv,&p.root,&export::soc_name());
+    }
     if cmd==b"cap-probe" {
         let Some(params)=args[1..].iter().map(|v|v.to_str().map(str::to_owned)).collect::<Option<Vec<String>>>() else {return Some(2);};
         return Some(sf_events::probe(&params));

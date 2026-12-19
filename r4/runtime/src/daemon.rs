@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 //! A single coordinator owns all frequency requests. An observer is only a
 //! hint to obtain a new, complete input, never permission to write hardware.
-use crate::{config::{Config, Mode, GROUPS}, lifecycle::{self,Owner},mono_ms,policy::Frame,Paths,VERSION};
+use crate::{config::{Config, Mode}, lifecycle::{self,Owner},mono_ms,policy::Frame,Paths,VERSION};
 use policy_core::GpuPlan;
 use sf_device::{Engine, Outcome, Pending, Status};
 use sf_events::Events;
@@ -178,8 +178,8 @@ impl Daemon {
     }
     pub fn finish(mut self)->io::Result<Pending>{
         self.events.suspend();
-        let left=lifecycle::release(&mut self.e)?;
-        self.owner.finish()?;Ok(left)
+        lifecycle::clean_shutdown(&self.owner,&mut self.e)?;
+        Ok(self.e.pending())
     }
     fn permitted(&self,p:&Paths)->bool {
         self.owner.alive() && !lifecycle::stopping() && !lifecycle::blocked(p) &&
@@ -211,12 +211,12 @@ impl Daemon {
     fn evaluate(&mut self,p:&Paths,input:&Input)->io::Result<()> {
         let now=input.now;
         let policies=self.e.topology()?;
-        let pkg=input.package.as_deref().unwrap_or_default();
         let mut goals=[0u32;16];
         self.events.stats.checks+=1;
         for policy in policies {
             let i=policy.id as usize;
-            let target=input.frame.cpu(&self.cfg,&policy,pkg);
+            let min=self.e.cpu(policy.id)?.min_khz.unwrap_or(0);
+            let target=input.frame.cpu(&self.cfg,&policy,min);
             if self.cpu[i].goal!=target { self.cpu_after[i]=0;self.errors[i]=0; }
             self.cpu[i]=Report{goal:target,result:"pending"};
             if target<=0 {self.cpu[i].result="floor";continue;}
@@ -236,7 +236,7 @@ impl Daemon {
         if self.scene==Scene::Normal{self.events.arm(now,goals);}else{self.events.suspend();}
         self.gpu=Report::default();self.gpu_request=0;
         if let Ok(Some(g))=self.e.gpu(){
-            let GpuPlan{requested,target}=input.frame.gpu(&self.cfg,&g,pkg);
+            let GpuPlan{requested,target}=input.frame.gpu(&self.cfg,&g);
             self.gpu_request=requested;
             if target>0 && self.permitted(p){
                 let r=self.e.apply_gpu(target)?;
@@ -245,3 +245,25 @@ impl Daemon {
         }
         Ok(())
     }
+
+    fn status(&self,input:&Input)->io::Result<String>{
+        let mut out=String::new();
+        let _=writeln!(out,"ver={VERSION}\nstate={}\nreason={}\npid={}\ntick={}\nscreen={}\ncpu_control=downonly\nmin_control=system\ncap_events={}\ncap_event_count={}\ncap_event_lost={}\ncap_event_errno={}\ncap_event_wakes={}\ncap_cpu_writes={}\ncap_gpu_writes={}\ncap_event_checks={}\nwalt_cap_active=0\nwalt_cap_pending=0\ncminw=0\nkt_active=0\nkt_writes=0\n",self.scene.state(),self.scene.reason(),std::process::id(),self.tick,if input.screen==Some(true){"on"}else{"off"},self.events.backend(),self.events.stats.count+self.events.stream.seen(),self.events.stats.lost+self.events.stream.lost(),self.events.stats.errno,self.events.stats.wakes,self.events.stats.cpu,self.events.stats.gpu,self.events.stats.checks);
+        for p in self.e.topology()? {
+            let id=p.id as usize;
+            let state=self.e.cpu(p.id)?;
+            let _=writeln!(out,"cpu_goal_{id}={}\ncpu_result_{id}={}\ncpu_min_khz_{id}={}\ncpu_max_khz_{id}={}\ncpu_cur_khz_{id}={}",self.cpu[id].goal,self.cpu[id].result,state.min_khz.unwrap_or(0),state.max_khz.unwrap_or(0),state.cur_khz.unwrap_or(0));
+        }
+        let _=writeln!(out,"gpu_goal={}\ngpu_result={}\ngpu_request={}\n",self.gpu.goal,self.gpu.result,self.gpu_request);
+        Ok(out)
+    }
+    pub fn idle_once(&mut self,p:&Paths,delay:i32)->io::Result<()>{
+        if self.owner.should_stop(){let _=self.release()?;return Ok(());}
+        let now=mono_ms();self.owner.heartbeat(now)?;
+        let _=self.events.wait(delay.clamp(0,1600))?;
+        if now.saturating_sub(self.last_epoch)>60_000 {self.last_epoch=now;}
+        if !self.owner.alive() || !self.permitted(p){let _=self.release()?;}
+        Ok(())
+    }
+    pub fn uptime_ms(&self)->i64 {mono_ms().saturating_sub(self.started)}
+}
