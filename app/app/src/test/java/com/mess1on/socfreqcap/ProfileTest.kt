@@ -25,6 +25,20 @@ class ProfileTest {
     private fun read(vararg changes: Pair<String, String>) = profileInput("balance", "cap", frame + changes, status)
     private fun rejects(f: () -> Unit) = assertTrue(runCatching(f).isFailure)
 
+    @Test fun systemProfileRetainsCpuValuesButOnlyOffersGpuEdits() {
+        val b = profileInput("balance", "cap", frame, status + ("cpu_system" to "1"))
+        assertEquals(mapOf("gpu" to 500), b.current)
+        assertTrue(b.choices("big").isEmpty())
+        rejects { b.edit(mapOf("little" to 1440000)) }
+        rejects { b.plan(mapOf("little" to 1, "gpu" to -1)) }
+        val edit = b.edit(mapOf("gpu" to 600))
+        assertEquals(listOf("gpu=500:600"), edit.command().drop(5))
+        val receipt = mapOf("protocol" to "3", "verified" to "1", "kind" to "profile", "target" to "balance",
+            "active_profile" to "off", "changed" to "1", "saved_gpu" to "600", "saved_big" to "1800000", "saved_little" to "1200000")
+        edit.verifyReceipt(receipt)
+        rejects { edit.verifyReceipt(receipt + ("saved_big" to "1440000")) }
+    }
+
     @Test fun eightTargetsBothModesAndExactUnits() {
         assertEquals(listOf("balance", "performance", "powersave", "fast", "video", "social", "reading", "music"), profileNames.keys.toList())
         for (id in profileNames.keys) {

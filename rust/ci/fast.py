@@ -18,7 +18,7 @@ def body(s,name,code):
 def fast(src,dst):
     shutil.copytree(src,dst)
     p=dst/'socfreqd.c';s=p.read_text()
-    s=change(s,'#define SF_VERSION "2.6 Beta4"','#define SF_VERSION "2.6 KTU Cap-only Rust"')
+    s=change(s,'#define SF_VERSION "2.6 Beta4"','#define SF_VERSION "2.6 R2 System CPU"')
     start=s.index('static void load_game_pkgs(void) {')
     end=s.index('\n}',start)+2
     s=s[:start]+Path('rust/ci/games.h').read_text()+s[end:]
@@ -43,44 +43,94 @@ def fast(src,dst):
     # An explicit probe must not silently change the hardware floor either.
     start=s.index('  if (!strcmp(cmd, "probe_min")) {');stop=s.index('\n  }',start)+4
     s=s[:start]+'''  if (!strcmp(cmd,"probe_min")) { puts("min=system"); return 0; }'''+s[stop:]
-    s=change(s,'static void caps_patrol_v20(',Path('rust/ci/fast.h').read_text()+'\nstatic void caps_patrol_v20(')
-    s=change(s,'if (cfg.strategy != 1) { caps_patrol_v20(force, ai_groups); return; }','''if (g_stop || strcmp(g_state,"normal")) return;
-  sf_cpu_system_takeover();
-  /* R2: CPU Max/Min/WALT belong to the system. GPU remains independent. */
-  apply_gpu_cap(force); return;''')
-    s=change(s,'  walt_follow_apply();\n  min_window_guard();','  sf_walt_sync(1);')
+    # CPU patrol is release-only in both fixed and smart mode. GPU still runs
+    # at the original foreground, screen and gpu_patrol call sites, not twice.
+    start=s.index('static void caps_patrol_v20(')
+    stop=s.index('static void caps_patrol(int force)',start)
+    s=s[:start]+Path('rust/ci/fast.h').read_text()+'''
+static void caps_patrol_ex(int force, unsigned ai_groups) {
+  (void)force; (void)ai_groups;
+  if (!g_stop) sf_cpu_system_takeover();
+}
+
+'''+s[stop:]
+    s=body(s,'cpu_cap_write','(void)p; (void)path; (void)current; (void)want; return -1;')
+    s=body(s,'cpu_min_to_floor','return;')
+    s=body(s,'floor_commit','(void)i; (void)target; (void)soft; (void)now;')
+    s=body(s,'sup_exit','sup_cancel();')
+    s=body(s,'suppress_tick','return;')
+    s=body(s,'restore_governors_core','(void)keep; return 0;')
+    s=body(s,'be_handback','return;')
+    s=body(s,'be_restore_cleanup','return;')
+    s=body(s,'cap_backend_init','log("CPU Max/Min/WALT: system control; GPU limits only");')
+    s=body(s,'cap_backend_report',r'(void)p; (void)n; puts("cpu_system=1\ncapbe_cfg=system\ncapbe=system");')
+    s=change(s,'g_npol > 0 ? cap_backend_name(g_pol[0].be) : "sysfs",','"system",')
+    s=change(s,'cfg.cpu_min_lock=cfg.min_window=cfg.big_offline=0;',
+             'cfg.cpu_min_lock=cfg.min_window=cfg.big_min=cfg.big_offline=0;')
+    s=change(s,'log("→ 常态封顶");','log("→ CPU 系统管理，GPU 日用策略");')
+    s=change(s,'档位%d/%d 厂商%ld 硬件%ld 意图%d%% 生效%d%% 封顶%ld',
+             'CPU 只读：档位%d/%d 厂商%ld 硬件%ld 旧设置%d%% 参考%d%% 未应用%ld')
     s=change(s,'static void apply_gpu_cap(int force) {','''static void apply_gpu_cap(int force) {
   if (g_stop || strcmp(g_state,"normal")) return;''')
     s=change(s,'static void write_gpu(long want_hz) {','''static void write_gpu(long want_hz) {
   if (g_stop || strcmp(g_state,"normal")) return;''')
-    s=change(s,'static int cpu_cap_write(struct policy *p, const char *path, long current, long want) {','''static int cpu_cap_write(struct policy *p, const char *path, long current, long want) {
-  /* System takeover: there is no CPU ceiling writer in R2.  A stale branch
-   * calling this function must fail closed instead of reclaiming a max. */
-  (void)p; (void)path; (void)current; (void)want; return -1;''')
-    s=change(s,'  cap_release_walt();\n  for (int i = 0; i < g_npol; i++) {','  sf_walt_sync(0);\n  cap_release_walt();\n  for (int i = 0; i < g_npol; i++) {')
+    # No unowned governor/scheduler/CPU recovery from obsolete text snapshots.
+    # Tracked legacy CPU ceilings go only through cap_restore_one below.
+    marker='static int write_text(const char *path, const char *s) {'
+    s=change(s,marker,'''static int sf_cpu_path(const char *path) {
+  return strstr(path,"/scaling_min_freq") || strstr(path,"/scaling_max_freq") ||
+         strstr(path,"/scaling_governor") || strstr(path,"/walt/") ||
+         strstr(path,"/sys/devices/system/cpu/") || strstr(path,"/msm_performance/") ||
+         strstr(path,"/proc/ppm/");
+}
+'''+marker)
+    for name in ['write_text','write_num','write_str']:
+        pos=s.index('{',s.index('static int '+name+'(const char *path,'))+1
+        s=s[:pos]+'\n  if (sf_cpu_path(path)) return -1;'+s[pos:]
+    s=change(s,'      if (strstr(node, "/scaling_max_freq") ||',
+             '      if (sf_cpu_path(node) || strstr(node, "/scaling_max_freq") ||')
+    s=change(s,'  cap_release_walt();\n  for (int i = 0; i < g_npol; i++) {','  sf_walt_release();\n  cap_release_walt();\n  for (int i = 0; i < g_npol; i++) {')
     s=change(s,'static int release_pending_except_caps(void) {','static int release_pending_except_caps(void) {\n  if(sf_walt_pending)return 1;')
     s=change(s,'  g_game_release_next = now + (g_cap_records_n ? 1 : 5);','  g_game_release_next = now + ((g_cap_records_n || sf_walt_pending) ? 1 : 5);')
-    s=change(s,'  big_offline_restore_boot();','  sf_walt_sync(0);\n  big_offline_restore_boot();')
-    s=change(s,'  if (!g_have_lock) return;\n  ta_recover();','  if (!g_have_lock) return;\n  sf_walt_sync(0);\n  ta_recover();')
-    s=change(s,'  g_screen_off = 1;\n  sleep_invalidate();','  g_screen_off = 1;\n  sf_walt_sync(0);\n  sleep_invalidate();')
-    s=change(s,'  int smart_live = cfg.strategy == 1 && !strcmp(g_state, "normal") && !g_screen_off;', '''  n=ps_append(buf,sizeof buf,n,"cap_only=1\\ncpu_control=system\\nmin_control=system\\nwalt_cap_active=0\\nwalt_cap_pending=0\\ngame_cap=0\\n");
-  int smart_live = cfg.strategy == 1 && !strcmp(g_state, "normal") && !g_screen_off;''')
-    # Polling cost is paid only when awake; never advance the FSM to make a poll faster.
-    s=change(s,'p->cap_check_at = now + 5000;', 'p->cap_check_at = now + (g_screen_off?5000:250);')
+    s=change(s,'  big_offline_restore_boot();','  sf_walt_release();\n  big_offline_restore_boot();')
+    s=change(s,'  if (!g_have_lock) return;\n  ta_recover();','  if (!g_have_lock) return;\n  sf_walt_release();\n  ta_recover();')
+    s=change(s,'  g_screen_off = 1;\n  sleep_invalidate();','  g_screen_off = 1;\n  sf_cpu_system_takeover();\n  sleep_invalidate();')
+    # Report actual readback in all states. Never present an unused percent
+    # target as a live CPU cap, nor hide a failed restore behind a constant 0.
+    start=s.index('  int game_readback = ',s.index('  int show_caps = '))
+    stop=s.index('  if (show_caps && g_gpu.ok)',start)
+    s=s[:start]+'''  char system_row[256];
+  sf_cpu_control(system_row,sizeof system_row);
+  n=ps_append(buf,sizeof buf,n,"%s",system_row);
+  for (int i=0;i<g_npol;i++) {
+    struct policy *p=g_pol+i;
+    long maximum=sf_cpu_read(p,"scaling_max_freq");
+    sf_cpu_sample(p,maximum,system_row,sizeof system_row);
+    n=ps_append(buf,sizeof buf,n,"%s",system_row);
+  }
+'''+s[stop:]
+    start=s.index('    long target = g_lim_target[i] > 0 ?',s.index('static size_t kin_status('))
+    stop=s.index('  }\n  if (cfg.strategy && cfg.fsm_bounds)',start)
+    s=s[:start]+r'''    long maximum=sf_cpu_read(p,"scaling_max_freq");
+    n=ps_append(buf,size,n,"kin_cpu%d=%d,%ld,%ld,%ld,%ld,%d,%d,0\n",
+        i,p->pol_no,p->hw_min,p->hw_max,maximum,maximum,!maximum,r!=NULL || sf_cpu_pending());
+'''+s[stop:]
+    start=s.index('      printf("cpucap_%s=')
+    stop=s.index('      printf("cpucfg_%s=',start)
+    s=s[:start]+r'''      char live[192];sf_cpu_sample(&p[i],cur,live,sizeof live);fputs(live,stdout);
+      printf("cpucap_%s=0\ncpupct_%s=0\n",p[i].name+6,p[i].name+6);
+'''+s[stop:]
+    start=s.index('    printf("=== cpufreq policy ===')
+    stop=s.index('    printf("=== cap backend ===',start)
+    s=s[:start]+'''    puts("=== CPU: system (kHz) ===");
+    for(int i=0;i<n;i++){
+      char row[192];sf_cpu_sample(&p[i],sf_cpu_read(&p[i],"scaling_max_freq"),row,sizeof row);
+      fputs(row,stdout);
+    }
+'''+s[stop:]
+    # No drift polling or re-acquisition. Keep the GPU cadence unchanged.
     s=change(s,'g_gpu.check_at = now + 5000;', 'g_gpu.check_at = now + (g_screen_off?5000:250);')
     s=change(s,'int slice = count >= 0 ? 500 : guard;', 'int slice = count >= 0 ? 250 : guard;')
-    s=change(s,'if (count < 0 || mono_ms() >= end) break;', 'if (count < 0 || mono_ms() >= end) break;')
-    s=change(s,'if (n < 0 || !same_pids(ids, count, next, n)) {','if (n < 0 || !same_pids(ids, count, next, n) || sf_fast_drift(mono_ms())) {')
-    marker='static int cpu_cap_sync(struct policy *p, const char *path, long current) {'
-    s=change(s,marker,'static int sf_regular_peak(const struct policy *,long);\n'+marker)
-    s=change(s,'if (ours && !p->max_owned) p->cap_yield_until = mono_ms() + 15000;', '''if (ours && !p->max_owned) {
-    /* Early recheck only. Never bypass floor/MSM/FQM or the transition guard. */
-    int peak=current==p->hw_max || sf_regular_peak(p,current);
-    p->cap_yield_until=mono_ms()+(peak && current>p->cap ? 400 : 15000);
-    p->cap_check_at=p->cap_yield_until;
-  }''')
-    s=change(s,'    want = sleep_target(&g_pol[i], cur, want);','    want = sleep_target(&g_pol[i], cur, want);\n    g_pol[i].cap_last_target=want;')
-    s=change(s,'  int slice = count >= 0 ? 250 : guard;', '  int slice = count >= 0 ? 250 : guard;')
     # Never use a temporary post-game QoS value as a restore point. A verified
     # return to the real peak can, however, be used on the first normal tick.
     q=dst/'cpu_snapshot.h'
@@ -98,7 +148,32 @@ def fast(src,dst):
     assert not re.search(r'\b(?:f?chmod|chown)\s*\(',s)
     p.write_text(s)
     q=dst/'cap_journal.h';h=q.read_text()
-    h=change(h,'  int fd = open(r->path, O_WRONLY | O_CLOEXEC);','''  struct stat guard;
+    # Even a direct FAS call or a GPU override must not create a CPU request.
+    marker='  int had_record = cap_record_find(path) != NULL;'
+    h=change(h,marker,'  if (cpu || sf_cpu_path(path)) return CAP_REJECTED;\n'+marker)
+    # Old scalar min and governor records cannot authorize a new write. An
+    # old CPU max can only be withdrawn, with exact identity and readback.
+    marker='static int cap_restore_one(const struct cap_record *r) {'
+    h=change(h,marker,marker+'''
+  if (cap_record_is_floor(r) || cap_record_is_walt(r)) return 0;
+  if (r->cpu) {
+#ifdef SF_TEST
+    const char *prefix=TMP_RUN "/ta-cpu/cpufreq/policy";
+#else
+    const char *prefix=CPUFREQ "/policy";
+#endif
+    if(!r->ino || !r->dev || r->before<=r->wanted || r->wanted<=0 || r->before>10000000 ||
+       strncmp(r->path,prefix,strlen(prefix))) return -1;
+    const char *suffix=r->path+strlen(prefix);
+    size_t digits=strspn(suffix,"0123456789");
+    if(!digits || digits>3 || strcmp(suffix+digits,"/scaling_max_freq")) return -1;
+  }''')
+    h=change(h,'  int fd = open(r->path, O_WRONLY | O_CLOEXEC);','''  if (r->cpu) {
+    const char *leaf=strrchr(r->path,'/');
+    if(!leaf || strcmp(leaf,"/scaling_max_freq") || !r->ino || !r->dev || r->preparing ||
+       current!=r->wanted || want!=r->before || want<=current) return CAP_REJECTED;
+  } else if (sf_cpu_path(r->path)) return CAP_REJECTED;
+  struct stat guard;
   if(lstat(r->path,&guard) || !S_ISREG(guard.st_mode) || !(guard.st_mode & 0222))return CAP_REJECTED;
   int fd = open(r->path, O_WRONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);''')
     h=change(h,'  if (fd < 0) return CAP_REJECTED;', '''  if (fd < 0) return CAP_REJECTED;

@@ -54,9 +54,35 @@
   assert(!big->max_owned && !cap_record_find(M6));assert(read_num(M6)==4396800);
   /* System frequency drift is not a reason to wake or reclaim the CPU. */
   big->cap=2438400;caps_patrol_ex(1,0);
-  assert(read_num(M6)==4396800 && !sf_fast_drift(mono_ms()));
+  assert(read_num(M6)==4396800 && !cap_record_find(M6));
   assert(read_num(R6 "/scaling_min_freq")==883200 && !sf_walt_count);
   CHECK_VECTOR(INT_MAX,INT_MAX);
+  char report[512];struct stat mx,fl,w;assert(!stat(M6,&mx));
+  assert(!stat(R6 "/scaling_min_freq",&fl) && !stat(SF_WALT_NODE,&w));
+  put(R6 "/scaling_cur_freq","1017600\n");
+  sf_cpu_sample(big,sf_cpu_read(big,"scaling_max_freq"),report,sizeof report);
+  assert(!strcmp(report,"cpu_min_khz_6=883200\ncpu_max_khz_6=4396800\ncpu_cur_khz_6=1017600\n"));
+  put(R6 "/cpuinfo_cur_freq","1497600\n");sf_cpu_sample(big,4396800,report,sizeof report);
+  assert(strstr(report,"cpu_cur_khz_6=1497600\n"));
+  /* Recovery is allowed only for an actual earlier, verified max. A lower
+   * platform vote remains untouched. Never replay the old Min. */
+  struct cap_record oldmax={.path=M6,.before=4396800,.previous=2112000,.wanted=2112000,.cpu=1,.dev=mx.st_dev,.ino=mx.st_ino};
+  struct cap_record oldmin={.path=R6 "/scaling_min_freq",.before=768000,.previous=883200,.wanted=883200,.dev=fl.st_dev,.ino=fl.st_ino};
+  assert(!cap_record_set(M6,&oldmax) && !cap_record_set(oldmin.path,&oldmin));
+  put(M6,"1977600\n");put(SF_WALT_NODE,"1440000\t2112000\n");
+  put(SF_WALT_FILE,"malformed\n");caps_patrol_ex(1,0);sf_cpu_control(report,sizeof report);
+  assert(strstr(report,"cpu_control=pending\n") && strstr(report,"walt_cap_pending=1\n"));
+  CHECK_VECTOR(1440000,2112000);assert(read_num(M6)==1977600 && read_num(oldmin.path)==883200);
+  snprintf(report,sizeof report,"soc-walt-2 11111111-1111-1111-1111-111111111111 %llu 2\n2147483647 1996800 0 0\n2147483647 2112000 0 0\n",(unsigned long long)w.st_dev);
+  put(SF_WALT_FILE,report);caps_patrol_ex(1,0);
+  assert(!sf_walt_pending && sf_cpu_pending() && read_num(M6)==1977600 && !cap_record_find(oldmin.path));
+  CHECK_VECTOR(1440000,INT_MAX);
+  put(M6,"2112000\n");caps_patrol_ex(1,0);sf_cpu_control(report,sizeof report);
+  assert(!g_cap_records_n && !sf_cpu_pending() && read_num(M6)==4396800);
+  assert(strstr(report,"cpu_control=system\n") && strstr(report,"min_control=system\n") && strstr(report,"walt_cap_pending=0\n"));
+  put(M6,"3129600\n");caps_patrol_ex(1,0);assert(read_num(M6)==3129600);
+  put(M6,"4396800\n");CHECK_VECTOR(1440000,INT_MAX);
+  puts("PASS R1 recovery: masked max deferred, min untouched, WALT per-slot yield, pending and min/max/cur readback");
   strcpy(g_state,"game");release_owned_caps(0);
   assert(!sf_walt_count && !sf_walt_pending && !g_cap_records_n && access(SF_WALT_FILE,F_OK));
   assert(read_num(M6)==4396800 && read_num(R6 "/scaling_min_freq")==883200);

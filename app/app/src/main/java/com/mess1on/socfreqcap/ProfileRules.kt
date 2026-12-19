@@ -46,8 +46,14 @@ internal fun profileInput(id: String, mode: String?, f: Fields, st: Fields): Pro
         gen.toString() == f["generation"] && f["allow_raise"] in listOf("0", "1")) { "画像、配置指纹或安全信息无效。" }
     val current = linkedMapOf<String, Int>()
     val minimum = linkedMapOf<String, Int>()
+    val preserved = linkedMapOf<String, String>()
     for ((axis, domain) in hw.domains) {
         val now = f["current_$axis"]
+        if (st.systemCpu() && axis != "gpu") {
+            // v3 echoes all stored axes; compare unchanged CPU fields without offering them as edits.
+            preserved[axis] = now.orEmpty()
+            continue
+        }
         val floor = f["min_$axis"]
         if (now == "" && floor == "") continue
         val n = now?.toIntOrNull()
@@ -64,14 +70,14 @@ internal fun profileInput(id: String, mode: String?, f: Fields, st: Fields): Pro
         listOf("lowbat", "hard_clamp", "soft_clamp", "vendor_clamp").all { f[it] == "0" }
     val loaded = f["loaded_profile"]?.takeIf { it.isNotEmpty() }
     check(loaded == null || loaded == "off" || loaded in profileNames) { "守护报告了未知的画像。" }
-    return ProfileInput(id, hw, active, current, minimum, raise, stamp, gen, fsm, f["category"].orEmpty(), loaded)
+    return ProfileInput(id, hw, active, current, minimum, raise, stamp, gen, fsm, f["category"].orEmpty(), loaded, preserved)
 }
 
 /** Local snapshot only: the stamp and complete tables must not go into the AI payload. */
 internal data class ProfileInput(
     val target: String, val hardware: KinHardware, val active: String, val current: Map<String, Int>,
     val minimum: Map<String, Int>, val allowRaise: Boolean, val stamp: String, val generation: Long,
-    val fsm: String, val category: String, val loaded: String?
+    val fsm: String, val category: String, val loaded: String?, val preserved: Fields = emptyMap()
 ) {
     fun verify(fresh: ProfileInput) {
         check(this == fresh) { "画像、负载、模式或频表已变化，请重新读取并预览。" }
@@ -132,12 +138,12 @@ internal class ProfileChange(val before: ProfileInput, val edits: Map<String, In
     fun verifyReceipt(reply: Fields) {
         check(reply["protocol"] == "3" && reply["verified"] == "1" && reply["kind"] == "profile" &&
             reply["target"] == before.target && reply["active_profile"] == activeAfter && reply["changed"] == count.toString() &&
-            kinAxes.keys.all { reply["saved_$it"] == after[it]?.toString().orEmpty() }) { "画像保存回执不匹配。" }
+            kinAxes.keys.all { reply["saved_$it"] == (before.preserved[it] ?: after[it]?.toString().orEmpty()) }) { "画像保存回执不匹配。" }
     }
 
     // The successful write may change generation, stamp and load state. Recheck all persisted fields instead.
     fun verifyReadback(fresh: ProfileInput) {
-        check(fresh.target == before.target && fresh.hardware == before.hardware && fresh.current == after &&
+        check(fresh.target == before.target && fresh.hardware == before.hardware && fresh.current == after && fresh.preserved == before.preserved &&
             fresh.active == activeAfter && (!switchOnly || fresh.loaded == null || fresh.loaded == activeAfter)) {
             "画像保存值、频表或日用选择与预览不一致。"
         }

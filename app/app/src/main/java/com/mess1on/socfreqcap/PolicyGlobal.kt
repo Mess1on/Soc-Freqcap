@@ -3,8 +3,9 @@ package com.mess1on.socfreqcap
 
 internal fun MainActivity.globalPage() {
     val f = PolicyForm(this, ready && !demo)
-    section("辅助调速器", if (pSmart) "智能模式暂停" else "固定模式")
-    card {
+    if (systemCpu) note("CPU 与 WALT 只读。旧辅助调速参数保留，不参与调节。")
+    else section("辅助调速器", if (pSmart) "智能模式暂停" else "固定模式")
+    if (!systemCpu) card {
         val limiter = f.on("LIMITER", 0) && f.on("LIMITER_APPS", 1)
         toggle(this, "辅助调速器", "持续轻载且频率偏高时试降一档；游戏、相机、智能模式和充电时暂停", limiter,
             f.canEdit && "LIMITER" in conf) { on ->

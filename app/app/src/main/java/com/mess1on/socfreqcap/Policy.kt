@@ -5,6 +5,11 @@ import android.widget.LinearLayout
 import java.util.WeakHashMap
 
 internal fun MainActivity.drawPolicy() {
+    if (systemCpu && route in setOf("tuning", "threads", "cfg_threads", "cfg_fas", "cfg_learn")) {
+        note("CPU 由系统调度，旧调频与线程设置保留但不生效。")
+        systemCpuCard()
+        return
+    }
     when (route) {
         "policy" -> policyHome()
         "smart" -> smartPage()
@@ -27,7 +32,7 @@ internal fun MainActivity.drawPolicy() {
 }
 
 // Activity 重画时只保留纯数据；切换模块、断连时不复用旧草稿。
-internal class PolicyState(val root: String?, val connected: Boolean) {
+internal class PolicyState(val root: String?, val connected: Boolean, val systemCpu: Boolean) {
     val drafts = mutableMapOf<String, MutableMap<String, String>>()
     var preset: Fields? = null
     var category: Fields? = null
@@ -45,10 +50,12 @@ internal class PolicyState(val root: String?, val connected: Boolean) {
 private val policies = WeakHashMap<MainActivity, PolicyState>()
 internal val MainActivity.policyData: PolicyState get() {
     val s = policies[this]
-    if (s != null && s.root == rootDir && s.connected == ready) return s
-    return PolicyState(rootDir, ready).also { policies[this] = it }
+    if (s != null && s.root == rootDir && s.connected == ready && s.systemCpu == systemCpu) return s
+    return PolicyState(rootDir, ready, systemCpu).also { policies[this] = it }
 }
-internal val MainActivity.capOnly get() = !demo && status["cap_only"] == "1"
+internal val MainActivity.systemCpu get() = !demo && status.systemCpu()
+internal val MainActivity.capOnly get() = !demo && (systemCpu || status["cap_only"] == "1")
+internal val MainActivity.frequencyTitle get() = if (systemCpu) "GPU 上限" else "CPU / GPU 上限"
 internal val MainActivity.pWritable get() = ready && !demo && !busy
 internal val MainActivity.pCap get() = conf["STRATEGY"] == "cap" && status["strat"] != "1"
 internal val MainActivity.pSmart get() = conf["STRATEGY"] == "smart"
@@ -71,7 +78,8 @@ private fun MainActivity.policyHome() {
             row(this, title, text, if (chosen) "已选" else "", mark,
                 enabled = chosen || (pWritable && "STRATEGY" in conf), tint = if (chosen) accent else ink,
                 action = if (chosen) null else ({
-                    val detail = if (capOnly) "只管理 CPU / GPU 上限。名单游戏和满血应用交还系统，保留厂商温控限制。"
+                    val detail = if (systemCpu) "只调整 GPU 上限。CPU 和 WALT 只读；名单游戏和满血应用交还系统。"
+                    else if (capOnly) "只管理 CPU / GPU 上限。名单游戏和满血应用交还系统，保留厂商温控限制。"
                     else if (id == "smart") "按负载和温度调节。游戏调频、线程分配和内核调优暂停，设置保留。"
                     else "按已保存的分簇上限调度，同时恢复已开启的游戏和线程策略。"
                     ask("切换到$title？", detail, "切换") {
@@ -80,39 +88,42 @@ private fun MainActivity.policyHome() {
                     }
                 }))
         }
-        mode("cap", "固定限频", "自定各簇上限与游戏策略", "gauge")
-        mode("smart", "智能调度", "根据负载与温度自动换档", "spark")
+        mode("cap", "固定限频", if(systemCpu) "自定日常 GPU 上限" else "自定各簇上限与游戏策略", "gauge")
+        mode("smart", "智能调度", if(systemCpu) "按负载切换 GPU 档位" else "根据负载与温度自动换档", "spark")
     }
     section("频率管理", status.strategy())
     card {
-        row(this,"CPU / GPU 上限","按硬件频点或百分比选择",policyData.hint("cfg_freq"),"cpu"){go("cfg_freq","CPU / GPU 上限")}
-        row(this,"性能画像","单独编辑、预览和启用",icon="layers"){go("ai_profiles","性能画像")}
+        row(this,frequencyTitle,"按硬件频点或百分比选择",policyData.hint("cfg_freq"),if(systemCpu)"gpu" else "cpu"){go("cfg_freq",frequencyTitle)}
+        if(systemCpu)row(this,"游戏与满血应用","交还系统调度 · 管理应用场景",icon="game"){go("apps","应用")}
+        row(this,"性能画像",if(systemCpu)"仅调节 GPU 额外上限" else "单独编辑、预览和启用",icon="layers"){go("ai_profiles","性能画像")}
     }
+    if(systemCpu)systemCpuCard()
     fun smartGroup() {
         section("智能调度", if (pSmart) "" else "只读")
         card {
-            row(this, "六态与智能设置", "负载上限、学习、温度阈值", icon = "layers") { go("smart", "智能策略") }
+            row(this, "六态与智能设置", if (systemCpu) "GPU 档位、温度阈值" else "负载上限、学习、温度阈值", icon = "layers") { go("smart", "智能策略") }
             row(this, "智能监控", icon = "chart") { go("monitor", "智能监控") }
         }
     }
     fun capGroup() {
         section("固定限频", if (pCap) "" else "只读")
         card {
-            row(this, "限频策略", "性能强度、分簇与核心控制", icon = "sliders") { go("cap", "限频策略") }
+            row(this, "限频策略", if (systemCpu) "GPU 上限、熄屏与交权" else "性能强度、分簇与核心控制", icon = "sliders") { go("cap", "限频策略") }
             if (!capOnly) {
                 row(this, "线程分配", icon = "cpu") { go("threads", "线程分配") }
                 row(this, "内核参数调优", icon = "gear") { go("tuning", "内核参数调优") }
             }
             val gameTitle = if (capOnly) "FAS 帧率观察" else "FAS 帧感调频"
             row(this, gameTitle, icon = "game") { go("fas", gameTitle) }
-            if (capOnly) row(this, "CPU / WALT", if(status["cpu_control"]=="system") "CPU 上下限与 WALT 均由系统管理" else "只跟随已确认的 CPU 上限", status.waltSummary(), "cpu") { go("readback", "上限明细") }
+            if (systemCpu) row(this, "频率读回", "CPU 系统读数与 GPU 实际上限", icon = "chart") { go("readback", "上限明细") }
+            else if (capOnly) row(this, "CPU / WALT", "只跟随已确认的 CPU 上限", status.waltSummary(), "cpu") { go("readback", "上限明细") }
         }
     }
     if (pSmart) smartGroup() else capGroup()
     section("通用")
     card {
         row(this, "AI 调节", icon = "star") { go("ai", "AI 调节") }
-        row(this, "全局配置", if (capOnly) "辅助调速、低电与夜间" else "辅助调速、低电与夜间、系统优化", icon = "bolt") { go("global", "全局配置") }
+        row(this, "全局配置", if (systemCpu) "低电与夜间" else if (capOnly) "辅助调速、低电与夜间" else "辅助调速、低电与夜间、系统优化", icon = "bolt") { go("global", "全局配置") }
         row(this, "分类上限", icon = "app") { go("categories", "分类上限") }
         row(this, "后台与休眠", icon = "moon") { go("sleep", "后台与休眠") }
     }

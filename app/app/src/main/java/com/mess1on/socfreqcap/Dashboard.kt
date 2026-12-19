@@ -74,6 +74,50 @@ private class Trace(val ui:MainActivity):View(ui){
     }
 }
 
+/** Same policy order and units in Overview, Readback and Policy. No frequency picker on CPU rows. */
+internal fun MainActivity.systemCpuCard(bindings:MutableList<(List<Domain>)->Unit>?=null){
+    section("CPU 系统读数", "只读 · MHz")
+    val metrics=listOf("Max","Min","Cur")
+    val cells=mutableListOf<Pair<Int,List<TextView>>>()
+    val state=label("",13,muted,true)
+    card {
+        fun entry(name:String, header:Boolean=false):List<TextView>{
+            val r=horizontal().apply {setPadding(dp(16),dp(9),dp(16),dp(9))}
+            r.addView(label(name,if(header)13 else 14,if(header)muted else ink,!header),lp(0,-2,1.2f))
+            val values=metrics.map { metric ->
+                label(if(header)metric else "",if(header)13 else 14,if(header)muted else ink,!header).apply {
+                    gravity=Gravity.END
+                    r.addView(this,lp(0,-2,1f))
+                }
+            }
+            addView(r,lp())
+            return values
+        }
+        entry("频率簇",true)
+        readings.forEachIndexed { i,d -> if(d.source!="GPU"){
+            line(this)
+            cells.add(i to entry("${d.name}\n${d.source}"))
+        }}
+        if(cells.isEmpty())bodyText(this,"未读到 CPU 频率簇，请刷新。",13)
+        line(this)
+        state.setPadding(dp(16),dp(12),dp(16),dp(12));addView(state,lp())
+    }
+    val update:(List<Domain>)->Unit={rows->
+        for((i,labels) in cells){
+            val values=rows[i].cpuMHz
+            labels.forEachIndexed { j,v ->
+                if(v.text!=values[j])v.text=values[j]
+                v.contentDescription="${rows[i].source} ${metrics[j]} ${values[j]} MHz"
+            }
+        }
+        val cpu=status.cpuSummary();val walt=status.waltSummary()
+        state.text="CPU $cpu    ·    WALT $walt"
+        state.setTextColor(if(cpu=="交权待确认" || walt=="等待恢复")danger else muted)
+    }
+    update(readings)
+    bindings?.add(update)
+}
+
 internal fun MainActivity.drawHome(){
     // A ScrollView can pass an unspecified height. Resize the artwork after measuring content.
     val frame=object: FrameLayout(this) {
@@ -131,14 +175,25 @@ internal fun MainActivity.drawHome(){
         isFocusable=true;setOnClickListener{go("monitor","实时监控")};foreground=pressed()
     }
     val domains=readings
-    section("当前上限","读回值 / 硬件峰值")
+    if(systemCpu)systemCpuCard(notes)
+    section(if(systemCpu)"GPU 上限" else "当前上限","读回值 / 硬件峰值")
     card {
         domains.forEachIndexed {i,dom->
+            if(systemCpu && dom.source!="GPU")return@forEachIndexed
             val bar=horizontal().apply{setPadding(dp(18),dp(12),dp(18),dp(7))}
-            bar.addView(label(dom.name,15,ink,true),lp(0,-2,1f))
+            val title=label(dom.name,15,ink,true)
+            if(systemCpu)notes.add { rows ->
+                val result=rows[i].result
+                title.text="GPU · "+when {
+                    status["handoff_pending"]=="1" -> "交权中"
+                    result=="inactive" -> "未启用"
+                    else -> gpuResultLabel(result)
+                }
+            }
+            bar.addView(title,lp(0,-2,1f))
             val amount=label("",14,muted,true);bar.addView(amount);addView(bar,lp())
             bar.minimumHeight=dp(48);bar.isFocusable=true;bar.background=pressed(radius=14)
-            bar.setOnClickListener{go("cfg_freq","CPU / GPU 上限",dom.source)}
+            bar.setOnClickListener{go("cfg_freq",frequencyTitle,dom.source)}
 
             val tint=if(dom.source=="GPU")if(dark)0xff60dcc5.toInt() else 0xff159d88.toInt() else accent
             val trackBar=FrameLayout(this@drawHome).apply{background=round(mix(surface,ink,.085f),5);clipToOutline=true}
@@ -152,7 +207,7 @@ internal fun MainActivity.drawHome(){
                 filled.scaleX=d?.pct?:0f
             }
         }
-        row(this,"CPU / GPU 上限","选择硬件档位或百分比",icon="cpu"){go("cfg_freq","CPU / GPU 上限")}
+        row(this,frequencyTitle,"选择硬件档位或百分比",icon=if(systemCpu)"gpu" else "cpu"){go("cfg_freq",frequencyTitle)}
         row(this,"策略与读回明细",icon="sliders"){go("readback","上限明细")}
     }
     card {
@@ -163,7 +218,7 @@ internal fun MainActivity.drawHome(){
     refreshReadings={
         val title=status.summary()
         if(state.text!=title)state.text=title
-        val now=if(status.running())corePeak else "—"
+        val now=if(systemCpu)status.peak() else if(status.running())corePeak else "—"
         if(peak.text!=now)peak.text=now
         detail.text="SoC  ${status.unitValue("temp","°C")}    ·    电量  ${status.unitValue("batt","%")}" 
         sampleInfo.text=when{demo->"示例曲线";historyHz.isEmpty()->"等待有效采样";else->"${historyHz.size} 个采样点"}

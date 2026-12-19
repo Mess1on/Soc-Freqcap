@@ -187,8 +187,17 @@ internal fun studioFacts(mode: String, cfg: Fields, f: Fields): StudioFacts {
     return StudioFacts(JSONObject().put("device", d).put("config", actual), fixed, tiers, gpu)
 }
 
-internal fun studioContext(mode: String, pkg: String, cfg: Map<String,String>, f: Map<String,String>): StudioBase {
+internal fun studioContext(mode: String, pkg: String, cfg: Map<String,String>, f: Map<String,String>, gpuOnly: Boolean = false): StudioBase {
     val (context, fixed, tiers, gpu) = studioFacts(mode, cfg, f)
+    if (gpuOnly) {
+        check(pkg.isNotEmpty() || mode == "cap") { "请使用智能目标调节 GPU，CPU 学习曲线仅保留旧配置。" }
+        // v2 derives its writable axes from device.cpu. Keep app's original CPU values for the required CAS triple only.
+        val device = context.getJSONObject("device")
+        device.remove("cpu")
+        check(device.has("model") || device.has("soc")) { "未读到机型或芯片信息，请直接设置 GPU 上限。" }
+        val config = context.getJSONObject("config")
+        for (key in listOf("cpuBigPct", "cpuMid2Pct", "cpuMidPct", "cpuLittlePct", "bigMin", "fsmBounds")) config.remove(key)
+    }
     if (pkg.isEmpty() && mode == "smart") {
         val token = f["smart_token"].orEmpty()
         check(tokenFormat.matches(token) && f["smart_tuning_protocol"] == "2") { "守护尚未加载智能参数" }
@@ -201,7 +210,7 @@ internal fun studioContext(mode: String, pkg: String, cfg: Map<String,String>, f
     }
     val app = pkg.isNotEmpty()
     val limits = (if (app) appLimits else fixedLimits).filter { (k,v) ->
-        (app || k in fixed) && if (v.tiers == 0) gpu else tiers >= v.tiers
+        (app || k in fixed) && if (v.tiers == 0) gpu else !gpuOnly && tiers >= v.tiers
     }
     check(limits.isNotEmpty()) { "未读到可调的硬件上限" }
     if (!app) return StudioBase(mode, pkg, context, fixed, limits)

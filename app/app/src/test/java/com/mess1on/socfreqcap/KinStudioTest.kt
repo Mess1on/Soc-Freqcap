@@ -50,6 +50,15 @@ class KinStudioTest {
         "inherited_big" to "1", "inherited_gpu" to "1")
     private val steps = mapOf("little" to -1, "big" to 1, "gpu" to 0)
 
+    @Test fun systemCpuNeverAppearsInSmartChanges() {
+        val st = status + ("cpu_control" to "pending")
+        val b = kinInput(target, prepared, st)
+        assertEquals(setOf("gpu"), b.current.keys)
+        assertTrue(runCatching { b.command(steps) }.isFailure)
+        assertEquals(listOf("gpu=50:45"), b.command(mapOf("gpu" to -1)).drop(5))
+        assertFalse(kinHardware(prepared + ("gpu_tunable" to "0"), st).writeCapable)
+    }
+
     @Test fun fullTableAndFailClosedGates() {
         val hw = kinHardware(prepared, status)
         assertTrue(hw.writeCapable)

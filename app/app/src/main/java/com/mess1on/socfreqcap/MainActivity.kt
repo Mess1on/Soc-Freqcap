@@ -318,11 +318,11 @@ internal class MainActivity:Activity(){
                 showBusy(null);demo=false;appsState.loaded=false;installed=emptyList()
                 appsState.entries=emptyList();appsState.whitelist=emptyList();appsState.installed=emptyList();logs="";undo=null
                 r.fold(onSuccess={link=it.first;conf=it.second;status=it.third;connected=true;currentError="";prefs.edit().putBoolean("connect",true).apply()},onFailure={connected=false;link=ModuleBackend.Connection();conf=emptyMap();status=emptyMap();currentError=it.message?:"未连接"})
-                if(ready && status.running() && status.hasCompleteCoreSample())recordCores(status)
+                if(ready && status.running() && (systemCpu || status.hasCompleteCoreSample()))recordCores(status)
                 render()
                 if(ready)when(route){
                     "apps","sleep","white"->readBook()
-                    "home","monitor"->if(status.running() && !status.hasCompleteCoreSample())poll()
+                    "home","monitor"->if(status.running() && !systemCpu && !status.hasCompleteCoreSample())poll()
                     "logs"->readLogs()
                     "ai","quota"->queryGuestQuota()
                 }
@@ -400,7 +400,7 @@ internal class MainActivity:Activity(){
                     if(live || !st.running())recordCores(cs)
                     val bind=refreshReadings
                     if (bind!=null && old["soc"]==st["soc"] && old["disabled"]==st["disabled"] &&
-                        rows.sameShape(readings)) {
+                        old.systemCpu()==st.systemCpu() && rows.sameShape(readings)) {
                         bind();dock.changed()
                     } else if(modal==null)render()
                 },onFailure={currentError="读取失败，点击刷新重新连接";connected=false;status=emptyMap();conf=emptyMap();cores=emptyMap();historyHz.clear();render()})
@@ -419,6 +419,12 @@ internal class MainActivity:Activity(){
             val result=runCatching{
                 val before=fields(api("status"));check(before["disabled"]=="0"){"模块已停用，请刷新"}
                 val write=words[0];val changes=if(write=="conf_set_many")fields(words.drop(1).joinToString("\n")) else emptyMap()
+                if (before.systemCpu() || systemCpu) {
+                    check(write !in setOf("preset_apply","cat_set_many") && (write!="cat_set" || words.getOrNull(2)=="gpu")) { "控制能力已变化，请刷新" }
+                    if (write=="conf_set_many" || write=="conf_import_many") {
+                        check(words.drop(1).all { gpuConfigAllowed(it.substringBefore('='),it.substringAfter('=')) }) { "当前仅支持 GPU 和通用设置，请刷新" }
+                    }
+                }
                 if(changes.isNotEmpty()){
                     val current=fields(api("conf_sync"));check(current["STRATEGY"]==base["STRATEGY"]&&changes.keys.all{current[it]==base[it]}){"配置已变化，请刷新再试"}
                 }
@@ -432,7 +438,8 @@ internal class MainActivity:Activity(){
                 if(isDestroyed||isFinishing)return@runOnUiThread
                 showBusy(null)
                 result.fold(onSuccess={conf=it.first;status=it.second;currentError="";val keys=if(words[0]=="conf_set_many")words.drop(1).map{word->word.substringBefore('=')}.toMutableSet() else mutableSetOf()
-                    if(keys.any{k->k.startsWith("CPU_PCT_") || k=="GPU_PCT"}) keys.add("PERF_STRENGTH")
+                    if(systemCpu) keys.remove("FAS_OBSERVE")
+                    else if(keys.any{k->k.startsWith("CPU_PCT_") || k=="GPU_PCT"}) keys.add("PERF_STRENGTH")
                     undo=if(keys.isNotEmpty() && keys.all{k->!base[k].isNullOrBlank() && !conf[k].isNullOrBlank()}) base.filterKeys{k->k in keys} to conf.filterKeys{k->k in keys} else null
                     if(e==epoch)after?.invoke();toast("$label · 已提交");render();if(ready&&route in listOf("apps","white","sleep"))readBook()},onFailure={currentError=it.message?:"写入未确认";toast(currentError);connect()})
             }
@@ -486,7 +493,7 @@ internal class MainActivity:Activity(){
     }
     val verbs=setOf("status","conf_get","conf_sync","conf_export","conf_import_many","conf_set_many","about","cores",
         "games_list","games_suggest","modes_list","cat_get","app_scene_set","apps_list","builtin_white","labels","modes_set","modes_del",
-        "ds_get","ds_state","ds_set","ds_white_add","ds_white_del","ds_seed_builtin","fas_game","fas_games","cat_set_many",
+        "ds_get","ds_state","ds_set","ds_white_add","ds_white_del","ds_seed_builtin","fas_game","fas_games","cat_set","cat_set_many",
         "preset_get","preset_apply","ktune_info","log_export","logs","ovr_show","ovr_clear","reset_all","pause","resume","restart","safemode_off",
         "ai_context","ai_mode","ai_snapshot","ai_apply","ai_cap_apply","ai_app_apply",
         KinApi.CONTEXT,KinApi.PREPARE,KinApi.APPLY)

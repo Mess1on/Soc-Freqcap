@@ -4,7 +4,7 @@ from pathlib import Path
 import hashlib, os, sys, io, zipfile, stat, struct, json, subprocess, tempfile
 
 TOP='''module.prop service.sh post-fs-data.sh action.sh api.sh uninstall.sh customize.sh socfreq.conf app_modes.conf app_categories.conf games.txt vendors.txt LICENSE NOTICE.md META-INF/com/google/android/update-binary META-INF/com/google/android/updater-script tools/collect_crash.sh tools/safemode.sh tools/fix_metamodule.sh'''.split()
-VERSION='socfreqd 2.6 KTU Cap-only Rust'
+VERSION='socfreqd 2.6 R2 System CPU'
 APP='soc_freqcap.apk'
 BIN=['socfreqd','ktufps']
 
@@ -28,7 +28,9 @@ def check(items):
     assert all(b for b in items.values())
     assert all(b'\r' not in b for p,b in items.items() if p.endswith(('.sh','.prop','update-binary')))
     prop=dict(s.split('=',1) for s in items['module.prop'].decode().splitlines() if s)
-    assert prop['id']=='soc_freqcap' and prop['versionCode'] in ('26016','2601217','2601218') and prop['version'] in ('V2.6 KTU Cap-only Rust','V2.6beta','V2.6 R2 System CPU')
+    assert prop['id']=='soc_freqcap' and (prop['versionCode'],prop['version'])==('2601218','V2.6 R2 System CPU')
+    assert all(v in items['socfreqd'] for v in (b'cpu_system=1',b'cpu_control=',b'min_control=system',b'cpu_min_khz_',b'cpu_max_khz_',b'cpu_cur_khz_'))
+    assert b'cpu_control' in items['api.sh'] and b'min_control' in items['api.sh']
     assert items['META-INF/com/google/android/updater-script'].strip()==b'#MAGISK'
     for p in BIN:elf(items[p])
     assert b'cap_only=1' in items['socfreqd'] and b'sched_high_perf_cluster_freq_cap' in items['socfreqd']
@@ -63,7 +65,7 @@ def stage():
     Path('out/payload.json').write_text(json.dumps({k:digest(v) for k,v in items.items()},indent=2))
     print('STAGE',len(items),len(body),digest(body))
 
-def seal(payload,apk,sdk,dest):
+def seal(payload,apk,sdk,dest,*,compact_mode=False):
     sys.path.insert(0,str(Path(__file__).resolve().parent.parent/'signing'))
     from verify import verify
     verify(apk,sdk,'26016','2.6.11')
@@ -80,9 +82,21 @@ def seal(payload,apk,sdk,dest):
         assert z.read(APP)==apk.read_bytes() and not z.testzip()
         for line in z.read('payload.sha256').decode('ascii').splitlines():
             sha,path=line.split('  ');assert digest(z.read(path))==sha
+    if compact_mode:
+        # Only compact the verified APK/payload from this invocation. The
+        # standalone historical 26016 converter retains its own hard pins.
+        from compact import compact, PIN, manifest
+        pins={p:digest(items[p]) for p in PIN}
+        slim=compact(items,pins)
+        assert all(slim[p]==items[p] for p in pins) and manifest(slim)==slim['payload.sha256']
+        zip_bytes=archive(slim)
+        assert archive(compact(items,pins))==zip_bytes
+        items=slim
     dest.write_bytes(zip_bytes)
     print('BUNDLE',len(items),len(zip_bytes),digest(zip_bytes))
 
 if __name__=='__main__':
     if sys.argv[1:] == ['stage']:stage()
-    else:seal(*(Path(a) for a in sys.argv[1:]))
+    else:
+        mode_flag=sys.argv[1:2]==['--compact']
+        seal(*(Path(a) for a in sys.argv[2 if mode_flag else 1:]),compact_mode=mode_flag)

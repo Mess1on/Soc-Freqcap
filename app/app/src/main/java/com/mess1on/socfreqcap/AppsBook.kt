@@ -301,10 +301,11 @@ private fun MainActivity.drawAppsBook() {
         toggle(this, "画像自动匹配", "未显式设置的应用按系统识别归类", bookConfig("APP_PROFILE") == "1", bookWriteEnabled()) {
             commitBookConfig("APP_PROFILE", if (it) "1" else "0")
         }
-        toggle(this, "相机保持", "相机前台时按独立上限运行", bookConfig("CAMERA_HOLD") == "1", bookWriteEnabled()) {
+        if (systemCpu) row(this, "游戏与满血应用", "GPU 交还系统，CPU 始终只读。旧相机 CPU 上限不生效。", icon = "game")
+        else toggle(this, "相机保持", "相机前台时按独立上限运行", bookConfig("CAMERA_HOLD") == "1", bookWriteEnabled()) {
             commitBookConfig("CAMERA_HOLD", if (it) "1" else "0")
         }
-        slider(
+        if (!systemCpu) slider(
             this, "独立相机上限", "仅影响相机保持，不用于扫码保护",
             bookConfig("CAMERA_HOLD_PCT").toIntOrNull()?.coerceIn(40, 100) ?: 85,
             40..100, 1, "%", bookWriteEnabled()

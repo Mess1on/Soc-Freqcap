@@ -58,8 +58,8 @@ private val categoryKeys = listOf("cpu_little", "cpu_big", "gpu")
 private val MainActivity.categoryBasis get() = "${conf["STRATEGY"]}:${conf["PERF_STRENGTH"]}"
 private fun MainActivity.supportedCategories(): Map<String, String> =
     if (status["kin_protocol"] == "3") legacyCategories + extendedCategories else legacyCategories
-private fun Fields.categoryValues(id: String): Fields? {
-    val values = categoryKeys.associateWith { key ->
+private fun Fields.categoryValues(id: String, gpuOnly: Boolean): Fields? {
+    val values = (if (gpuOnly) listOf("gpu") else categoryKeys).associateWith { key ->
         val v = get("${id}_$key") ?: if (key != "gpu") get("${id}_cpu") else null
         v?.takeIf { it.matches(Regex("[0-9]{1,3}")) }?.toIntOrNull()?.takeIf { it in 0..100 }?.toString() ?: return null
     }
@@ -99,10 +99,10 @@ internal fun MainActivity.categoryPage() {
     }
     if (caps == null) return
     if (!edit) {
-        section("应用分类", "小核 / 超大核 / GPU")
+        section("应用分类", if (systemCpu) "GPU 上限" else "小核 / 超大核 / GPU")
         card {
             allowed.forEach { (cat, name) ->
-                val values = caps.categoryValues(cat)
+                val values = caps.categoryValues(cat, systemCpu)
                 val line = values?.values?.joinToString(" / ") { if (it == "0") "不限" else "$it%" }
                 row(this, name, line ?: "未读到完整上限，请刷新", data.hint("cat:$cat"), "app", enabled = values != null) {
                     go("cfg_category", "${name}分类", cat)
@@ -112,20 +112,23 @@ internal fun MainActivity.categoryPage() {
         }
         return
     }
-    val source = caps.categoryValues(id) ?: return note("上限缺失，返回并刷新分类。")
+    val source = caps.categoryValues(id, systemCpu) ?: return note("上限缺失，返回并刷新分类。")
     val f = PolicyForm(this, true, "cat:$id", source)
     section("分类上限", "0 表示不限")
     card {
-        f.bar(this, "cpu_little", "小核", 0..100, 0, "%")
-        f.bar(this, "cpu_big", "超大核", 0..100, 0, "%")
+        if (!systemCpu) {
+            f.bar(this, "cpu_little", "小核", 0..100, 0, "%")
+            f.bar(this, "cpu_big", "超大核", 0..100, 0, "%")
+        }
         f.bar(this, "gpu", "GPU", 0..100, 0, "%")
     }
-    note("分类向下选档。保存会一并设置这三个上限，不改中间簇和应用名单。")
-    val target = categoryKeys.associateWith { f.value(it) }
+    note(if(systemCpu) "只保存此分类的 GPU 上限，不修改旧 CPU 配置。" else "分类向下选档。保存会一并设置这三个上限，不改中间簇和应用名单。")
+    val target = source.keys.associateWith { f.value(it) }
     f.finish(custom = {
         if (data.category === caps && data.categoryBasis == categoryBasis && f.canEdit) {
             data.category = null
-            mutate("保存分类", "cat_set_many", id, *target.values.toTypedArray()) { readCategories(id, target) }
+            if(systemCpu) mutate("保存分类", "cat_set", id, "gpu", target.getValue("gpu")) { readCategories(id, target) }
+            else mutate("保存分类", "cat_set_many", id, *target.values.toTypedArray()) { readCategories(id, target) }
         }
     })
 }

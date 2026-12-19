@@ -33,20 +33,36 @@ internal fun Fields.hasCompleteCoreSample():Boolean {
 }
 internal inline fun Fields.liveCores(legacy:()->Fields):Fields = when {
     !running() -> emptyMap()
-    hasCompleteCoreSample() -> this
+    systemCpu() || hasCompleteCoreSample() -> this
     else -> legacy()
+}
+/** R1 also advertises cap_only. A pending R2 handback never authorizes CPU writes. */
+internal fun Fields.systemCpu() = get("cpu_system") == "1" || get("cpu_control") == "system" || get("cpu_control") == "pending"
+/** Manual config surface for R2, including the text importer. Other saved keys stay untouched. */
+private val gpuSettings = setOf(
+    "STRATEGY", "GPU_PCT", "SCREEN_POLICY", "APP_PROFILE", "FAS_ENABLED", "FAS_OBSERVE",
+    "FSM_GPU_DEEP", "FSM_GPU_LIGHT", "FSM_GPU_MOD", "FSM_GPU_HEAVY", "FSM_GPU_SUSTAIN", "FSM_GPU_GAME",
+    "FSM_TEMP_IN", "FSM_TEMP_OUT", "AUTO_BATT", "BATT_LOW", "BATT_CRIT", "BATT_LOW_CUT", "BATT_CRIT_CUT",
+    "QUIET_NIGHT", "QUIET_NIGHT_S", "QUIET_NIGHT_START", "QUIET_NIGHT_END", "LOG_VERBOSE", "FG_ACC", "PROBE_CADENCE"
+)
+internal fun gpuConfigAllowed(k:String, v:String) = k in gpuSettings && (k!="FAS_OBSERVE" || v=="1")
+internal fun Fields.cpuSummary(): String = when {
+    !running() || !systemCpu() -> "未确认"
+    get("cpu_control") == "pending" || get("min_control") == "pending" -> "交权待确认"
+    get("cpu_control") == "system" && get("min_control") == "system" -> "系统接管"
+    else -> "未确认"
 }
 internal fun Fields.waltSummary(): String = when {
     !running() || get("cap_only") != "1" -> "未确认"
-    get("cpu_control") == "system" && get("min_control") == "system" -> "系统接管"
     get("walt_cap_pending") == "1" -> "等待恢复"
+    systemCpu() -> if (get("walt_cap_pending") == "0" && get("walt_cap_active") == "0") "系统接管" else "未确认"
     get("walt_cap_pending") != "0" || number("walt_cap_active") !in 0L..4L -> "未确认"
     number("walt_cap_active") == 0L -> "未同步"
     get("state") != "normal" || get("screen") != "on" -> "待复核"
     else -> "已同步 ${number("walt_cap_active")} 簇"
 }
 internal fun Fields.inFas():Boolean {
-    if (!running() || get("state")!="game" || get("reason")!="game" || get("screen")!="on" || get("strat")!="0" ||
+    if (systemCpu() || !running() || get("state")!="game" || get("reason")!="game" || get("screen")!="on" || get("strat")!="0" ||
         get("fas_api")!="2" || get("fas_mode")!="1" || get("fas_effective")!="1" || get("fas_pending")!="0" ||
         get("fas_exclusive")!="1" || get("handoff_pending")!="0" || get("fas_state") !in listOf("hold","trial") ||
         number("fas_fps") !in 24L..240L) return false
@@ -63,16 +79,22 @@ internal fun Fields.summary():String = when {
     get("paused")=="1" -> if(get("alive")=="1") "正在停止" else "已暂停"
     get("alive")=="0" -> "守护未运行"
     !running() -> "状态未知"
-    get("fas_pending")=="1" || get("fas_state")=="pending" -> "FAS 等待恢复"
+    !systemCpu() && (get("fas_pending")=="1" || get("fas_state")=="pending") -> "FAS 等待恢复"
     inFas() -> "FAS 调频中"
     get("handoff_pending")=="1" -> "正在交还系统"
+    get("state")=="normal" && systemCpu() -> when {
+        get("screen")=="deep" -> "深睡 · CPU 只读"
+        get("screen")=="off" -> "熄屏 · CPU 只读"
+        get("strat")=="1" -> "GPU 智能策略"
+        else -> "GPU 固定策略"
+    }
     get("state")=="normal" -> when {
         get("screen")=="deep" -> "深睡封顶中"
         get("screen")=="off" -> "熄屏封顶中"
         get("strat")=="1" -> "智能调度中"
         else -> "常态限频中"
     }
-    get("state")=="game" && (get("fas_effective")=="1" || values.any{it.contains(",fas,")}) -> "FAS 待复核"
+    !systemCpu() && get("state")=="game" && (get("fas_effective")=="1" || values.any{it.contains(",fas,")}) -> "FAS 待复核"
     get("state") in listOf("game","full") && get("handoff_pending")!="0" -> "交权待确认"
     get("state") in listOf("game","full") -> when(get("reason")) {
         "game" -> "游戏 · 系统调度"
@@ -90,16 +112,24 @@ internal data class Domain(
     val targetKHz:Long = 0L,
     val actualKnown:Boolean = true,
     val result:String = "",
-    val competitor:Boolean = false
+    val competitor:Boolean = false,
+    val minKHz:Long = -1L,
+    val curKHz:Long = -1L
 ) {
+    // khz is the node's Max readback, not its hardware peak or instantaneous clock.
+    val cpuMHz get() = listOf(khz,minKHz,curKHz).map { formatFrequencyMHz(it,FrequencyKind.CPU) }
     val pct get()= if(khz<=0 || maxKHz<=0) 0f else (khz.toFloat()/maxKHz).coerceIn(0f,1f)
     val amount get()= if(khz<=0) "—" else String.format(Locale.ROOT,"%.0f",khz/1000.0)
 }
 internal fun Fields.domains():List<Domain> {
     val names=mapOf("BIG" to "超大核", "MID2" to "次大核", "MID" to "中核", "LITTLE" to "小核")
+    val system=systemCpu()
     val cpu=keys.filter{it.numbered("cpu_")}.map { k ->
         val i=k.drop(4); val n=get("cpukey_$i")?.removePrefix("CPU_PCT_")
-        Domain(names[n] ?: "CPU $i",number("cpucur_$i"),number(k),"policy$i")
+        val name=names[n] ?: "CPU $i"
+        if(system) Domain(name,number("cpu_max_khz_$i"),number(k),"policy$i",
+            actualKnown=number("cpu_max_khz_$i")>0, minKHz=number("cpu_min_khz_$i"), curKHz=number("cpu_cur_khz_$i"))
+        else Domain(name,number("cpucur_$i"),number(k),"policy$i")
     }.sortedByDescending{it.maxKHz}
     val readback = gpuReadback()
     val gpu=readback.actualHz
@@ -115,7 +145,8 @@ internal fun Fields.domains():List<Domain> {
 }
 internal fun Fields.peak():String {
     var top=0L
-    for((k,v) in this) if(k.numbered("corehz_")) v.toLongOrNull()?.let { if(it>top)top=it }
+    val key=if(systemCpu()) "cpu_cur_khz_" else "corehz_"
+    for((k,v) in this) if(k.numbered(key)) v.toLongOrNull()?.let { if(it>top)top=it }
     return if(top>0) String.format(Locale.ROOT,"%.2f",top/1e6) else "—"
 }
 
