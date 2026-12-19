@@ -27,6 +27,72 @@ fas_target=3600000
 fas_actual=3600000
 cpu_cap0=0,3600000,3600000,3600000,fas,0,4396800
 cpucur_6=3600000""")
+    private val system=fields("""alive=1
+cap_only=1
+cpu_system=1
+cpu_control=system
+min_control=system
+walt_cap_active=0
+walt_cap_pending=0
+screen=on
+state=normal
+handoff_pending=0
+cpu_0=3628800
+cpukey_0=CPU_PCT_LITTLE
+cpucur_0=2400000
+cpu_max_khz_0=2400000
+cpu_min_khz_0=384000
+cpu_cur_khz_0=1324800
+cpu_6=4608000
+cpukey_6=CPU_PCT_BIG
+cpucur_6=4200000
+cpu_max_khz_6=4200000
+cpu_min_khz_6=768000
+cpu_cur_khz_6=2112000
+gpu_max=1200000000
+gpufreq=1200000000 420000000
+gpu_cap=420000000,420000000,420000000,1,0
+gpu_result=matched""")
+    @Test fun systemReadsMaxMinCurPerRealPolicy(){
+        val d=system.domains()
+        assertEquals(listOf("policy6","policy0","GPU"),d.map{it.source})
+        assertEquals(listOf("4200","768","2112"),d[0].cpuMHz)
+        assertEquals(listOf("2400","384","1324.8"),d[1].cpuMHz)
+        assertEquals(0L,d[0].targetKHz)
+        assertEquals("2.11",system.liveCores { error("no legacy probe") }.peak())
+        assertEquals("—",(system-"cpu_cur_khz_0"-"cpu_cur_khz_6").peak())
+        assertEquals("系统接管",system.cpuSummary());assertEquals("系统接管",system.waltSummary())
+        assertEquals(listOf("GPU_PCT"),system.frequencyDomains().map{it.configKey})
+    }
+    @Test fun systemNeverInventsMissingReadback(){
+        val empty=(system-"cpu_max_khz_6")+mapOf("cpu_min_khz_6" to "0","cpu_cur_khz_6" to "-1")
+        assertEquals(listOf("—","—","—"),empty.domains().first().cpuMHz)
+        assertEquals("—",empty.domains().first().amount)
+        assertTrue(system.domains().sameShape(empty.domains()))
+        assertEquals("未确认",(system+("walt_cap_active" to "-1")).waltSummary())
+    }
+    @Test fun pendingCpuDoesNotBlockGpuOrGrantCpuEditing(){
+        val p=(system-"cpu_system")+mapOf("cpu_control" to "pending","min_control" to "pending","walt_cap_pending" to "1","walt_cap_active" to "-1")
+        assertTrue(p.systemCpu());assertEquals("交权待确认",p.cpuSummary());assertEquals("等待恢复",p.waltSummary())
+        assertEquals(listOf("GPU_PCT"),p.frequencyDomains().map{it.configKey})
+        assertEquals("420",p.domains().last().amount);assertTrue(p.gpuReadback().confirmed)
+        assertEquals("正在交还系统",(p+("handoff_pending" to "1")).summary())
+        for(t in listOf(p+("handoff_pending" to "1"),p+("state" to "full"),p+("state" to "game"))){
+            assertFalse(t.gpuReadback().confirmed);assertEquals("—",t.domains().last().amount)
+            assertEquals("2112",t.domains().first().cpuMHz.last())
+        }
+    }
+    @Test fun stoppedExportStillBlocksCpuWithoutClaimingHandback(){
+        val p=(system-"cpu_control"-"min_control"-"cap_only")+mapOf("alive" to "0","paused" to "1")
+        assertTrue(p.systemCpu());assertEquals("未确认",p.cpuSummary());assertEquals("未确认",p.waltSummary())
+        assertEquals(listOf("GPU_PCT"),p.frequencyDomains().map{it.configKey})
+        assertFalse((p-"cpu_system"+("cap_only" to "1")).systemCpu())
+        assertFalse((valid+("cpu_system" to "1")).inFas())
+    }
+    @Test fun gpuConfigRejectsOldCpuAndAuxiliaryKeys(){
+        for(k in listOf("CPU_PCT_BIG","FSM_CPU_MOD_BIG","CPU_MIN_LOCK","LIMITER","THREAD_ALLOC","KERNEL_TUNE","PERF_STRENGTH","CAMERA_HOLD_PCT"))assertFalse(k,gpuConfigAllowed(k,"1"))
+        for(k in listOf("GPU_PCT","FSM_GPU_MOD","AUTO_BATT","QUIET_NIGHT","SCREEN_POLICY"))assertTrue(k,gpuConfigAllowed(k,"1"))
+    }
     @Test fun waltOnlyReportsConfirmedNormalSlots() {
         val s=valid + mapOf("state" to "normal", "cap_only" to "1", "walt_cap_pending" to "0", "walt_cap_active" to "2")
         assertEquals("已同步 2 簇",s.waltSummary())

@@ -18,21 +18,21 @@ internal fun MainActivity.smartPage() {
         row(this, "智能目标", "状态、应用分类与性能画像", icon = "spark", enabled = !busy) { go("ai_kin", "智能目标") }
     }
     kinHardwareCard()
-    section("六态上限", if (bounds) "CPU 频阶包络" else "按百分比")
+    section("六态上限", if (systemCpu) "仅 GPU" else if (bounds) "CPU 频阶包络" else "按百分比")
     card {
         stages.entries.forEachIndexed { index, (id, name) ->
             fun percent(k: String) = conf[k]?.toIntOrNull()?.takeIf { it in 0..100 }?.let { "$it%" } ?: "内置"
             val cpu = if (bounds && !override) "CPU 自动" else "CPU ${percent("FSM_CPU_${id}_BIG")} / ${percent("FSM_CPU_${id}_OTHER")}"
             val gpu = percent("FSM_GPU_$id").let { if (it == "0%") "内置" else it }
             val tag = data.hint("state:$id").ifEmpty { if (index == current) "当前" else "" }
-            row(this, name, "$cpu · GPU $gpu", tag, tint = if (index == current) accent else ink) {
+            row(this, name, if (systemCpu) "GPU $gpu" else "$cpu · GPU $gpu", tag, tint = if (index == current) accent else ink) {
                 go("cfg_state", name, id)
             }
         }
     }
     section("智能设置")
     card {
-        row(this, "曲线与学习", "省电偏向、学习速度", data.hint("cfg_learn"), "spark") { go("cfg_learn", "曲线与学习") }
+        if (!systemCpu) row(this, "曲线与学习", "省电偏向、学习速度", data.hint("cfg_learn"), "spark") { go("cfg_learn", "曲线与学习") }
         row(this, "智能温控", "压频与恢复温度", data.hint("cfg_temp"), "temp") { go("cfg_temp", "温度与负载") }
         row(this, "分类上限", icon = "app") { go("categories", "分类上限") }
         row(this, "智能监控", icon = "chart") { go("monitor", "智能监控") }
@@ -51,10 +51,16 @@ internal fun MainActivity.statePage() {
     val gpu = "FSM_GPU_$id"
     val target = kinTargets.firstOrNull { it.suffix == id }
     if (target != null) card {
-        row(this, "调节${target.name}", "按真实频点核对 CPU 和 GPU 上限，预览后提交", icon = "spark", enabled = !busy && !f.pending) {
+        row(this, "调节${target.name}", if(systemCpu) "仅调整 GPU 上限，预览后提交" else "按真实频点核对 CPU 和 GPU 上限，预览后提交", icon = "spark", enabled = !busy && !f.pending) {
             go("ai_kin", "智能目标", target.key)
         }
         if (f.pending) bodyText(this, "请先保存或撤销本页更改。")
+    }
+    if (systemCpu) {
+        section("图形", "CPU 只读")
+        card { f.bar(this, gpu, "GPU 上限", 0..100, 0, "%", "0 跟随内置档") }
+        f.finish()
+        return
     }
     val override=bounds && status["kin_protocol"]=="3" && id!="GAME"
     section("CPU 上限", if(override)"0 跟随曲线" else if (bounds) "曲线控制" else "百分比档")

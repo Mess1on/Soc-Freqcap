@@ -7,7 +7,7 @@ internal val intentNames=listOf("日常均衡","省电优先","流畅优先","�
 internal val intentKinds=listOf("balanced","battery","smooth","battery")
 internal fun StudioState.prompt():String {
     if(goal.isNotBlank())return goal
-    val target=when{pkg.isNotBlank()->"只调整这个应用的额外上限。";strategy=="smart"->"只调整学习和省电偏向。";else->"只调整可用 CPU 簇与 GPU 的上限。"}
+    val target=when{gpuOnly->if(pkg.isNotBlank())"只调整这个应用的 GPU 额外上限。" else "只调整 GPU 上限。";pkg.isNotBlank()->"只调整这个应用的额外上限。";strategy=="smart"->"只调整学习和省电偏向。";else->"只调整可用 CPU 簇与 GPU 的上限。"}
     return target+listOf("兼顾轻载续航、启动和滑动响应，不因一次空闲就加大限制。","阅读和聊天时间长，希望温和省电，保留扫码与输入余量。","优先保证滑动和启动流畅，避免过度限频，也不全局拉满。","结合持续负载和温度减少发热，不干预系统热管理。")[preset.coerceIn(0,3)]
 }
 internal fun MainActivity.studioPrompts(s:StudioState){

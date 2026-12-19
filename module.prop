@@ -1,7 +1,7 @@
 id=soc_freqcap
 name=Soc智能限频
-version=V2.6beta
-versionCode=2601217
+version=V2.6 R2 System CPU
+versionCode=2601218
 author=梦笙Mess1on & Ktwo
-description=Rust 重做：只压 CPU/GPU 频率，游戏/满血交还系统，不修改权限或调速器。
+description=CPU Max/Min/WALT 交给系统；仅保留 GPU 限频，不修改权限或调速器。
 updateJson=https://gh-proxy.com/https://raw.githubusercontent.com/Mess1on/Soc-Freqcap/main/update.json

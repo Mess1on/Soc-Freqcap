@@ -34,15 +34,16 @@ internal fun MainActivity.drawMonitor(){
         note("两种状态各需至少 10 分钟有效放电。网络和后台负载不同，差值不代表模块净节电量。")
         section("调控记录")
         card {for((key,title) in listOf("trials" to "按簇试降","releases" to "提前撤回","sleep_caps" to "深睡降频","gpu_yields" to "GPU Boost 让位")){
-            row(this,title,value=if(live)s.unitValue("stat_$key"," 次") else "—")
+            if(!systemCpu || key=="gpu_yields")row(this,title,value=if(live)s.unitValue("stat_$key"," 次") else "—")
         }}
         return
     }
     if(route=="readback"){
-        section("频率上限",s.summary())
-        val rows=s.filterKeys{it.matches(Regex("cpu_cap[0-9]+"))}.toSortedMap()
+        if(systemCpu)systemCpuCard()
+        section(if(systemCpu)"GPU 上限" else "频率上限",s.summary())
+        val rows=s.filterKeys{!systemCpu && it.matches(Regex("cpu_cap[0-9]+"))}.toSortedMap()
         val sources=mapOf("base" to "策略","app" to "应用","sleep" to "深睡","category" to "分类","aux" to "辅助调速","handback" to "交权核对","fas" to if(s.inFas())"FAS 调频中" else "FAS 待复核")
-        if(!s.running() || rows.isEmpty())note("当前没有有效的守护读回。")
+        if(!systemCpu && (!s.running() || rows.isEmpty()))note("当前没有有效的 CPU 上限读回。")
         else {
             for((_,raw) in rows){
                 val v=raw.split(',');if(v.size<6)continue
@@ -55,23 +56,24 @@ internal fun MainActivity.drawMonitor(){
                     if(v[5]!="0")bodyText(this,if(v[5]=="2")"系统上限更低，等待复核" else "未确认恢复或写入",13,danger)
                 }
             }
-            val gpu=s["gpu_cap"]?.split(',').orEmpty()
-            if(gpu.size>=5&&s["state"]=="normal"&&s["handoff_pending"]!="1"){
-                fun mhz(i:Int)=gpu[i].toLongOrNull()?.takeIf{it>0}?.let{String.format(Locale.ROOT,"%.1f MHz",it/1e6)}?:"—"
-                card{
-                    val read=s.gpuReadback()
-                    row(this,"GPU",gpuResultLabel(read.result),mhz(2),"gpu")
-                    if(read.mismatch)bodyText(this,"目标与实际读回不同，不能视为已按指定频率生效。",13,danger)
-                    if(read.competitor)bodyText(this,"检测到 powerd_freqcap 正在运行，请检查是否同时接管 GPU。",13,muted)
-                    row(this,"请求 → 目标",value=mhz(0)+" → "+mhz(1))
-                }
-            }
         }
-        if (capOnly) card {
+        val read=s.gpuReadback()
+        val liveGpu=s.running() && s["state"]=="normal" && s["handoff_pending"]!="1"
+        if(systemCpu || (liveGpu && s["gpu_cap"]?.contains(',')==true))card {
+            fun mhz(value:Long?)=value?.let{formatFrequencyMHz(it,FrequencyKind.GPU)+" MHz"}?:"—"
+            row(this,"GPU",if(liveGpu)gpuResultLabel(read.result) else s.summary(),if(liveGpu)mhz(read.actualHz) else "—","gpu")
+            if(liveGpu){
+                if(read.mismatch)bodyText(this,"目标与实际读回不同，不能视为已按指定频率生效。",13,danger)
+                row(this,"请求 → 目标",value=mhz(read.requestedHz)+" → "+mhz(read.targetHz))
+            }
+            if(read.competitor)bodyText(this,"检测到 powerd_freqcap 正在运行，请检查是否同时接管 GPU。",13,muted)
+            if(systemCpu)row(this,"设置 GPU 上限","游戏与满血应用交还系统",icon="sliders"){go("cfg_freq",frequencyTitle)}
+        }
+        if (capOnly && !systemCpu) card {
             row(this, "WALT CAP", "不切换调速器，不改变节点权限", s.waltSummary(), "cpu")
             row(this, "游戏与满血应用", value = "交还系统", icon = "game")
         }
-        note("上限不是实时频率。温控和系统策略都可能影响读回。")
+        note(if(systemCpu)"Max 和 Min 是系统上下限，Cur 是当前频率。GPU 显示上限读回，不是瞬时频率。" else "上限不是实时频率。温控和系统策略都可能影响读回。")
         button("查看状态原文",connected||demo,true){showText("模块状态",status.entries.joinToString("\n"){"${it.key}=${it.value}"})}
         return
     }
@@ -79,7 +81,8 @@ internal fun MainActivity.drawMonitor(){
     val names=listOf("空闲","低负载","中负载","重负载","持续高负载","高 GPU 负载")
     section("调度状态",s.summary())
     card{
-        row(this,"实时最高频率",value=if(s.running()&&corePeak!="—")corePeak+" GHz" else "—",icon="gauge")
+        val peak=if(systemCpu)s.peak() else if(s.running())corePeak else "—"
+        row(this,"实时最高频率",value=if(peak!="—")peak+" GHz" else "—",icon="gauge")
         row(this,"前台应用",s["fg"]?.takeUnless{it=="-"}?:"暂无识别结果",icon="app")
         row(this,"六态判定",value=if(live)names.getOrNull(s.number("fsm").toInt())?:"待确认" else "未生效",icon="layers")
         row(this,"上限明细",icon="sliders"){go("readback","上限明细")}
@@ -92,7 +95,7 @@ internal fun MainActivity.drawMonitor(){
     }
     section("游戏与帧率")
     card {
-        row(this,"FAS",value=if(capOnly) (if(s["fas_mode"]=="1") "仅观察" else "已关闭") else if(s.inFas())"调频中" else if(s["fas_pending"]=="1")"待恢复" else "未确认接管",icon="game"){go("fas","FAS 帧感调频")}
+        row(this,"FAS",value=if(capOnly) (if(s["fas_mode"]=="1") "仅观察" else "已关闭") else if(s.inFas())"调频中" else if(s["fas_pending"]=="1")"待恢复" else "未确认接管",icon="game"){go("fas",if(capOnly)"FAS 帧率观察" else "FAS 帧感调频")}
         row(this,"帧提交采样",icon="pulse"){go("fps","帧提交采样")}
     }
 }

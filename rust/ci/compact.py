@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """Make a compact edition of the signed 26016 release, without rebuilding the APK or ELF.
-Usage: python3 rust/ci/compact.py FULL.zip COMPACT.zip
+Legacy: python3 rust/ci/compact.py FULL.zip COMPACT.zip
+R2: python3 rust/ci/bundle.py --compact payload.bin signed.apk SDK_BUILD_TOOLS COMPACT.zip
 The input, original resources, flags and package identities are verified before export.
 """
 from pathlib import Path
@@ -155,10 +156,11 @@ esac
     return s
 
 
-def compact(original):
+def compact(original, pins=PIN):
     data=dict(original)
     checked(len(data)==65 and manifest(data)==data['payload.sha256'],'base manifest')
-    for p,d in PIN.items():checked(sha(data[p])==d,p)
+    checked(set(pins)==set(PIN),'identity set')
+    for p,d in pins.items():checked(sha(data[p])==d,p)
     names=sorted(n for n in data if n.startswith('adapt/') and n.endswith('.conf'))
     checked(len(names)==30 and all(re.fullmatch('adapt/[a-zA-Z_0-9]+[.]conf',n) for n in names),'profiles')
     segments=[]

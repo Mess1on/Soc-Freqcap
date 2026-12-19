@@ -5,7 +5,7 @@ import android.os.SystemClock
 import java.util.WeakHashMap
 
 // Only UI data, never a View, callback or Activity. Nothing from a sample is persisted.
-internal class StudioState(val root: String?, val linked: Boolean, val strategy: String?) {
+internal class StudioState(val root: String?, val linked: Boolean, val strategy: String?, val gpuOnly: Boolean = false) {
     val kin = KinSession()
     var aiEntry: Any? = null
     var fpsEntry: Any? = null
@@ -37,8 +37,8 @@ internal class StudioState(val root: String?, val linked: Boolean, val strategy:
 private val studios = WeakHashMap<MainActivity, StudioState>()
 internal val MainActivity.studio: StudioState get() {
     val old = studios[this]
-    if (old != null && old.root == rootDir && old.linked == ready && old.strategy == conf["STRATEGY"]) return old
-    return StudioState(rootDir, ready, conf["STRATEGY"]).also { studios[this] = it }
+    if (old != null && old.root == rootDir && old.linked == ready && old.strategy == conf["STRATEGY"] && old.gpuOnly == systemCpu) return old
+    return StudioState(rootDir, ready, conf["STRATEGY"], systemCpu).also { studios[this] = it }
 }
 internal val MainActivity.studioReady get() = ready && !demo && !busy
 internal fun MainActivity.studioName(pkg: String) = installed.firstOrNull { it.first == pkg }?.second
@@ -86,8 +86,9 @@ private fun MainActivity.studioHome(s: StudioState) {
     val base = s.current
     val app = s.pkg.isNotEmpty()
     val mode = base?.title ?: when (conf["STRATEGY"]) { "smart" -> "智能调度"; "cap" -> "固定限频"; else -> "未确认模式" }
+    if (systemCpu) note("仅调节 GPU。旧 CPU 与学习参数保留但不用于限频；游戏和满血应用交还系统。")
     if (!app) card {
-        row(this, "智能目标", if (pSmart) "按负载状态或应用分类调节 CPU / GPU" else "状态与分类需智能模式，固定上限请用下方整机调节",
+        row(this, "智能目标", if (systemCpu) "智能模式按负载状态或分类调节 GPU" else if (pSmart) "按负载状态或应用分类调节 CPU / GPU" else "状态与分类需智能模式，固定上限请用下方整机调节",
             icon = "layers", enabled = !busy) { go("ai_kin", "智能目标") }
         row(this, "性能画像", "八组独立预设 · 真实频点与 AI 方向建议", icon="sliders", enabled=!busy) { go("ai_profiles", "性能画像") }
     }
@@ -96,7 +97,16 @@ private fun MainActivity.studioHome(s: StudioState) {
         row(this, if (app) studioName(s.pkg) else "整台设备", if (app) s.pkg else "也可只调节一个应用", icon = if (app) "app" else "cpu", enabled = !busy) {
             s.filter = ""; s.shown = 24; go("ai_pick", "调节范围", "ai")
         }
-        row(this, if (base == null) "读取当前配置" else "重新读取配置", "只在本机核对守护和可调参数", icon = "refresh", enabled = studioReady, tint = accent) { studioRead(s) }
+        if (!systemCpu || app || !pSmart) row(this, if (base == null) "读取当前配置" else "重新读取配置", "只在本机核对守护和可调参数", icon = "refresh", enabled = studioReady, tint = accent) { studioRead(s) }
+    }
+    if (systemCpu && !app && pSmart) {
+        note("整机调节请使用上方智能目标或性能画像；也可选择单个应用。")
+        card {
+            row(this, "GPU 上限", icon="gpu") { go("cfg_freq", frequencyTitle) }
+            row(this, "AI 调节额度", value=guestUsage.text(), icon="chart") { go("quota", "AI 调节额度") }
+            row(this, "帧提交采样", icon="pulse") { go("fps", "帧提交采样") }
+        }
+        return
     }
     if (s.message.isNotBlank()) note(s.message)
     if (s.draft != null) button("查看参数预览", !busy) { go("ai_preview", "参数预览") }

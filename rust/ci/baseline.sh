@@ -14,7 +14,7 @@ $ra app replay --help >>out/cli.txt
 $ra obligations src --json >out/obligations.json
 head -c 2000 out/plan.md
 mkdir -p build
-cc -D_GNU_SOURCE '-DSF_VERSION="2.6 KTU Cap-only Rust"' -include limits.h -O2 -ffp-contract=off -Itools/include src/{socfreqd,adapt,icon,appinfo}.c tools/props_fallback.c -o build/ref -lz -lm
+cc -D_GNU_SOURCE '-DSF_VERSION="2.6 R2 System CPU"' -include limits.h -O2 -ffp-contract=off -Itools/include src/{socfreqd,adapt,icon,appinfo}.c tools/props_fallback.c -o build/ref -lz -lm
 for arg in version ai-context-version ai-active-mode status; do
   rc=0; timeout 5 build/ref "$arg" >out/"$arg.txt" || rc=$?
   echo "$arg: $rc $(head -c 120 out/"$arg.txt")"

@@ -242,7 +242,7 @@ private fun cpuTitle(key: String): String = when (key) {
 
 /** Build only from cpukey_<number>; no synthetic MID or guessed cluster. */
 internal fun Fields.frequencyDomains(): List<FrequencyDomain> {
-    val cpu = keys.filter { it.numbered("cpukey_") }
+    val cpu = if (systemCpu()) emptyList() else keys.filter { it.numbered("cpukey_") }
         .mapNotNull { key ->
             val id = key.substringAfter('_')
             val configKey = get(key)?.takeIf { it.policyKey() }

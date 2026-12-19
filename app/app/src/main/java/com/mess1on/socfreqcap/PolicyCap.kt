@@ -7,6 +7,14 @@ private val capFields = linkedMapOf(
 )
 
 internal fun MainActivity.capPage() {
+    if (systemCpu) {
+        card {
+            row(this,"GPU 上限","选择频点或百分比",policyData.hint("cfg_freq"),"gpu"){go("cfg_freq",frequencyTitle)}
+            row(this,"场景与交权","熄屏策略、名单游戏与满血应用",icon="game"){go("cfg_limits","场景与交权")}
+        }
+        systemCpuCard()
+        return
+    }
     modeHint()
     val f=PolicyForm(this,pCap)
     val preset=policyData.preset
@@ -63,10 +71,11 @@ internal fun MainActivity.limitsPage() {
         toggle(this,"熄屏保持封顶","关闭后交还系统",f.value("SCREEN_POLICY","cap")!="uncap",f.canEdit && "SCREEN_POLICY" in conf){
             f.put("SCREEN_POLICY",if(it)"cap" else "uncap","cap");render()
         }
-        row(this,"名单游戏","默认撤回日常限频，保留温控",icon="game"){go("fas","FAS 帧感调频")}
+        if(systemCpu)row(this,"游戏与满血应用","撤回日常 GPU 上限，交还系统调度",icon="game"){go("apps","应用")}
+        else row(this,"名单游戏","默认撤回日常限频，保留温控",icon="game"){go("fas","FAS 帧感调频")}
     }
     if (capOnly) {
-        note("仅管理 CPU / GPU 上限。最低频率、Boost、核心在线状态和调速器由系统管理。")
+        note(if (systemCpu) "熄屏策略仅用于 GPU。CPU Max、Min、Cur 与 WALT 只读。" else "仅管理 CPU / GPU 上限。最低频率、Boost、核心在线状态和调速器由系统管理。")
         f.finish()
         return
     }
