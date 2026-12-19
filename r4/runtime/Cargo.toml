@@ -10,6 +10,8 @@ sf-resources = { path = "../resources" }
 sf-device = { path = "../device" }
 sf-events = { path = "../events" }
 sf-diagnostics = { path = "../diagnostics" }
+sf-sensors = { path = "../sensors" }
+sf-foreground = { path = "../foreground" }
 policy_core = { package = "socfreqd-r4-policy-core", path = "../core-crate" }
 
 [profile.release]

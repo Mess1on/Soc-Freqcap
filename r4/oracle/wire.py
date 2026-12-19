@@ -33,7 +33,7 @@ if sys.argv[1]=='wire':
     # `--no-check` on scaffold generation avoids running generated TODO code.
     cli('app','wire',root,'core-load-rs',*[v for cmd in cmds for v in ('--command',cmd)],'--no-check')
     d=root/'rust/app';u=d/'src/units/core_load.rs';assert 'unimplemented!' in u.read_text()
-    for name in ('runtime','core-crate','resources','events','device','diagnostics'):
+    for name in ('runtime','core-crate','resources','events','device','diagnostics','foreground','sensors'):
         shutil.copytree(P('r4')/name,root/'rust'/name,ignore=shutil.ignore_patterns('target','.git'))
     cargo=d/'Cargo.toml';s=cargo.read_text();assert s.count('[dependencies]')==1
     cargo.write_text(s.replace('[dependencies]','[dependencies]\nsocfreqd-runtime = {path="../runtime"}'))

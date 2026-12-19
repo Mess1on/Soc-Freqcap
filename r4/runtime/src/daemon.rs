@@ -189,6 +189,9 @@ impl Daemon {
         if !self.owner.alive(){return Err(io::ErrorKind::AlreadyExists.into());}
         let loaded=self.reload(p);
         let next=if !self.permitted(p) || !loaded {Scene::Recovery}else{self.selector.classify(&self.cfg,input)};
+        self.commit_step(p,input,loaded,next)
+    }
+    fn commit_step(&mut self,p:&Paths,input:&Input,loaded:bool,next:Scene)->io::Result<String>{
         self.tick+=1;
         if self.scene!=next && self.scene!=Scene::Recovery && !self.scene.applies() && next.applies(){
             self.e.defer_cpu(Duration::from_secs(3));
@@ -251,13 +254,30 @@ impl Daemon {
 
     fn status(&self,input:&Input)->io::Result<String>{
         let mut out=String::new();
-        let _=writeln!(out,"ver={VERSION}\nstate={}\nreason={}\npid={}\ntick={}\nscreen={}\ncpu_control=downonly\nmin_control=system\ncap_events={}\ncap_event_count={}\ncap_event_lost={}\ncap_event_errno={}\ncap_event_wakes={}\ncap_cpu_writes={}\ncap_gpu_writes={}\ncap_event_checks={}\nwalt_cap_active=0\nwalt_cap_pending=0\ncminw=0\nkt_active=0\nkt_writes=0\n",self.scene.state(),self.scene.reason(),std::process::id(),self.tick,if input.screen==Some(true){"on"}else{"off"},self.events.backend(),self.events.stats.count+self.events.stream.seen(),self.events.stats.lost+self.events.stream.lost(),self.events.stats.errno,self.events.stats.wakes,self.events.stats.cpu,self.events.stats.gpu,self.events.stats.checks);
+        let pending=self.e.pending();
+        let restoring=self.retry_handoff || (!self.scene.applies() && !pending.is_empty());
+        let pkg=input.package.as_deref().filter(|v|crate::config::valid_package(v)).unwrap_or("-");
+        let src=if input.source.len()<32 && input.source.bytes().all(|b|b.is_ascii_alphabetic() || b==b'_') {&input.source}else{"sys"};
+        let category=input.frame.category.and_then(|i|crate::config::GROUPS.get(i)).copied().unwrap_or("-");
+        let active=self.scene.applies() && !restoring && self.failures==0;
+        let _=writeln!(out,"cap_only=1\ncpu_downonly=1\nstrat={}\nfg={pkg}\nfgsrc={src}\ncat={category}\ngame_cap=0\nhandoff_pending={}\nwalt_cap_pending={}\ncpu_control={}\ncap_pending={}\nboot_full={}\ninterval={}",u8::from(self.cfg.smart),u8::from(restoring),u8::from(pending.walt),if restoring{"pending"}else{"downonly"},pending.settling,self.cfg.boot,self.cfg.interval);
+        let _=writeln!(out,"batt={}\ntemp={}\nchg={}\nth={}\nbcut={}\npsi={}\ndlt={}\nfsm={}\nkin_protocol=3\nprofile={}\nconfig_failures={}",input.battery,input.frame.temp_m/1000,u8::from(input.charging),input.frame.thermal_steps,input.frame.battery_cut,input.psi_steps,input.frame.dynamic_delta,input.fsm,if self.cfg.profile_id.is_empty(){"-"}else{&self.cfg.profile_id},self.failures);
+        let _=writeln!(out,"ver={VERSION}\nstate={}\nreason={}\npid={}\ntick={}\nscreen={}\nmin_control=system\ncap_events={}\ncap_event_count={}\ncap_event_lost={}\ncap_event_errno={}\ncap_event_wakes={}\ncap_cpu_writes={}\ncap_gpu_writes={}\ncap_event_checks={}\nwalt_cap_active=0\ncminw=0\nkt_active=0\nkt_writes=0\n",self.scene.state(),self.scene.reason(),std::process::id(),self.tick,if input.screen==Some(true){"on"}else{"off"},self.events.backend(),self.events.stats.count+self.events.stream.seen(),self.events.stats.lost+self.events.stream.lost(),self.events.stats.errno,self.events.stats.wakes,self.events.stats.cpu,self.events.stats.gpu,self.events.stats.checks);
         for p in self.e.topology()? {
             let id=p.id as usize;
             let state=self.e.cpu(p.id)?;
-            let _=writeln!(out,"cpu_goal_{id}={}\ncpu_result_{id}={}\ncpu_min_khz_{id}={}\ncpu_max_khz_{id}={}\ncpu_cur_khz_{id}={}",self.cpu[id].goal,self.cpu[id].result,state.min_khz.unwrap_or(0),state.max_khz.unwrap_or(0),state.cur_khz.unwrap_or(0));
+            let goal=if active{self.cpu[id].goal}else{0};
+            let max=state.max_khz.unwrap_or(0);
+            let result=match (active,self.cpu[id].result) {
+                (false,_)=>"inactive",(true,"matched") if max!=goal=>"unconfirmed",
+                (true,"lower") if max<=0 || max>=goal=>"unconfirmed",(_,result)=>result,
+            };
+            let _=writeln!(out,"cpu_goal_{id}={goal}\ncpu_result_{id}={result}\ncpu_min_khz_{id}={}\ncpu_max_khz_{id}={max}\ncpu_cur_khz_{id}={}\ncpucur_{id}={max}",state.min_khz.unwrap_or(0),state.cur_khz.unwrap_or(0));
         }
-        let _=writeln!(out,"gpu_goal={}\ngpu_result={}\ngpu_request={}\n",self.gpu.goal,self.gpu.result,self.gpu_request);
+        let gpu=self.e.gpu().ok().flatten();
+        let measured=gpu.and_then(|x|x.max_hz).unwrap_or(0);
+        let result=if !active{"inactive"}else if self.gpu.result=="matched" && self.gpu.goal!=measured {"unconfirmed"}else{self.gpu.result};
+        let _=writeln!(out,"gpu_goal={}\ngpu_result={result}\ngpu_request={}\ngpu_cap={},{},{measured},{},0",self.gpu.goal,self.gpu_request,self.gpu_request,self.gpu.goal,u8::from(result=="matched"));
         Ok(out)
     }
     pub fn idle_once(&mut self,p:&Paths,delay:i32)->io::Result<()>{

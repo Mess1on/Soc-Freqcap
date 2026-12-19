@@ -1,0 +1,228 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+//! Only current, anchored display records count. Focus history, freeform and
+//! pinned activities do not establish that an underlying app was dismissed.
+use crate::{package::{auxiliary, base, home}, query::Query, root::Root};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Pick {
+    pub package: String,
+    pub source: &'static str,
+    pub overlay: bool,
+}
+
+impl Pick {
+    pub fn new(package: &str, source: &'static str, overlay: bool) -> Self {
+        Self { package: package.into(), source, overlay }
+    }
+}
+
+fn component(line: &str) -> Option<&str> {
+    // Token boundaries handle Window{pkg/...}, u0, u10a123 and OEMs with
+    // no user token. Do not accept a valid-looking suffix of an invalid id.
+    let (prefix, activity) = line.split_once('/')?;
+    let name = prefix.rsplit(|c: char| c.is_ascii_whitespace() || matches!(c, '{' | '=' | '\''))
+        .next()?;
+    if !activity.starts_with(|c: char| c.is_ascii_alphabetic() || c == '.' || c == '_') {
+        return None;
+    }
+    base(name)
+}
+
+fn task(line: &str) -> Option<(&str, bool)> {
+    let line = line.strip_prefix("* Task{")?.trim_end_matches('}');
+    let field = |key: &str| line.split_ascii_whitespace().find_map(|s| s.strip_prefix(key));
+    if field("visible=") != Some("true") || field("visibleRequested=") != Some("true") {
+        return None;
+    }
+    let floating = match field("mode=")? {
+        "freeform" | "pinned" => true,
+        "fullscreen" => false,
+        _ => return None,
+    };
+    let package = if let Some(affinity) = field("A=") {
+        let (uid, app) = affinity.split_once(':')?;
+        if uid.is_empty() || !uid.bytes().all(|b| b.is_ascii_digit()) { return None; }
+        base(app)?
+    } else {
+        component(field("I=")?)?
+    };
+    Some((package, floating))
+}
+
+#[derive(Default)]
+struct Windows {
+    secondary: bool,
+    other: Option<String>,
+    focus: Option<String>,
+    app: Option<String>,
+    resumed: Option<String>,
+    top: Option<String>,
+    full: Option<String>,
+    floats: Vec<String>,
+    unknown_float: bool,
+    shade: bool,
+}
+
+impl Windows {
+    fn line(&mut self, s: &str) {
+        if let Some(id) = s.strip_prefix("Display: mDisplayId=").or_else(|| s.strip_prefix("Display #")) {
+            self.secondary = id.split([' ', ':', ',']).next() != Some("0");
+            return;
+        }
+        if self.secondary {
+            if s.starts_with("mCurrentFocus=") && self.other.is_none() {
+                self.other = component(s).map(str::to_owned);
+            }
+            return;
+        }
+        if let Some((name, floating)) = task(s) {
+            if floating {
+                if self.floats.len() < 8 { self.floats.push(name.to_owned()); }
+                else { self.unknown_float = true; }
+            } else if self.full.is_none() {
+                self.full = Some(name.into());
+            }
+            return;
+        }
+        let slot = if s.starts_with("mCurrentFocus=") {
+            self.shade |= s.contains("NotificationShade") || s.contains("StatusBar") || s.contains("InputMethod");
+            &mut self.focus
+        } else if s.starts_with("mFocusedApp=") {
+            &mut self.app
+        } else if s.starts_with("mResumedActivity:") || s.starts_with("mResumedActivity=")
+            || s.starts_with("topResumedActivity=") || s.starts_with("topResumedActivity:")
+        {
+            &mut self.resumed
+        } else if s.starts_with("mTopFullscreenOpaqueWindowState=") {
+            &mut self.top
+        } else {
+            return;
+        };
+        if slot.is_none() { *slot = component(s).map(str::to_owned); }
+    }
+
+    fn floating(&self, p: &str) -> bool {
+        self.unknown_float || self.floats.iter().any(|f| f == p)
+    }
+
+    fn overlay(&self) -> bool {
+        self.shade || self.focus.as_deref().is_some_and(|p| auxiliary(p) || self.floating(p))
+    }
+
+    fn pick(&self, game: &impl Fn(&str) -> bool) -> Option<Pick> {
+        let focus = self.focus.as_deref();
+        let app = self.app.as_deref();
+        let overlay = self.overlay();
+        let top = self.top.as_deref().filter(|p| !auxiliary(p));
+        let visible = self.full.as_deref().or(top).filter(|p| !auxiliary(p));
+        if let Some(p) = focus.filter(|p| home(p)) {
+            return Some(Pick::new(p, "window", false));
+        }
+        if self.full.is_none() && app.is_none() && self.resumed.is_none() {
+            if let Some(p) = top.filter(|p| game(p)) {
+                return Some(Pick::new(p, "visible", overlay || focus.is_some_and(|f| f != p)));
+            }
+        }
+        if let Some(p) = focus.filter(|_| !overlay) {
+            return Some(Pick::new(p, "window", false));
+        }
+        if let Some(p) = visible.filter(|p| game(p)) {
+            return Some(Pick::new(p, "visible", overlay));
+        }
+        if let Some(p) = app.filter(|p| home(p) && visible.is_none()) {
+            return Some(Pick::new(p, "visible", overlay));
+        }
+        if let Some(p) = self.resumed.as_deref().filter(|p| !auxiliary(p) && !self.floating(p)) {
+            return Some(Pick::new(p, "resumed", overlay));
+        }
+        if let Some(p) = visible { return Some(Pick::new(p, "visible", overlay)); }
+        if focus == Some("com.omarea.vtools") && app == focus && self.top.as_deref() == focus {
+            if let Some(p) = self.other.as_deref().filter(|p| !auxiliary(p) && game(p)) {
+                return Some(Pick::new(p, "visible", true));
+            }
+        }
+        None
+    }
+}
+
+#[derive(Default)]
+struct Input {
+    section: bool,
+    done: bool,
+    overlay: bool,
+    pick: Option<Pick>,
+}
+
+impl Input {
+    fn line(&mut self, s: &str) {
+        if self.done { return; }
+        if !self.section {
+            self.section = s == "FocusedWindows:";
+            return;
+        }
+        if !s.starts_with("displayId=") { self.done = true; return; }
+        let Some(rest) = s.strip_prefix("displayId=0,") else { return };
+        self.done = true;
+        let Some(title) = rest.trim_start().strip_prefix("name='") else { return };
+        let Some((name, _)) = title.split_once('\'') else { return };
+        let Some(pkg) = component(name) else { return };
+        self.overlay = auxiliary(pkg);
+        if !self.overlay { self.pick = Some(Pick::new(pkg, "input", false)); }
+    }
+}
+
+pub(crate) fn probe(root: &Root, game: &impl Fn(&str) -> bool) -> (Option<Pick>, bool) {
+    let mut windows = Windows::default();
+    if Query::Window.run(root, |line| windows.line(line)) {
+        if let Some(pick) = windows.pick(game) { return (Some(pick), windows.overlay()); }
+        // Do not convert a floating window into a confirmed exit via input.
+        if windows.overlay() { return (None, true); }
+    }
+    let mut input = Input::default();
+    if Query::Input.run(root, |line| input.line(line)) {
+        return (input.pick, input.overlay);
+    }
+    (None, false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn parse(s: &str) -> Option<Pick> {
+        let mut window = Windows::default();
+        for line in s.lines() { window.line(line.trim()); }
+        window.pick(&|p| p == "com.test.game")
+    }
+    #[test]
+    fn default_display_and_fresh_records() {
+        let s = "Display: mDisplayId=0\nmCurrentFocus=Window{1 u10a123 com.real.chat:ui/.Main}\nmFocusedApp=ActivityRecord{a u0 com.test.game/.Old}\nDisplay #1:\nmCurrentFocus=Window{1 u0 com.test.game/.Mirror}";
+        assert_eq!(parse(s), Some(Pick::new("com.real.chat", "window", false)));
+        assert_eq!(parse("mCurrentFocus=Window{com.real.app/.Main}").unwrap().package, "com.real.app");
+        assert!(parse("mFocusedApp=ActivityRecord{a u0 com.test.game/.Old}").is_none());
+        assert!(parse("mCurrentFocus=Window{1 u0 bad-com.real.app/.Main}").is_none());
+        assert!(parse("Display #2:\nmCurrentFocus=Window{1 u0 com.test.game/.Mirror}").is_none());
+        assert_eq!(parse("mResumedActivity: ActivityRecord{u0 com.test.chat/.Main}").unwrap().source, "resumed");
+    }
+    #[test]
+    fn freeform_and_ime_preserve_visible_game_but_not_stale_focus() {
+        let task = "* Task{b #11 A=123:com.test.game visible=true visibleRequested=true mode=fullscreen}";
+        for app in ["com.android.incallui", "com.tencent.wetype", "com.vendor.gameassist", "com.chat.app"] {
+            let s = format!("mCurrentFocus=Window{{f u0 {app}/.Float}}\n* Task{{a A=45:com.chat.app visible=true visibleRequested=true mode=freeform}}\n{task}");
+            assert_eq!(parse(&s), Some(Pick::new("com.test.game", "visible", true)));
+            assert!(parse(&s.replace("mode=fullscreen", "mode=pinned")).is_none());
+        }
+        let home = format!("mCurrentFocus=Window{{u0 com.miui.home/.Home}}\n{task}");
+        assert_eq!(parse(&home), Some(Pick::new("com.miui.home", "window", false)));
+        let shade = format!("mCurrentFocus=Window{{u0 NotificationShade}}\nmFocusedApp=ActivityRecord{{u0 com.android.launcher/.Home}}\n{task}");
+        assert_eq!(parse(&shade).unwrap().package, "com.test.game");
+        assert_eq!(parse(&shade.replace("visible=true", "visible=false")).unwrap().package, "com.android.launcher");
+    }
+    #[test]
+    fn no_input_history() {
+        let mut input = Input::default();
+        for s in ["FocusedWindows:", "displayId=1, name='foo com.chat.app/.Mirror'", "displayId=0, name='bar com.tencent.wetype/.Ime'", "FocusRequests:", "displayId=0, name='bar com.test.game/.Main'"] {
+            input.line(s);
+        }
+        assert!(input.overlay && input.pick.is_none());
+    }
+}

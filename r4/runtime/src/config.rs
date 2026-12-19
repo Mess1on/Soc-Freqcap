@@ -93,6 +93,7 @@ pub fn package(s:&str)->&str {s.split(':').next().unwrap_or_default()}
 
 #[derive(Debug,Clone)]
 pub struct Config {
+    pub(crate) raw:String,
     pub fields:Fields,
     pub strength:i32,
     pub smart:bool,
@@ -126,13 +127,15 @@ impl Config {
         let boot=f.number("BOOT_FULL_S",0,600,60);
         let app_profile=f.on("APP_PROFILE",true);
         let (profile_id,profile)=profile(f,app_profile).unwrap_or_default();
-        Self {fields,strength,smart,cpu,fixed,gpu,fixed_gpu,interval,grace,boot,app_profile,
+        Self {raw:String::new(),fields,strength,smart,cpu,fixed,gpu,fixed_gpu,interval,grace,boot,app_profile,
               games:BTreeSet::new(),modes:BTreeMap::new(),profile,profile_id,
               cat:[44,55,50,0,100,100].map(|n|([n;4],0)),members:BTreeMap::new(),stamp:0}
     }
     pub fn load(p:&Paths)->io::Result<Self> {
         let start=stamp(&p.config());
-        let mut cfg=Self::parse(Fields::parse(&snapshot(&p.config())?));
+        let bytes=snapshot(&p.config())?;
+        let mut cfg=Self::parse(Fields::parse(&bytes));
+        cfg.raw=bytes;
         cfg.stamp=start;
         cfg.games(&snapshot(&p.data.join("games.txt"))?);
         cfg.modes(&snapshot(&p.data.join("app_modes.conf"))?);

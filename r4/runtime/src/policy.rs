@@ -16,6 +16,7 @@ pub struct Frame {
     pub battery_cut:i32,
     pub smart_gpu:i32,
     pub smart_cpu:[i32;4],
+    pub exact_khz:[i64;16],
     pub dynamic_delta:i32,
     pub ai:[i32;3],
 }
@@ -34,7 +35,8 @@ impl Frame {
         let scale=|n:i32|p.hw_max*i64::from(n)/100;
         let manual=app[0]>0 && !self.screen_off;
         let base=if manual {app[0]} else if c.smart && self.smart_cpu[t]>0 {self.smart_cpu[t]} else if !c.smart && c.fixed[t]>0 {c.fixed[t]} else {c.cpu[t]};
-        let mut raw=scale(base.saturating_add(self.dynamic_delta).clamp(1,100));
+        let precise=self.exact_khz.get(p.id as usize).copied().unwrap_or(0);
+        let mut raw=if manual {scale(base)} else if c.smart && precise>0 {precise.min(p.hw_max)} else {scale(base.saturating_add(self.dynamic_delta.min(0)).clamp(1,100))};
         if !manual && self.profile_ok && !self.screen_off && !self.camera {
             let v=match t {0=>c.profile[1],3=>c.profile[0],_=>0};
             if v>p.hw_min && v<=p.hw_max && p.frequencies.contains(&v){raw=raw.min(v);}

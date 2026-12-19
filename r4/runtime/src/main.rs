@@ -6,7 +6,7 @@ fn main()->ExitCode {
     match dispatch(&Paths::android(),&args) {
         Some(code)=>ExitCode::from(code as u8),
         None=>{
-            eprintln!("R4 validation build: unsupported command; no device action performed");
+            eprintln!("socfreqd: unsupported command; no device action performed");
             ExitCode::from(64)
         }
     }
