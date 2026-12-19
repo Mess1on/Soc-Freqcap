@@ -91,7 +91,7 @@ fn gpu_rows(out:&mut String,p:&Paths,c:&Config,gpu:Option<GpuSnapshot>,probe:boo
         let field=|key:&str|s.lines().rev().find_map(|l|l.strip_prefix(key));
         let number=|key:&str|field(key).and_then(|s|s.parse::<i32>().ok()).unwrap_or_default();
         let app=number("app_gpu=").clamp(0,100);
-        delta=-(number("th=").clamp(0,100)*c.fields.number("TH_STEP",1,10,5));
+        delta = -(number("th=").clamp(0,100)*c.fields.number("TH_STEP",1,10,5));
         if app==0 {delta-=number("bcut=").clamp(0,100);}
         if let Some(state)=field("state=") {
             goal=if state.starts_with("normal"){snap((if app>0{app}else{c.gpu})+delta)}else{g.hw_max};

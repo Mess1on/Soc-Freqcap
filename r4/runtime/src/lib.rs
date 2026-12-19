@@ -14,6 +14,7 @@ pub mod cores;
 pub mod load;
 pub mod export;
 pub mod policy;
+pub mod lifecycle;
 pub const VERSION: &str = "2.6 R3 Down Only";
 
 pub fn mono_ms() -> i64 {
