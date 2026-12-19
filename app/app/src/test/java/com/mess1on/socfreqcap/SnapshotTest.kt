@@ -53,6 +53,90 @@ gpu_max=1200000000
 gpufreq=1200000000 420000000
 gpu_cap=420000000,420000000,420000000,1,0
 gpu_result=matched""")
+    private val down=(system-"cpu_system") + fields("""cpu_downonly=1
+cpu_control=downonly
+strat=0
+cpu_max_khz_6=2112000
+cpucur_6=2112000
+cpu_cur_khz_6=1632000
+cpu_goal_6=2112000
+cpu_result_6=matched
+cpu_goal_0=2611200
+cpu_result_0=lower
+cap_events=ebpf
+cap_event_count=85
+cap_event_lost=0
+cap_event_errno=0
+cap_event_wakes=14
+cap_event_checks=16
+cap_event_cpu_writes=2
+cap_event_gpu_writes=1""")
+    @Test fun downOnlyIsNeitherLegacyNorSystemEvenWhenPaused(){
+        val stopped=(down-"cpu_control"-"min_control"-"cap_only") + mapOf("paused" to "1","alive" to "0")
+        for(s in listOf(down,stopped,down+("cpu_control" to "pending"))){
+            assertEquals(CpuMode.DOWN_ONLY,s.cpuMode());assertTrue(s.restrictedCpu());assertFalse(s.systemCpu())
+            assertEquals(listOf("CPU_PCT_LITTLE","CPU_PCT_BIG","GPU_PCT"),s.frequencyDomains().map{it.configKey})
+            assertTrue(s.restrictedConfigAllowed("CPU_PCT_BIG","46"))
+        }
+        assertEquals(CpuMode.LEGACY,mapOf("cap_only" to "1").cpuMode())
+        for(s in listOf(system,down+("cpu_system" to "1"),down+("cpu_control" to "system"),down-"cpu_downonly")){
+            assertEquals(CpuMode.SYSTEM,s.cpuMode());assertFalse(s.restrictedConfigAllowed("CPU_PCT_BIG","46"))
+            assertEquals(listOf("GPU_PCT"),s.frequencyDomains().map{it.configKey})
+        }
+        assertEquals("已暂停",stopped.summary());assertEquals("未确认",stopped.cpuSummary())
+        assertTrue(down.summary().contains("只降"));assertTrue(down.cpuSummary().contains("Min 系统管理"))
+        assertEquals("系统接管",down.waltSummary());assertEquals("未确认",(down+("walt_cap_active" to "2")).waltSummary())
+        assertEquals("等待恢复",(down+("walt_cap_pending" to "1")).waltSummary())
+    }
+    @Test fun goalsUsePolicyIdsAndMaxNeverCurOrLegacyRows(){
+        val st=down+mapOf("cpu_cap0" to "0,0,0,4200000,fas,0", "corehz_6" to "4500000")
+        val (big,little,gpu)=st.domains()
+        assertEquals("policy6",big.source);assertEquals(listOf("2112","768","1632"),big.cpuMHz)
+        assertEquals("matched",big.result);assertEquals(2112000L,big.targetKHz)
+        assertEquals("policy0",little.source);assertEquals("lower",little.result);assertEquals(2611200L,little.targetKHz)
+        assertTrue(little.cpuTargetSummary().contains("不抬升"));assertEquals("420",gpu.amount)
+        assertEquals("1.63",st.liveCores{error("legacy probe")}.peak())
+        for(bad in listOf(st-"cpu_max_khz_6",st-"cpucur_6",st-"cpu_goal_6",st-"cpu_result_6",
+            st+("cpu_max_khz_6" to "2112000000"),st+("cpu_goal_6" to "2111999"),st+("cpu_result_6" to "lower"),
+            st+("cpu_min_khz_6" to "3000000"),st+("cpucur_6" to "3000000"),st+("cpu_result_6" to "bogus")))
+            assertEquals("unconfirmed",bad.domains().first().result)
+        assertEquals("—",(st-"cpu_max_khz_6").domains().first().amount)
+        assertEquals("—",(st-"cpu_cur_khz_6"-"cpu_cur_khz_0").peak())
+        for(result in listOf("pending","floor","inactive","unconfirmed","locked","rejected")){
+            val d=(st+mapOf("cpu_goal_6" to "0","cpu_result_6" to result)).domains().first()
+            assertEquals(result,d.result);assertEquals(0L,d.targetKHz);assertFalse(d.cpuTargetSummary().contains("相同"))
+        }
+    }
+    @Test fun downOnlyHandbackHidesStaleGoalsButKeepsHardware(){
+        for(s in listOf(down+("state" to "game"),down+("state" to "full"),down+("handoff_pending" to "1"),
+            down+("alive" to "0"),down+("paused" to "1"),down+("safemode" to "1"),down+("disabled" to "1"))){
+            val d=s.domains().first()
+            assertEquals("inactive",d.result);assertEquals(0L,d.targetKHz)
+            assertEquals(listOf("2112","768","1632"),d.cpuMHz);assertEquals("—",s.domains().last().amount)
+        }
+        val pending=down+("cpu_control" to "pending")
+        assertEquals("pending",pending.domains().first().result);assertEquals("交权待确认",pending.cpuSummary())
+        assertTrue(pending.gpuReadback().confirmed)
+        val game=down+mapOf("state" to "game","fas_effective" to "1","fas_pending" to "1")
+        assertFalse(game.inFas());assertEquals("游戏 · 系统调度",game.summary())
+        assertEquals("满血 · 系统调度",(down+("state" to "full")).summary())
+        assertEquals("交权待确认",(game-"handoff_pending").summary())
+    }
+    @Test fun eventStatusComesFromLiveR3Only(){
+        val metrics=listOf("count","lost","errno","wakes","checks","cpu_writes","gpu_writes")
+        for((k,label) in mapOf("ebpf" to "eBPF","perf" to "perf","poll" to "轮询兜底","off" to "已关闭")){
+            val s=down+("cap_events" to k)
+            assertEquals(label,s.capEventBackend())
+            assertEquals(listOf("85","0","0","14","16","2","1"),metrics.map{s.capEventValue(it)})
+        }
+        assertEquals("-13",(down+("cap_event_errno" to "-13")).capEventValue("errno"))
+        for(v in listOf("-1","1.5","0x1","+3","1 次","9223372036854775808"))
+            assertEquals("—",(down+("cap_event_lost" to v)).capEventValue("lost"))
+        for(s in listOf(system,down-"cap_events",down+("cap_events" to "guess"),down+("alive" to "0"),down+("paused" to "1"))){
+            assertEquals("未确认",s.capEventBackend());assertTrue(metrics.all{s.capEventValue(it)=="—"})
+        }
+        assertEquals("—",(down-"cap_event_count").capEventValue("count"))
+    }
     @Test fun systemReadsMaxMinCurPerRealPolicy(){
         val d=system.domains()
         assertEquals(listOf("policy6","policy0","GPU"),d.map{it.source})

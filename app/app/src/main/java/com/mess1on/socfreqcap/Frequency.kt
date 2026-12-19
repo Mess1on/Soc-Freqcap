@@ -20,10 +20,23 @@ internal data class FrequencyDomain(
     val title: String,
     val maxNative: Long,
     val points: List<Long>,
-    val sharedCores: List<Int> = emptyList()
+    val sharedCores: List<Int> = emptyList(),
+    val downOnly: Boolean = false
 ) {
     val unit: String get() = if (kind == FrequencyKind.CPU) "kHz" else "Hz"
     val maxMHz: String get() = formatFrequencyMHz(maxNative, kind)
+
+    /** Config preview only. Never invent an OPP (including a boost-only hardware peak)
+     * or clamp a sub-minimum request upward. Runtime Min and goals come from status. */
+    fun project(pct: Int): Long? = when {
+        pct !in 1..100 || maxNative <= 0 -> null
+        downOnly -> {
+            val ceiling = percentageOf(maxNative, pct)
+            points.filter { it in 1L..ceiling }.maxOrNull()
+        }
+        kind == FrequencyKind.CPU -> cpuFrequencyForPercent(maxNative, points, pct)
+        else -> gpuFrequencyForPercent(maxNative, points, pct)
+    }
 }
 
 internal data class GpuReadback(
@@ -50,6 +63,8 @@ private val gpuResults = setOf(
 internal fun gpuResultLabel(result: String): String = when (result) {
     "matched" -> "已匹配"
     "limited" -> "受限"
+    "lower" -> "上限更低，不抬升"
+    "floor" -> "下限不可达"
     "locked" -> "已锁定"
     "pending" -> "等待读回"
     "rejected" -> "已拒绝"
@@ -109,6 +124,22 @@ private fun String.policyKey(): Boolean = when (this) {
     else -> false
 }
 
+/** Keep the R2 allowlist. R3 grants only real, unambiguous global CPU policies. */
+private fun Fields.mappedPolicy(key: String): String? {
+    if (!key.policyKey()) return null
+    val id = entries.singleOrNull { it.key.numbered("cpukey_") && it.value == key }
+        ?.key?.substringAfter('_') ?: return null
+    val index = id.toIntOrNull() ?: return null
+    return id.takeIf { index in 0..254 && index.toString() == id && number("cpu_$id") in 1_000L..10_000_000L }
+}
+
+internal fun Fields.restrictedConfigAllowed(key: String, value: String): Boolean {
+    if (gpuConfigAllowed(key, value)) return true
+    if (!downOnlyCpu() || mappedPolicy(key) == null) return false
+    val n = value.toIntOrNull() ?: return false
+    return n in 1..100 && n.toString() == value
+}
+
 internal fun String.numbered(prefix:String): Boolean {
     if(length <= prefix.length || !startsWith(prefix)) return false
     for (i in prefix.length until length) if (this[i] !in '0'..'9') return false
@@ -146,7 +177,8 @@ private fun percentageOf(max: Long, p: Int): Long =
 internal fun mappableFrequencyChoices(
     maxNative: Long,
     points: List<Long>,
-    kind: FrequencyKind
+    kind: FrequencyKind,
+    downOnly: Boolean = false
 ): List<FrequencyChoice> {
     if (maxNative <= 0L || points.isEmpty()) return emptyList()
     val table = LongArray(points.size)
@@ -160,7 +192,7 @@ internal fun mappableFrequencyChoices(
     if (!sorted) table.sort(0, n)
     var len = 1
     for (i in 1 until n) if (table[i] != table[len - 1]) table[len++] = table[i]
-    val cpu = kind == FrequencyKind.CPU
+    val cpu = kind == FrequencyKind.CPU && !downOnly
     val highest = table[len - 1]
     val result = ArrayList<FrequencyChoice>(minOf(len + 1, 100))
     var i = 0
@@ -169,7 +201,8 @@ internal fun mappableFrequencyChoices(
     var ideal = 0.0
     for (pct in 1..100) {
         val want = percentageOf(maxNative, pct)
-        // closest (CPU), or greatest <= request with a hardware floor (GPU).
+        // R3 never rounds up, even below the first hardware point.
+        if (downOnly && want < table[0]) continue
         while (i + 1 < len && table[i + 1] <= want) i++
         if (cpu && i + 1 < len && want - table[i] > table[i + 1] - want) i++
         val selected = if (cpu && pct == 100) maxNative else table[i]
@@ -248,7 +281,7 @@ internal fun Fields.frequencyDomains(): List<FrequencyDomain> {
             val configKey = get(key)?.takeIf { it.policyKey() }
                 ?: return@mapNotNull null
             val max = number("cpu_$id")
-            if (max <= 0L) return@mapNotNull null
+            if (max <= 0L || (downOnlyCpu() && mappedPolicy(configKey) != id)) return@mapNotNull null
             FrequencyDomain(
                 kind = FrequencyKind.CPU,
                 id = id,
@@ -256,7 +289,8 @@ internal fun Fields.frequencyDomains(): List<FrequencyDomain> {
                 title = cpuTitle(configKey),
                 maxNative = max,
                 points = frequencyTable(get("policyfreq_$id"), max, FrequencyKind.CPU),
-                sharedCores = parseSharedCores(get("coretier_$configKey"))
+                sharedCores = parseSharedCores(get("coretier_$configKey")),
+                downOnly = downOnlyCpu()
             )
         }.sortedBy { it.id.toIntOrNull() ?: Int.MAX_VALUE }
     val gpuMax = number("gpu_max")
@@ -267,7 +301,8 @@ internal fun Fields.frequencyDomains(): List<FrequencyDomain> {
             configKey = "GPU_PCT",
             title = "GPU",
             maxNative = gpuMax,
-            points = frequencyTable(get("gpufreq"), gpuMax, FrequencyKind.GPU)
+            points = frequencyTable(get("gpufreq"), gpuMax, FrequencyKind.GPU),
+            downOnly = downOnlyCpu()
         )
     ) else emptyList()
     return cpu + gpu
@@ -284,7 +319,10 @@ internal fun Fields.gpuReadback(): GpuReadback {
         inactive -> "inactive"
         pending -> "pending"
         explicit=="locked" || explicit=="rejected" -> explicit
+        downOnlyCpu() && get("gpu_result")=="floor" -> "floor"
         row == null -> "unconfirmed"
+        downOnlyCpu() && row[1]>row[0] -> "unconfirmed"
+        downOnlyCpu() && get("gpu_result")=="lower" && row[2]<row[1] -> "lower"
         explicit=="matched" && row[1]!=row[2] -> "unconfirmed"
         explicit != null -> explicit
         // Legacy status has no ownership/verification proof. Do not infer a

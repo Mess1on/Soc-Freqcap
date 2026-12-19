@@ -39,6 +39,14 @@ class ProfileTest {
         rejects { edit.verifyReceipt(receipt + ("saved_big" to "1440000")) }
     }
 
+    @Test fun downOnlyNeverEditsCpuThroughProfiles() {
+        val b = profileInput("balance", "cap", frame, status + ("cpu_downonly" to "1"))
+        assertEquals(mapOf("gpu" to 500), b.current)
+        assertEquals(mapOf("big" to "1800000", "little" to "1200000"), b.preserved)
+        rejects { b.edit(mapOf("big" to 1440000)) }
+        assertEquals(listOf("gpu=500:400"), b.edit(mapOf("gpu" to 400)).command().drop(5))
+    }
+
     @Test fun eightTargetsBothModesAndExactUnits() {
         assertEquals(listOf("balance", "performance", "powersave", "fast", "video", "social", "reading", "music"), profileNames.keys.toList())
         for (id in profileNames.keys) {

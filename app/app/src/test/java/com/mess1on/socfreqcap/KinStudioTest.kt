@@ -59,6 +59,15 @@ class KinStudioTest {
         assertFalse(kinHardware(prepared + ("gpu_tunable" to "0"), st).writeCapable)
     }
 
+    @Test fun downOnlyAllowsManualCpuButKinRemainsGpuOnly() {
+        val st = status + mapOf("cpu_downonly" to "1", "cpu_control" to "downonly")
+        assertTrue(st.restrictedConfigAllowed("CPU_PCT_BIG", "46"))
+        val b = kinInput(target, prepared, st)
+        assertEquals(setOf("gpu"), b.current.keys)
+        assertTrue(runCatching { b.command(steps) }.isFailure)
+        assertEquals(listOf("gpu=50:45"), b.command(mapOf("gpu" to -1)).drop(5))
+    }
+
     @Test fun fullTableAndFailClosedGates() {
         val hw = kinHardware(prepared, status)
         assertTrue(hw.writeCapable)

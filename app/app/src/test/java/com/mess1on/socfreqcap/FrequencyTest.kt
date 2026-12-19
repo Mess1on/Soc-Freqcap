@@ -26,6 +26,48 @@ gpu_cap=420000000,382000000,1200000000,2,0""")
         assertEquals(18,d[2].points.size);assertEquals(1996800L,d[0].project(55));assertEquals(2112000L,d[1].project(46))
         assertEquals(382000000L,d[2].project(35))
     }
+    @Test fun downOnlyUsesHardwareNotCurrentMaxAndNeverRoundsUp(){
+        val st=device+mapOf("cpu_downonly" to "1", "cpu_control" to "downonly", "cap_only" to "1",
+            "cpu_max_khz_6" to "1497600", "cpucur_6" to "1497600", "cpu_min_khz_6" to "768000")
+        val rows=FrequencyCatalog().get(st)
+        assertEquals(listOf("CPU_PCT_LITTLE","CPU_PCT_BIG","GPU_PCT"),rows.map{it.domain.configKey})
+        val big=rows[1].domain
+        assertEquals(2112000L,big.project(46))
+        assertEquals(1977600L,big.project(45)) // nearest would round up
+        assertEquals(4396800L,big.project(100)) // hardware peak is not an OPP
+        assertNull(big.project(16));assertNull(big.project(0));assertNull(big.project(101))
+        assertEquals(1900800L,rows[0].domain.project(55))
+        assertEquals(382000000L,rows.last().domain.project(35));assertNull(rows.last().domain.project(1))
+        for((d,choices) in rows){
+            val expected=(1..100).mapNotNull { p ->
+                val ceiling=d.maxNative*p/100
+                val opp=d.points.lastOrNull{it<=ceiling}
+                assertEquals(opp,d.project(p));opp
+            }.distinct()
+            assertEquals(expected,choices.map{it.native})
+            for(c in choices){assertTrue(c.fromTable);assertEquals(c.native,d.project(c.percent))}
+        }
+        assertEquals(46,rows[1].choices.single{it.native==2112000L}.percent)
+        assertNull((st-"policyfreq_6").frequencyDomains()[1].project(100))
+        assertEquals(4608000L,device.frequencyDomains()[1].project(100)) // legacy
+    }
+    @Test fun onlyFourMappedGlobalCpuKeysAreAddedToR2(){
+        val st=device+mapOf("cpu_downonly" to "1", "cpukey_2" to "CPU_PCT_MID", "cpu_2" to "2800000",
+            "cpukey_4" to "CPU_PCT_MID2", "cpu_4" to "3100000")
+        for(k in listOf("CPU_PCT_BIG","CPU_PCT_MID2","CPU_PCT_MID","CPU_PCT_LITTLE")){
+            assertTrue(k,st.restrictedConfigAllowed(k,"46"))
+            for(v in listOf("0","101","-1","01","+5","46%",""," 46"))assertFalse(v,st.restrictedConfigAllowed(k,v))
+        }
+        assertTrue(st.restrictedConfigAllowed("GPU_PCT","35"))
+        for(k in listOf("CPU_PCT_FAKE","CPU_MIN_LOCK","FSM_CPU_MOD_BIG","KERNEL_TUNE","KT_CPUSET","BIG_MIN",
+            "THREAD_ALLOC","PERF_STRENGTH","WALT_CAP","GOVERNOR","LIMITER","CAMERA_HOLD_PCT","FAS_OBSERVE"))
+            assertFalse(k,st.restrictedConfigAllowed(k,"46"))
+        for(bad in listOf(st-"cpu_6",st-"cpukey_6",st+("cpukey_8" to "CPU_PCT_BIG"),st+("cpu_system" to "1"))){
+            assertFalse(bad.restrictedConfigAllowed("CPU_PCT_BIG","46"))
+            assertFalse(bad.frequencyDomains().any{it.configKey=="CPU_PCT_BIG"})
+            assertTrue(bad.restrictedConfigAllowed("GPU_PCT","35"))
+        }
+    }
     @Test fun everyOfferedOppRoundTrips(){
         for(d in device.frequencyDomains()){
             val picks=mappableFrequencyChoices(d.maxNative,d.points,d.kind)

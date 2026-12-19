@@ -9,6 +9,7 @@ mod smart;
 #[path = "../frames/mod.rs"]
 mod frames;
 mod opp;
+mod downonly;
 mod foreground;
 mod games;
 mod threads;

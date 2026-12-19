@@ -10,9 +10,9 @@ private fun MainActivity.collectStudio(pkg:String):StudioBase {
     check(mode==conf["STRATEGY"]){"模式已改变，请刷新"}
     val cfg=fields(api("conf_get"))
     val raw=if(pkg.isBlank())api("ai_context") else api("ai_context",pkg)
-    val gpuOnly=fields(api("status")).systemCpu()
-    check(gpuOnly==systemCpu){"调节权限已变化，请刷新"}
-    return studioContext(mode,pkg,cfg,studioFields(raw),gpuOnly)
+    val st=fields(api("status"))
+    check(st.cpuMode()==status.cpuMode()){"调节权限已变化，请刷新"}
+    return studioContext(mode,pkg,cfg,studioFields(raw),st.restrictedCpu())
 }
 internal fun MainActivity.studioRead(s:StudioState){
     val pkg=s.pkg;var read:StudioBase?=null;s.discard();s.current=null

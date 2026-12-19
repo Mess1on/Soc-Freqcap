@@ -66,7 +66,7 @@ internal fun kinHardware(f: Fields, st: Fields): KinHardware {
     val keys = st.filterKeys { it.matches(Regex("cpukey_[0-9]{1,3}")) }
     val mapped = policy.none { it == null } && policy.distinct().size == 2 && (keys.isEmpty() ||
         (keys.size == 2 && keys["cpukey_${policy[0]}"] == "CPU_PCT_LITTLE" && keys["cpukey_${policy[1]}"] == "CPU_PCT_BIG"))
-    val system = st.systemCpu()
+    val system = st.restrictedCpu()
     val reason = kinReadOnly(f).ifEmpty { if (!system && !mapped) "仅支持已核实的双 CPU 簇映射。" else "" }
     val domains = linkedMapOf<String, KinDomain>()
     for ((i, axis) in listOf("little", "big").withIndex()) {
@@ -74,6 +74,7 @@ internal fun kinHardware(f: Fields, st: Fields): KinHardware {
         val top = (if (legacy) st["cpu_$id"] else f["cpu_c${i}_max"])?.toIntOrNull()?.takeIf { it in 100000..8000000 } ?: 0
         val points = kinTable(if (legacy) st["policyfreq_$id"] else f["cpu_c${i}_opps"], top, legacy)
         val why = when {
+            st.downOnlyCpu() -> "仅在全局上限中编辑 CPU Max"
             system -> "CPU 仅供查看，旧上限不生效"
             id == null -> "未确认真实 CPU 簇"
             points.size < 3 || points.first() < 100000 -> "CPU 频点缺失或不完整"

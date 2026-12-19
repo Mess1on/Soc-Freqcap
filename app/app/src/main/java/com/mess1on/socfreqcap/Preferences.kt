@@ -126,12 +126,12 @@ private fun MainActivity.manage(){
                 val keys=lines.map{it.substringBefore('=')}
                 if(raw.length>40000 || lines.size !in 1..300 || keys.distinct().size!=keys.size || keys.any{it !in conf||!it.matches(Regex("[A-Z][A-Z0-9_]*"))} || lines.any{'=' !in it})toast("存在重复、未知或格式不符的配置项")
                 else {
-                    val selected=if(systemCpu) lines.filter {
-                        gpuConfigAllowed(it.substringBefore('='),it.substringAfter('=')) &&
+                    val selected=if(restrictedCpu) lines.filter {
+                        status.restrictedConfigAllowed(it.substringBefore('='),it.substringAfter('=')) &&
                             (it!="FAS_ENABLED=1" || "FAS_OBSERVE=1" in lines || conf["FAS_OBSERVE"]=="1")
                     } else lines
-                    val notice=if(systemCpu) "仅导入 GPU 和通用设置。已跳过 ${lines.size-selected.size} 项，包括不适用的 CPU、线程与辅助参数。" else "将替换对应参数，可能改变调度模式和已授权策略。建议先导出备份。"
-                    if(selected.isEmpty())toast("没有适用的 GPU 或通用设置")
+                    val notice=if(restrictedCpu) "仅导入${if(downOnlyCpu) "本机各簇 CPU Max、" else ""}GPU 和通用设置。已跳过 ${lines.size-selected.size} 项。" else "将替换对应参数，可能改变调度模式和已授权策略。建议先导出备份。"
+                    if(selected.isEmpty())toast("没有适用的配置项")
                     else ask("导入 ${selected.size} 项配置？",notice,"导入"){
                         mutate("导入配置","conf_import_many",*selected.toTypedArray()){policyData.drafts.clear();policyData.clearCategories()}
                     }
