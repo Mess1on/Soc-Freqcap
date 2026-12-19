@@ -286,7 +286,10 @@ fn probe(root: &Root, pinned: Option<&str>) -> io::Result<Option<Device>> {
 }
 
 fn floor(gpu: &GpuSnapshot, target: i64) -> bool {
-    !gpu.min_hz.is_some_and(|lo| lo > gpu.hw_min && target <= lo)
+    match gpu.min_hz {
+        Some(lo) => lo <= gpu.hw_min || target > lo,
+        None => true,
+    }
 }
 
 pub(crate) fn release_check(root: &Root, row: &Row, node: Node) -> io::Result<()> {
@@ -295,6 +298,7 @@ pub(crate) fn release_check(root: &Root, row: &Row, node: Node) -> io::Result<()
     let target = g.decode(row.before).ok_or_else(invalid)?;
     let current = g.max_hz.ok_or_else(invalid)?;
     if g.path != row.path || device.node != Some(node) || !floor(&g, target)
+        || device.other.is_some_and(|(_, hz)| hz < current)
         || (row.before != 0 && target <= current) || g.snap(current) != Some(current) {
         return Err(invalid());
     }
@@ -337,7 +341,8 @@ impl Engine {
             return result(Status::Pending);
         }
         let other = device.other.map_or(current, |(_, hz)| hz.min(current));
-        if other <= target {
+        let unlimited = node.raw == 0 && matches!(g.axis, GpuAxis::Hz | GpuAxis::Mhz);
+        if other < target || (other == target && !unlimited) {
             self.gpu_errors = 0;
             return Ok(Outcome::new(if other == target { Status::Matched } else { Status::Lower }, target, Some(other)));
         }

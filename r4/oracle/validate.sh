@@ -31,6 +31,8 @@ bin=r4/runtime/target/release/socfreqd-runtime
 rust-anything app replay build/cli --build "$PWD/$bin" | tee out/r4/direct-cli.txt
 grep -F '12/12 cases passed' out/r4/direct-cli.txt
 python3 r4/oracle/cli_diff.py "$bin" | tee out/r4/cli-diff.txt
+SF_RESOURCES_ORACLE="$PWD/build/whole/original" SF_RESOURCES_CANDIDATE="$PWD/$bin" \
+  cargo test --manifest-path r4/resources/Cargo.toml --test cli -- --test-threads=1 | tee out/r4/resources-ab.txt
 ndkbin="$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin"
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$ndkbin/aarch64-linux-android29-clang"
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS='-C target-feature=+crt-static -C relocation-model=static -C link-arg=-static -C link-arg=-Wl,-z,max-page-size=16384'

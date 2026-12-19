@@ -36,10 +36,10 @@ pub fn topology(paths:&Paths)->Vec<Topology>{
 }
 #[derive(Default,Clone,Copy,Debug,PartialEq,Eq)]
 struct Hist { prev:Option<(i64,i64)>, n:usize, freq:[i64;5], load:[i64;5] }
+pub type Load = fn(i64,i64,i64,i64)->i32;
+#[cfg(test)]
 fn percentage((total,idle):(i64,i64),(pt,pi):(i64,i64))->i64 {
-    let dt=i128::from(total)-i128::from(pt);let di=i128::from(idle)-i128::from(pi);
-    if dt<=0 || di<0 {return 0;}
-    ((dt-di)*100/dt).clamp(0,100) as i64
+    i64::from(crate::load::core_load_pct(total,idle,pt,pi))
 }
 impl Hist {
     fn push(&mut self,hz:i64,load:i64){
@@ -118,6 +118,9 @@ fn write_state(p:&Paths,rows:&[Hist;MAX])->io::Result<()> {
 }
 /// A plain `export` reads the existing window; only `cores` advances it.
 pub fn report(p:&Paths, update:bool)->String {
+    report_with(p, update, crate::load::core_load_pct)
+}
+pub fn report_with(p:&Paths, update:bool, load_fn:Load)->String {
     let lock=locked(p);
     let mut rows=decode(&read(&p.runtime.join("cores.state"),65536),mono_ms());
     let mut list=topology(p);let cached=!list.is_empty();
@@ -148,7 +151,7 @@ pub fn report(p:&Paths, update:bool)->String {
         let h=&mut rows[id];
         let load=if update {
             let sample=samples[id].unwrap_or_default();
-            let v=h.prev.filter(|_|have).map_or(0,|old|percentage(sample,old));
+            let v=h.prev.filter(|_|have).map_or(0,|old|i64::from(load_fn(sample.0,sample.1,old.0,old.1)));
             h.push(cur,v);if have {h.prev=Some(sample);}v
         }else{h.load[..h.n].last().copied().unwrap_or_default()};
         let (lo,hi)=h.range(cur);

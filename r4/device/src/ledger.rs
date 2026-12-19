@@ -49,10 +49,12 @@ impl Row {
             wanted: decimal(t[3])?, cpu, id,
             until: t.get(5).map_or(Ok(0), |v| decimal(v))?, preparing: t.len() == 9,
         };
+        let allowed = if cpu { cpu::id(&row.path).is_some() } else { gpu::allowed(&row.path) };
         if (id.1 == 0 && id.0 != 0)
-            || (row.preparing && (t[8] != "P" || !cpu || id.1 == 0 || row.until == 0))
+            || (row.preparing && (t[8] != "P" || !cpu || id.1 == 0 || row.until == 0
+                || row.wanted >= row.previous || row.previous > row.before))
             || (cpu && (row.before == 0 || row.previous == 0 || row.wanted == 0))
-            || (!row.obsolete() && if cpu { cpu::id(&row.path).is_none() } else { !gpu::allowed(&row.path) }) {
+            || (!row.obsolete() && !allowed) {
             return Err(invalid());
         }
         Ok(row)

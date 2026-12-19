@@ -26,7 +26,7 @@ fn read_num(data: &[u8]) -> i64 {
     if !data.first().is_some_and(u8::is_ascii_digit) {
         return -1;
     }
-    data.iter().take_while(|c| c.is_ascii_digit()).fold(0, |n, &c| {
+    data.iter().take_while(|c| c.is_ascii_digit()).fold(0i64, |n, &c| {
         n.saturating_mul(10).saturating_add(i64::from(c - b'0'))
     })
 }
@@ -156,4 +156,79 @@ pub fn probe(argv: &[String]) -> i32 {
     let _ = writeln!(io::stdout().lock(), "{line}");
     events.stop();
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arguments_preserve_strtol_edges_and_silent_exit() {
+        assert_eq!(probe(&[]), 2);
+        assert_eq!(probe(&["auto".into()]), 2);
+        assert_eq!(probe(&["unknown".into(), "1".into()]), 2);
+        for text in ["0", "31", "-1", "1 ", " +", "3s", "1.0", "999999999999999999999"] {
+            assert_eq!(probe(&["auto".into(), text.into()]), 2);
+        }
+        for (name, mode) in [("poll", 0), ("auto", 1), ("ebpf", 2), ("perf", 3)] {
+            let input = [name.to_string(), "\t+030".to_string()];
+            assert_eq!(args(&input), Some((name, mode, 30)));
+        }
+        assert_eq!(read_num(b"12kHz\n"), 12);
+        assert_eq!(read_num(b" 42"), -1);
+        assert_eq!(read_num(b"9999999999999999999999"), i64::MAX);
+    }
+
+    #[derive(Default)]
+    struct Fake {
+        time: u64,
+        waits: Vec<i32>,
+        interrupt: bool,
+    }
+
+    impl Host for Fake {
+        fn ms(&self) -> Result<u64> {
+            Ok(self.time)
+        }
+        fn usage(&self) -> (i64, i64) {
+            (self.time as i64 / 5, self.waits.len() as i64)
+        }
+        fn maximum(&self, policy: usize, access: bool) -> Option<i64> {
+            if policy != 0 {
+                assert!(access);
+                return None;
+            }
+            assert_eq!(access, self.time == 0);
+            Some(if self.time == 0 { 200 } else { 100 })
+        }
+        fn wait(&mut self, fd: i32, timeout: i32) -> Result<bool> {
+            assert_eq!(fd, -1);
+            self.waits.push(timeout);
+            if std::mem::take(&mut self.interrupt) {
+                return Err(libc::EINTR);
+            }
+            self.time += timeout as u64;
+            Ok(false)
+        }
+    }
+
+    #[test]
+    fn poll_cadence_counts_changes_and_retries_interruption() {
+        let mut fake = Fake { interrupt: true, ..Fake::default() };
+        let mut events = Events::start(0);
+        let line = run(&mut fake, &mut events, "poll", 0, 1);
+        assert_eq!(fake.waits, [350, 350, 350, 300]);
+        assert_eq!(line, "requested=poll backend=poll errno=0 ms=1000 seen=0 lost=0 mask=0 event_wakes=0 checks=3 poll_changes=1 task_us=200 vcsw=4");
+    }
+
+    #[test]
+    fn forced_mode_never_masquerades_as_poll() {
+        let mut fake = Fake::default();
+        let mut events = Events::start(0);
+        events.state.error = libc::EPERM;
+        assert_eq!(run(&mut fake, &mut events, "ebpf", 2, 1), "requested=ebpf backend=unavailable errno=1");
+        assert!(fake.waits.is_empty());
+        let line = run(&mut fake, &mut events, "auto", 1, 1);
+        assert!(line.starts_with("requested=auto backend=poll errno=1 ms=1000 "));
+    }
 }

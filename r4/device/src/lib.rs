@@ -208,7 +208,7 @@ impl Engine {
         &mut self, path: &str, original: Node, target: i64, submitted: bool,
         decode: impl Fn(i64) -> Option<i64>,
     ) -> io::Result<Outcome> {
-        let got = self.readback(path, original, submitted && cpu::id(path).is_some());
+        let got = self.readback(path, original, submitted);
         let actual = got.and_then(|n| decode(n.raw));
         let status = if !submitted {
             Status::Rejected
@@ -262,5 +262,60 @@ impl Engine {
         }
         let Some(got) = self.readback(&row.path, node, row.cpu) else { return Ok(false) };
         Ok(got.raw == row.before || (row.cpu && got.raw > row.wanted))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs as files;
+    use std::os::unix::fs::DirBuilderExt;
+
+    // Exercise actual opened descriptors and durable stages without shipping
+    // a test hook or any production path/command override.
+    #[test]
+    fn write_race_and_unavailable_readback_preserve_authority() -> io::Result<()> {
+        const PATH: &str = "/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq";
+        let dir = std::env::temp_dir().join(format!("sf-race-{}-{}", std::process::id(), now_ms()));
+        files::DirBuilder::new().mode(0o700).create(&dir)?;
+        let base = dir.canonicalize()?;
+        let max = base.join(&PATH[1..]);
+        let saved = base.join("dev/soc_freqcap/caps.saved");
+        files::create_dir_all(max.parent().unwrap())?;
+        files::write(max.with_file_name("scaling_min_freq"), "400")?;
+        files::write(&max, "2000")?;
+        let mut e = Engine::new(&base)?;
+        e.recover()?;
+        let n = e.root.node(PATH)?;
+        let submitted = e.journal.submit(&e.root, PATH, n, 1600, || {
+            assert!(files::read_to_string(&saved)?.ends_with(" P\n"));
+            files::write(&max, "1600") // another writer supplied the wanted value
+        })?;
+        assert!(!submitted);
+        assert!(!saved.exists());
+        assert!(e.handoff()?.is_empty());
+        assert_eq!(files::read_to_string(&max)?, "1600");
+
+        files::write(&max, "2000")?;
+        assert!(e.journal.submit(&e.root, PATH, n, 1600, || Ok(()))?);
+        let offline = base.join("detached");
+        files::rename(&max, &offline)?;
+        let result = e.outcome(PATH, n, 1600, true, Some)?;
+        assert_eq!(result.status, Status::Pending);
+        assert_eq!(result.actual, None);
+        assert_eq!(e.pending().settling, 1);
+        assert!(!files::read_to_string(&saved)?.ends_with(" P\n"));
+        files::rename(&offline, &max)?;
+        let current = e.root.node(PATH)?;
+        assert!(matches!(e.sync(PATH, current)?, Ownership::Confirmed));
+        let previous = files::read_to_string(&saved)?;
+        assert!(!e.journal.submit(&e.root, PATH, current, 1200, || {
+            Err(io::ErrorKind::PermissionDenied.into())
+        })?);
+        assert_eq!(files::read_to_string(&saved)?, previous);
+        assert!(e.handoff()?.is_empty());
+        assert_eq!(files::read_to_string(&max)?, "2000\n");
+        drop(e);
+        files::remove_dir_all(dir)
     }
 }

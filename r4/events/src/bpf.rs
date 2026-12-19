@@ -7,6 +7,12 @@ use crate::{errno, Result, GAP, N};
 use std::mem::size_of;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
+// UAPI __NR_bpf. Older bionic libc bindings omit this syscall constant.
+#[cfg(target_arch = "x86_64")]
+const SYS_BPF: libc::c_long = 321;
+#[cfg(target_arch = "aarch64")]
+const SYS_BPF: libc::c_long = 280;
+
 const MAP_CREATE: u32 = 0;
 const MAP_LOOKUP_ELEM: u32 = 1;
 const MAP_UPDATE_ELEM: u32 = 2;
@@ -119,9 +125,7 @@ fn pair(low: u32, high: u32) -> u64 {
 // the command until this synchronous call returns. No kernel-held pointers.
 unsafe fn bpf(command: u32, attr: &Attr) -> Result<i32> {
     // SAFETY: the command-specific buffers are checked by the caller.
-    let rc = unsafe {
-        libc::syscall(libc::SYS_bpf, command, attr.as_ptr(), size_of::<Attr>())
-    } as i32;
+    let rc = unsafe { libc::syscall(SYS_BPF, command, attr.as_ptr(), size_of::<Attr>()) } as i32;
     if rc < 0 {
         Err(errno(std::io::Error::last_os_error()))
     } else {

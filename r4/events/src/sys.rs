@@ -135,13 +135,19 @@ impl PerfAttr {
     }
 }
 
+// UAPI __NR_perf_event_open for the LP64 targets allowed in lib.rs.
+#[cfg(target_arch = "x86_64")]
+const SYS_PERF_EVENT_OPEN: libc::c_long = 298;
+#[cfg(target_arch = "aarch64")]
+const SYS_PERF_EVENT_OPEN: libc::c_long = 241;
+
 pub(crate) fn perf(id: u32, cpu: usize, raw: bool) -> Result<OwnedFd> {
     let attr = PerfAttr::new(id, raw);
     // SAFETY: the 64-byte initialized attr lives across the syscall. No pid,
     // group or untrusted flags; the id and CPU are validated before this call.
     let fd = unsafe {
         libc::syscall(
-            libc::SYS_perf_event_open,
+            SYS_PERF_EVENT_OPEN,
             &attr as *const PerfAttr,
             -1_i64,
             cpu,

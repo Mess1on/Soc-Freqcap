@@ -313,3 +313,145 @@ impl Events {
         self.state.slots = [Slot::default(); N];
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn disabled_invalid_and_double_stop_never_open_a_tracepoint() {
+        let mut e = Events::start(0);
+        e.target(1, 100);
+        assert_eq!((e.backend(), e.fd(), e.drain(), e.error()), (0, -1, 0, 0));
+        e.stop();
+        e.stop();
+        for mode in [-1, 4, i32::MAX] {
+            let e = Events::start(mode);
+            assert_eq!((e.fd(), e.backend(), e.error()), (-1, 0, libc::EINVAL));
+        }
+    }
+
+    #[test]
+    fn requested_and_actual_backends_do_not_share_numbering() {
+        for (mode, fail_bpf, fail_perf, calls, expected) in [
+            (1, false, false, "b", (Some(1), 0)),
+            (1, true, false, "bp", (Some(2), libc::EPERM)),
+            (1, true, true, "bp", (None, libc::EACCES)),
+            (2, true, false, "b", (None, libc::EPERM)),
+            (3, false, true, "p", (None, libc::EACCES)),
+            (3, false, false, "p", (Some(2), 0)),
+        ] {
+            let mut path = String::new();
+            let got = select(mode, |bpf| {
+                path.push(if bpf { 'b' } else { 'p' });
+                if bpf && fail_bpf {
+                    Err(libc::EPERM)
+                } else if !bpf && fail_perf {
+                    Err(libc::EACCES)
+                } else {
+                    Ok(if bpf { 1 } else { 2 })
+                }
+            });
+            assert_eq!(got, expected);
+            assert_eq!(path, calls);
+        }
+    }
+
+    #[test]
+    fn r3_threshold_coalescing_and_independent_cpu_masks() {
+        let mut state = State::default();
+        state.slots[6].goal = 2_112_000;
+        assert_eq!(state.filter(6, 2_112_000, 1, true), 0);
+        assert_eq!(state.filter(6, 4_396_800, 2, true), 64);
+        assert_eq!(state.filter(6, 4_396_800, GAP + 1, true), 0);
+        assert_eq!(state.filter(6, 4_396_800, GAP + 2, true), 64);
+        assert_eq!(state.filter(0, 4_396_800, 3, true), 0);
+        assert_eq!(state.filter(u32::MAX, u32::MAX, 4, true), 0);
+        assert_eq!((state.seen, state.lost), (3, 0));
+        state.slots[15].goal = 1;
+        assert_eq!(state.filter(15, 2, GAP + 2, false), 0x8000);
+        assert_eq!(state.seen, 3);
+        state.counts([8, 2]);
+        assert_eq!((state.seen, state.lost, state.error), (8, 2, libc::ENOBUFS));
+    }
+
+    #[test]
+    fn single_bpf_attachment_and_all_perf_sources_follow_hotplug() {
+        let mut sources = [None; N];
+        reconcile(&mut sources, 0b110, true, Ok).unwrap();
+        assert_eq!(sources[1], Some(1));
+        assert_eq!(sources[2], None);
+        reconcile(&mut sources, 0b111, true, |_| Err(libc::EEXIST)).unwrap();
+        assert_eq!(sources[0], None);
+        reconcile(&mut sources, 0b101, true, Ok).unwrap();
+        assert_eq!(&sources[..3], &[Some(0), None, None]);
+        reconcile(&mut sources, 0b111, false, Ok).unwrap();
+        assert_eq!(&sources[..3], &[Some(0), Some(1), Some(2)]);
+        reconcile(&mut sources, 0b010, false, Ok).unwrap();
+        assert_eq!(&sources[..3], &[None, Some(1), None]);
+        assert_eq!(reconcile(&mut sources, 0b011, false, |_| Err(libc::EIO)), Err(libc::EIO));
+    }
+
+    // No sysfs discovery, attachment or kernel event generation. The socket
+    // peer observes closure without relying on potentially reused fd numbers.
+    fn fixture() -> (Events, UnixStream) {
+        let (fd, peer) = UnixStream::pair().unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let mut sources = std::array::from_fn(|_| None);
+        sources[1] = Some(Source { meta: None, _fd: fd.into() });
+        let stream = Stream {
+            sources,
+            driver: Driver::Perf(sys::epoll().unwrap()),
+            layout: Layout { id: 246, cpu: 16, maximum: 12 },
+            page: 4096,
+            check_at: u64::MAX,
+        };
+        (Events { stream: Some(stream), state: State::default() }, peer)
+    }
+
+    #[test]
+    fn stop_or_drop_closes_sources_and_resets_thresholds() {
+        for explicit in [true, false] {
+            let (mut e, mut peer) = fixture();
+            e.target(-1, 90);
+            e.target(16, 90);
+            e.target(6, 90);
+            assert_eq!(e.state.filter(6, 91, 1, true), 64);
+            e.target(6, 90);
+            assert_eq!(e.state.filter(6, 91, 2, true), 0);
+            e.target(6, 80);
+            assert_eq!(e.state.filter(6, 91, 3, true), 64);
+            if explicit {
+                e.stop();
+                assert_eq!((e.fd(), e.backend(), e.seen()), (-1, 0, 3));
+                assert_eq!(e.state.filter(6, 91, GAP + 3, true), 0);
+                assert_eq!(peer.read(&mut [0u8; 1]).unwrap(), 0);
+            }
+            drop(e);
+            assert_eq!(peer.read(&mut [0u8; 1]).unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn corrupted_snapshot_keeps_prior_mask_then_closes_stream() {
+        let (mut e, mut peer) = fixture();
+        e.target(6, 90);
+        let mut map = Mapping::fixture(8192);
+        map.release(1024, 40).unwrap();
+        map.fill(4096, &9u32.to_ne_bytes());
+        map.fill(4096 + 6, &32u16.to_ne_bytes());
+        map.fill(4096 + 8, &20u32.to_ne_bytes());
+        map.fill(4096 + 24, &100u32.to_ne_bytes());
+        map.fill(4096 + 28, &6u32.to_ne_bytes());
+        e.stream.as_mut().unwrap().sources[1].as_mut().unwrap().meta = Some(map);
+        assert_eq!(e.drain(), 64);
+        assert_eq!((e.fd(), e.error(), e.seen(), e.lost()), (-1, libc::EPROTO, 1, 1));
+        assert_eq!(peer.read(&mut [0u8; 1]).unwrap(), 0);
+        assert_eq!(e.drain(), 0);
+        e.state.lost = u64::MAX;
+        e.fault(0);
+        assert_eq!((e.error(), e.lost()), (libc::EIO, u64::MAX));
+    }
+}

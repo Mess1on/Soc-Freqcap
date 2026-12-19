@@ -160,8 +160,9 @@ const HEADER: &str = "req, index, timestamp, cluster, pid, larget_min, smallest_
 
 fn fqm(text: &str, cluster: i64, current: i64, now: i64) -> io::Result<()> {
     let mut lines = text.split_terminator('\n');
-    if !text.ends_with('\n') || !text.starts_with("cnt, ")
-        || !lines.next().is_some_and(|s| s.len() <= 510) || lines.next() != Some(HEADER) {
+    let first = lines.next().ok_or_else(invalid)?;
+    if !text.ends_with('\n') || !first.starts_with("cnt, ")
+        || first.len() > 510 || lines.next() != Some(HEADER) {
         return Err(invalid());
     }
     let mut request = None;

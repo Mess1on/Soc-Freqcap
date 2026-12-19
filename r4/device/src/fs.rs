@@ -37,7 +37,7 @@ pub(crate) fn optional<T>(r: io::Result<T>) -> io::Result<Option<T>> {
 }
 
 const EXTRA: i32 = libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
-const DIRECTORY: i32 = libc::O_DIRECTORY | libc::O_RDONLY;
+const DIRECTORY: i32 = libc::O_DIRECTORY; // O_RDONLY is zero on Linux/Android
 
 fn name(s: &str) -> io::Result<CString> {
     if matches!(s, "" | "." | "..") || s.contains('/') {

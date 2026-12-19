@@ -38,7 +38,39 @@ print('Whole-app obligations check rc='+sys.argv[2],d.keys())
 print('Whole-app gate pending; do not cut over')
 PY
 cp -r "$root/rust/app-cases" "$out/cases"
-$ra app front-door "$root" | tee "$out/front.txt"
+python3 r4/oracle/wire.py project
+unit="$root/rust/core-load-rs"
+$ra bridge "$root" observed-load.c --end-state scaffold --name core-load-rs | tee "$out/bridge-load.txt"
+$ra record "$unit" --inputs "$out/load-inputs.jsonl" | tee "$out/record-load.txt"
+$ra contract "$unit" >"$out/contract-load.txt"
+cp r4/runtime/src/load.rs "$unit/src/port.rs"
+cargo fmt --manifest-path "$unit/Cargo.toml"
+$ra build "$unit"
+$ra diff "$unit" | tee "$out/diff-load.txt"
+$ra bench "$unit" | tee "$out/bench-load.txt"
+$ra gate "$unit" --json | tee "$out/gate-load.json"
+python3 r4/oracle/wire.py wire | tee "$out/front.txt"
+$ra app replay "$root" --build "$PWD/r4/runtime/target/release/socfreqd-runtime" | tee "$out/all-host.txt"
+$ra app replay "$root" --build "qemu-aarch64 $out/socfreqd-preview" | tee "$out/all-arm.txt"
+$ra app replay "$root" --build "$PWD/$root/rust/app/target/debug/socfreqd" --json >"$out/wired.json"
 cp -r "$root/rust/app/src" "$out/front-src"
 cp "$root/rust/app/Cargo.toml" "$out/door-manifest.txt"
 cp "$root/rust/app-cases/replay-report.md" "$out/door-replay.md"
+
+# The independent deliverable gate is never inferred from the lab workflow.
+$ra obligations "$root" --evidence --json >"$out/wired-obligations.json"
+check=0; $ra obligations "$root" --check --json >"$out/wired-check.json" || check=$?
+lift=0; $ra app lift "$root" --json >"$out/lift.json" 2>"$out/lift.err" || lift=$?
+python3 - "$out" "$check" "$lift" <<'PY'
+import json,sys,pathlib
+p=pathlib.Path(sys.argv[1]); d=json.loads((p/'wired-check.json').read_text());r=json.loads((p/'wired.json').read_text());x=json.loads((p/'lift.json').read_text())
+assert not d['waived'] and not d['attested']
+assert r['passed']==r['total'] and r['total']>=21
+assert r['fallback']['cases']==0 and r['fallback']['total']==r['total']
+n={k:len(v) for k,v in d['blocking'].items()};clear=not any(n.values())
+assert (int(sys.argv[2])==0)==clear
+assert bool(x['lifted'])==(int(sys.argv[3])==0)
+summary=dict(checked=n,cmd_replay=r['total'],fallback_count=r['fallback']['cases'],obligations_clear=clear,lifted=x['lifted'],deliverable=clear and x['lifted'])
+print(summary);(p/'whole-summary.json').write_text(json.dumps(summary,indent=2))
+if not summary['deliverable']:print('::warning::Whole-app delivery blocked; see out/r4/wired-check.json and lift.json. No production cutover.')
+PY

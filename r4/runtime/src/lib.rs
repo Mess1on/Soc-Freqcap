@@ -11,6 +11,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub mod config;
 pub mod cores;
+pub mod load;
+pub mod export;
+pub mod policy;
 pub const VERSION: &str = "2.6 R3 Down Only";
 
 pub fn mono_ms() -> i64 {
@@ -128,6 +131,10 @@ pub fn dispatch(p:&Paths,args:&[OsString])->Option<i32> {
         b"ai-context-version" => {let _=writeln!(out,"2");}
         b"monotonic" => {let _=writeln!(out,"{}",mono_ms()/1000);}
         b"cores" => {let _=out.write_all(cores::report(p,true).as_bytes());}
+        b"export" | b"probe" => {
+            let Ok(value)=export::report(p,cmd==b"probe") else {return Some(1);};
+            let _=out.write_all(value.as_bytes());
+        }
         b"ai-active-mode" => {
             let Some(text)=active(p,args.len()==2 && args[1]=="kin-stamp") else {return Some(1);};
             let _=out.write_all(text.as_bytes());
