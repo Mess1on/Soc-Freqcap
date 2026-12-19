@@ -410,7 +410,7 @@ mod tests {
         batch[24..].fill(2 * period);
         assert_eq!(c.learn(&batch, period, false), 0);
         assert_eq!(c.votes, 0);
-        for triple in batch.chunks_exact_mut(3) {
+        for triple in batch.as_chunks_mut::<3>().0 {
             triple.copy_from_slice(&[period, period, period * 2]);
         }
         for _ in 0..6 {
