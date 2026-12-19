@@ -104,6 +104,8 @@ impl Watch {
         for (i,hz) in goals.into_iter().enumerate() {self.stream.target(i as i32,hz);}
         if self.stream.fd()<0{self.fail(now,was);}
     }
+    fn stream_seen(&self)->u64 { self.stream.seen() }
+    fn stream_lost(&self)->u64 { self.stream.lost() }
     fn backend(&self)->&'static str {
         match self.stream.backend(){1=>"ebpf",2=>"perf",_ if self.active=>"poll",_=>"off"}
     }
