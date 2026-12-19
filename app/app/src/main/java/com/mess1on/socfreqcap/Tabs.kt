@@ -8,7 +8,7 @@ internal data class MainTab(val route: String, val title: String, val icon: Stri
 internal val mainTabs = listOf(
     MainTab("home", "首页", "gauge"),
     MainTab("features", "功能", "app"),
-    MainTab("logs", "日志", "log"),
+    MainTab("apps", "应用", "app"),
     MainTab("about", "关于", "info"),
 )
 

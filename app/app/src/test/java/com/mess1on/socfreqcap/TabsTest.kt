@@ -7,9 +7,9 @@ import kotlin.math.roundToInt
 
 class TabsTest {
     @Test fun routesLabelsAndIconsShareOneOrder(){
-        assertEquals(listOf("home","features","logs","about"), mainTabs.map { it.route })
-        assertEquals(listOf("首页","功能","日志","关于"), mainTabs.map { it.title })
-        assertEquals(listOf("gauge","app","log","info"), mainTabs.map { it.icon })
+        assertEquals(listOf("home","features","apps","about"), mainTabs.map { it.route })
+        assertEquals(listOf("首页","功能","应用","关于"), mainTabs.map { it.title })
+        assertEquals(listOf("gauge","app","app","info"), mainTabs.map { it.icon })
         assertEquals(mainTabs.map { it.title },roots.map { it.title })
         assertEquals(mainTabs.map { it.route },roots.map { it.name })
     }
@@ -22,7 +22,7 @@ class TabsTest {
         assertNotSame(roots.last(),wallpaperStack(true,true).first())
     }
     @Test fun actionsStayScopedToTheirPages(){
-        assertEquals(RefreshAction.LOGS,refreshAction(mainTabs[2].route,false,true,false))
+        assertEquals(RefreshAction.BOOK,refreshAction(mainTabs[2].route,false,true,false))
         assertEquals(RefreshAction.RELOAD,refreshAction(mainTabs[1].route,false,true,false))
         for(tab in mainTabs){
             assertEquals(RefreshAction.CONFIRM,refreshAction(tab.route,true,false,false))
@@ -40,7 +40,7 @@ class TabsTest {
             val links=groups.flatMap{it.items}.map{it.route}
             assertEquals(if(cap || restricted)core else core+setOf("threads","tuning"),links.toSet())
             assertEquals(links.size,links.distinct().size)
-            assertTrue(links.none { route->mainTabs.any{it.route==route} })
+            assertTrue(links.filter { it!="apps" }.none { route->mainTabs.any{it.route==route} })
         }
     }
     @Test fun preserveR2R3AndDraftHints(){

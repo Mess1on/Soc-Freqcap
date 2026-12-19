@@ -212,6 +212,7 @@ internal fun MainActivity.drawSettings(){
                 row(this,"后台与休眠",icon="moon"){go("sleep","后台与休眠")}
                 row(this,"AI 调节额度",value=guestUsage.text(),icon="chart"){go("quota","AI 调节额度")}
                 row(this,"守护与配置","运行控制、备份和恢复",icon="sliders"){go("manage","守护管理")}
+                row(this,"运行日志",icon="log"){go("logs","运行日志")}
             }
         }
     }
