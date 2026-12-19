@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+[package]
+name = "sf-resources"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.77"
+publish = false
+
+[dependencies]
+miniz_oxide = "0.8"

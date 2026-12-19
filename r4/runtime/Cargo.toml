@@ -1,0 +1,20 @@
+[package]
+name = "socfreqd-runtime"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+libc = "0.2"
+sf-resources = { path = "../resources" }
+sf-device = { path = "../device" }
+sf-events = { path = "../events" }
+policy_core = { package = "socfreqd-r4-policy-core", path = "../core-crate" }
+
+[profile.release]
+panic = "abort"
+lto = true
+codegen-units = 1
+opt-level = 3
+
+[workspace]

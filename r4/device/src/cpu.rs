@@ -1,0 +1,402 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+use crate::fs::{decimal, invalid, now_ms, optional, Id, Node, Root};
+use crate::{Engine, Outcome, Status};
+use std::io;
+
+pub(crate) const MAX: i64 = 10_000_000;
+const BASE: &str = "/sys/devices/system/cpu";
+const FQM: &str = "/proc/oplus_freqreq_monitor";
+const MSM: [&str; 2] = [
+    "/sys/module/msm_performance/parameters/cpu_max_freq",
+    "/sys/kernel/msm_performance/parameters/cpu_max_freq",
+];
+
+fn dir(id: u32) -> String {
+    format!("{BASE}/cpufreq/policy{id}")
+}
+
+fn max_path(id: u32) -> String {
+    format!("{}/scaling_max_freq", dir(id))
+}
+
+pub(crate) fn id(path: &str) -> Option<u32> {
+    let n: u32 = path.strip_prefix(BASE)?.strip_prefix("/cpufreq/policy")?
+        .strip_suffix("/scaling_max_freq")?.parse().ok()?;
+    (n < 16 && path == max_path(n)).then_some(n)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Policy {
+    pub id: u32,
+    /// Bitmap of related CPUs, including the policy CPU itself.
+    pub members: u32,
+    /// 0 BIG, 1 MID2, 2 MID, 3 LITTLE; equal peaks retain independent IDs.
+    pub tier: usize,
+    pub hw_min: i64,
+    pub hw_max: i64,
+    /// Original validated scaling_available_frequencies for the policy crate.
+    /// Empty if unavailable or malformed. Boost OPPs are not write targets.
+    pub opps: String,
+    pub frequencies: Vec<i64>,
+    pub boost: Vec<i64>,
+}
+
+impl Policy {
+    pub fn snap(&self, target_khz: i64) -> Option<i64> {
+        self.frequencies.iter().copied().rev().find(|&v| v <= target_khz)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CpuSnapshot {
+    pub id: u32,
+    pub min_khz: Option<i64>,
+    pub max_khz: Option<i64>,
+    pub cur_khz: Option<i64>,
+}
+
+fn table(text: &str) -> io::Result<Vec<i64>> {
+    let mut values = Vec::new();
+    for token in text.split_ascii_whitespace() {
+        let v = decimal(token)?;
+        if token.len() > 8 || !(1..=MAX).contains(&v) {
+            return Err(invalid());
+        }
+        values.push(v);
+    }
+    if values.is_empty() {
+        return Err(invalid());
+    }
+    values.sort_unstable();
+    values.dedup();
+    Ok(values)
+}
+
+fn members(text: &str) -> io::Result<u32> {
+    let mut mask = 0;
+    for part in text.split(|c: char| c == ',' || c.is_ascii_whitespace()).filter(|s| !s.is_empty()) {
+        let (a, b) = part.split_once('-').unwrap_or((part, part));
+        let (a, b) = (decimal(a)?, decimal(b)?);
+        if a > b || b >= 16 {
+            return Err(invalid());
+        }
+        for cpu in a..=b {
+            mask |= 1 << cpu;
+        }
+    }
+    if mask == 0 { Err(invalid()) } else { Ok(mask) }
+}
+
+fn policy(root: &Root, id: u32) -> io::Result<Policy> {
+    if id >= 16 {
+        return Err(invalid());
+    }
+    let d = dir(id);
+    let raw = root.text(&format!("{d}/scaling_available_frequencies"), 4094).unwrap_or_default();
+    let frequencies = table(&raw).unwrap_or_default();
+    let maximum = root.number(&format!("{d}/cpuinfo_max_freq")).unwrap_or(0);
+    let hw_max = maximum.max(frequencies.last().copied().unwrap_or(0));
+    if !(1..=MAX).contains(&hw_max) {
+        return Err(invalid());
+    }
+    let mask = root.text(&format!("{d}/related_cpus"), 1023)
+        .and_then(|text| members(&text)).unwrap_or(0);
+    let boost = root.text(&format!("{d}/scaling_boost_frequencies"), 4094)
+        .and_then(|s| table(&s)).unwrap_or_default();
+    Ok(Policy {
+        id, members: mask | (1 << id), tier: 0,
+        hw_min: root.number(&format!("{d}/cpuinfo_min_freq")).unwrap_or(0), hw_max,
+        opps: if frequencies.is_empty() { String::new() } else { raw },
+        frequencies, boost,
+    })
+}
+
+impl Engine {
+    pub fn topology(&self) -> io::Result<Vec<Policy>> {
+        let mut policies: Vec<_> = (0..16).filter_map(|id| policy(&self.root, id).ok()).collect();
+        let mut ladder: Vec<_> = policies.iter().map(|p| p.hw_max).collect();
+        ladder.sort_unstable();
+        ladder.dedup();
+        for p in &mut policies {
+            let above = ladder.iter().filter(|&&v| v > p.hw_max).count();
+            p.tier = if above == 0 { 0 } else if above + 1 == ladder.len() { 3 }
+                else if above == 1 && ladder.len() >= 4 { 1 } else { 2 };
+        }
+        Ok(policies)
+    }
+
+    pub fn cpu(&self, id: u32) -> io::Result<CpuSnapshot> {
+        if id >= 16 {
+            return Err(invalid());
+        }
+        let get = |name: &str| self.root.number(&format!("{}/{name}", dir(id))).ok()
+            .filter(|v| (1..=MAX).contains(v));
+        Ok(CpuSnapshot {
+            id, min_khz: get("scaling_min_freq"), max_khz: get("scaling_max_freq"),
+            cur_khz: get("cpuinfo_cur_freq").or_else(|| get("scaling_cur_freq")),
+        })
+    }
+}
+
+fn msm_allows(text: &str, p: &Policy, current: i64) -> io::Result<()> {
+    let mut seen = 0u32;
+    for field in text.split_ascii_whitespace() {
+        let (cpu, val) = field.split_once(':').ok_or_else(invalid)?;
+        let (cpu, val) = (decimal(cpu)?, decimal(val)?);
+        if cpu >= 16 || seen & (1 << cpu) != 0 {
+            return Err(invalid());
+        }
+        seen |= 1 << cpu;
+        // An off-OPP vote can still round down to the observed maximum.
+        if p.members & (1 << cpu) != 0 && val > 0 && val < p.hw_max
+            && !p.frequencies.iter().chain(&p.boost).any(|&v| current < v && v <= val) {
+            return Err(invalid());
+        }
+    }
+    if seen & p.members == p.members { Ok(()) } else { Err(invalid()) }
+}
+
+const HEADER: &str = "req, index, timestamp, cluster, pid, larget_min, smallest_max, min, max, max_cluster, comm, utc, stack";
+
+fn fqm(text: &str, cluster: i64, current: i64, now: i64) -> io::Result<()> {
+    let mut lines = text.split_terminator('\n');
+    if !text.ends_with('\n') || !text.starts_with("cnt, ")
+        || !lines.next().is_some_and(|s| s.len() <= 510) || lines.next() != Some(HEADER) {
+        return Err(invalid());
+    }
+    let mut request = None;
+    let (mut latest, mut value, mut conflict) = (0, 0, false);
+    for (n, line) in lines.enumerate() {
+        if n >= 2048 || line.len() > 510 {
+            return Err(invalid());
+        }
+        if !line.contains("store_scaling_max_freq") {
+            continue;
+        }
+        let cols: Vec<_> = line.splitn(13, ',').map(str::trim).collect();
+        if cols.len() != 13 || cols[10].is_empty() || cols[11].is_empty()
+            || !cols[12].starts_with("freq_qos_update_request<-store_scaling_max_freq<-") {
+            return Err(invalid());
+        }
+        for i in [1, 4, 5, 6, 7, 9] {
+            cols[i].parse::<i32>().map_err(|_| invalid())?;
+        }
+        let (req, stamp, domain, limit) = (
+            decimal(cols[0])?, decimal(cols[2])?, decimal(cols[3])?, decimal(cols[8])?,
+        );
+        if domain != cluster {
+            continue;
+        }
+        if stamp == 0 || stamp > now || limit == 0 || request.is_some_and(|id| id != req) {
+            return Err(invalid());
+        }
+        request = Some(req);
+        if stamp > latest {
+            latest = stamp;
+            value = limit;
+            conflict = false;
+        } else if stamp == latest && value != limit {
+            conflict = true;
+        }
+    }
+    if !conflict && latest > 0 && now - latest <= 60_000 && value == current {
+        Ok(())
+    } else {
+        Err(invalid())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Evidence {
+    Unmonitored,
+    Regular,
+    Fqm,
+}
+
+/// Neither the monitor nor MSM supplies a restore value. They can only veto.
+fn evidence(root: &Root, p: &Policy, current: i64, off: bool) -> io::Result<Evidence> {
+    let msm = match optional(root.text(MSM[0], 1023))? {
+        Some(t) => Some(t),
+        None => optional(root.text(MSM[1], 1023))?,
+    };
+    let monitor = root.exists(FQM)?;
+    if !monitor && msm.is_none() {
+        return Ok(Evidence::Unmonitored);
+    }
+    let d = dir(p.id);
+    let mask = members(&root.text(&format!("{d}/related_cpus"), 1023)?)?;
+    if mask != p.members {
+        return Err(invalid());
+    }
+    if let Some(text) = msm {
+        msm_allows(&text, p, current)?;
+    }
+    if !monitor {
+        return Ok(Evidence::Unmonitored);
+    }
+    let mut cluster = None;
+    for cpu in 0..16 {
+        if mask & (1 << cpu) != 0 {
+            let c = root.number(&format!("{BASE}/cpu{cpu}/topology/cluster_id"))?;
+            if cluster.replace(c).is_some_and(|prev| prev != c) {
+                return Err(invalid());
+            }
+        }
+    }
+    match root.text(&format!("{FQM}/fqm_enable"), 31)?.trim_end() {
+        "enabled=0" if !off
+            && p.frequencies.first() == Some(&p.hw_min)
+            && p.frequencies.last() == Some(&current)
+            && p.boost.first().is_some_and(|&v| v > current)
+            && p.boost.last() == Some(&p.hw_max)
+            && root.text(&format!("{d}/boost"), 30)?.trim_end() == "0"
+            && root.text(&format!("{BASE}/cpufreq/boost"), 30)?.trim_end() == "0" => Ok(Evidence::Regular),
+        "enabled=1" if root.number(&format!("{FQM}/fqm_dump_enable"))? == 1 => {
+            let text = root.text(&format!("{FQM}/fqm_dump"), 2050 * 511)?;
+            fqm(&text, cluster.ok_or_else(invalid)?, current, now_ms())?;
+            Ok(Evidence::Fqm)
+        }
+        _ => Err(invalid()),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Sample {
+    since: i64,
+    id: Id,
+    value: i64,
+    evidence: Evidence,
+    mask: u32,
+}
+
+fn stable(slot: &mut Option<Sample>, mut sample: Sample, now: i64) -> bool {
+    if let Some(previous) = *slot {
+        sample.since = previous.since;
+        let age = now.saturating_sub(previous.since);
+        if sample == previous && (0..=6500).contains(&age) {
+            return age >= 200;
+        }
+    }
+    *slot = Some(Sample { since: now, ..sample });
+    false
+}
+
+fn floor(root: &Root, p: &Policy, node: Node, target: i64) -> io::Result<()> {
+    let lo = root.number(&format!("{}/scaling_min_freq", dir(p.id)))?;
+    if p.hw_min > 0 && p.hw_min <= lo && lo < target && target < node.raw && node.raw <= p.hw_max {
+        Ok(())
+    } else {
+        Err(invalid())
+    }
+}
+
+pub(crate) fn release_check(root: &Root, id: u32, before: i64) -> io::Result<()> {
+    let lo = root.number(&format!("{}/scaling_min_freq", dir(id)))?;
+    if lo > 0 && lo < before && before <= MAX { Ok(()) } else { Err(invalid()) }
+}
+
+impl Engine {
+    /// One normal-state evaluation. Clamp to a validated regular OPP; a
+    /// looser new goal never undoes a previous, tighter application.
+    pub fn apply_cpu(&mut self, id: u32, target_khz: i64) -> io::Result<Outcome> {
+        if id >= 16 {
+            return Err(invalid());
+        }
+        let path = max_path(id);
+        let index = id as usize;
+        let node = match self.root.node(&path) {
+            Ok(n) if (1..=MAX).contains(&n.raw) => n,
+            _ => {
+                self.samples[index] = None;
+                return Ok(Outcome::new(Status::Unconfirmed, 0, None));
+            }
+        };
+        let p = policy(&self.root, id)?;
+        let goal = p.snap(target_khz).unwrap_or(0);
+        let result = |s| Ok(Outcome::new(s, goal, Some(node.raw)));
+        if !self.can_apply()? {
+            self.samples[index] = None;
+            return result(Status::Pending);
+        }
+        let owner = self.sync(&path, node)?;
+        if goal == 0 || target_khz > MAX {
+            self.samples[index] = None;
+            return result(Status::Floor);
+        }
+        if node.raw <= goal || matches!(owner, super::Ownership::Pending) {
+            self.samples[index] = None;
+            return result(if node.raw < goal { Status::Lower }
+                else if matches!(owner, super::Ownership::Pending) { Status::Pending }
+                else { Status::Matched });
+        }
+        if floor(&self.root, &p, node, goal).is_err() {
+            self.samples[index] = None;
+            return result(Status::Floor);
+        }
+        if !node.writable() {
+            self.samples[index] = None;
+            return result(Status::Locked);
+        }
+        let now = now_ms();
+        if now <= 0 || now < self.resume_at {
+            self.samples[index] = None;
+            return result(Status::Pending);
+        }
+        let off = self.screen_off;
+        let proof = if matches!(owner, super::Ownership::New) && node.raw != p.hw_max {
+            let Ok(proof) = evidence(&self.root, &p, node.raw, off) else {
+                self.samples[index] = None;
+                return result(Status::Pending);
+            };
+            let sample = Sample { since: now, id: node.id, value: node.raw, evidence: proof, mask: p.members };
+            if !stable(&mut self.samples[index], sample, now) {
+                return result(Status::Pending);
+            }
+            Some(proof)
+        } else {
+            None
+        };
+        self.samples[index] = None;
+        let root = &self.root;
+        let submitted = self.journal.submit(root, &path, node, goal, || {
+            if policy(root, id)? != p {
+                return Err(invalid());
+            }
+            if let Some(expected) = proof {
+                if evidence(root, &p, node.raw, off)? != expected {
+                    return Err(invalid());
+                }
+            }
+            floor(root, &p, node, goal)
+        })?;
+        self.outcome(&path, node, goal, submitted, Some)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ring_uses_latest_independent_max_only() {
+        let row = |stamp, max| format!("7, 3, {stamp}, 1, 44, 0, 42, 0, {max}, 1, owner, time, freq_qos_update_request<-store_scaling_max_freq<-other\n");
+        let dump = format!("cnt, 2\n{HEADER}\n{}{}", row(90, 54), row(70, 42));
+        assert!(fqm(&dump, 1, 54, 95).is_ok());
+        assert!(fqm(&dump, 1, 42, 95).is_err());
+        assert!(fqm(&dump, 1, 54, 89).is_err());
+        assert!(fqm(&dump, 1, 54, 60091).is_err());
+        assert!(fqm(&format!("{dump}{}", row(90, 33)), 1, 54, 95).is_err());
+        assert!(fqm(&dump.replace("update_request", "unknown"), 1, 54, 95).is_err());
+    }
+
+    #[test]
+    fn stable_sample_is_bound_to_time_and_identity() {
+        let mut slot = None;
+        let s = Sample { since: 100, id: Id(1, 2), value: 54, mask: 3, evidence: Evidence::Regular };
+        assert!(!stable(&mut slot, s, 100));
+        assert!(!stable(&mut slot, s, 299));
+        assert!(stable(&mut slot, s, 300));
+        assert!(!stable(&mut slot, s, 6601));
+        assert!(!stable(&mut slot, Sample { id: Id(1, 3), ..s }, 6900));
+    }
+}

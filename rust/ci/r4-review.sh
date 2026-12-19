@@ -9,10 +9,15 @@ root=build/whole
 mkdir -p "$root/rust"
 cp -r src "$root/src"
 cp rust/obligations-source.toml "$root/rust/"
-# Read-only commands only. This snapshot uses the already-built baseline;
-# a distinct post-parity replay is required before any Android cutover.
-cp build/ref "$root/original"
+# Use the R3 post-parity program; never run a new command against old Beta4.
+bash r4/oracle/validate.sh
 cp build/cli.jsonl "$out/inputs.jsonl"
+python3 - "$out/inputs.jsonl" <<'PY'
+import json,sys
+with open(sys.argv[1],'a') as f:
+ for i,(args,data) in enumerate([(['probe_min'],''),(['score'],'120\tres/mipmap-hdpi/ic_launcher.png\n32\tres/drawable/logo.png\n'),(['score'],'图标\n'+'a'*300+'\nres/mipmap-mdpi/icon.webp\n'),(['labels'],'bad\napp.t\t/no.apk\n'),(['iconpath'],''),(['icon','/nonexistent.apk'],''),(['cap-probe','bad','1'],''),(['cap-probe','poll','0'],''),(['cap-probe','ebpf','31'],'')]):
+  f.write(json.dumps(dict(name=f'r3-cli-{i}',args=args,stdin=data))+'\n')
+PY
 ra=rust-anything
 $ra --version | tee "$out/tool.txt"
 $ra app front-door --help >"$out/front-help.txt"

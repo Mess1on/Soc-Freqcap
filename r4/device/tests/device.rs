@@ -1,0 +1,289 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+use sf_device::{Engine, GpuAxis, Status};
+use std::fs;
+use std::io;
+use std::os::unix::fs::{symlink, DirBuilderExt, MetadataExt};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+const MAX0: &str = "sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq";
+const MAX6: &str = "sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq";
+const MIN6: &str = "sys/devices/system/cpu/cpufreq/policy6/scaling_min_freq";
+const JOURNAL: &str = "dev/soc_freqcap/caps.saved";
+const KGSL: &str = "sys/class/kgsl/kgsl-3d0";
+const MSM: &str = "sys/module/msm_performance/parameters/cpu_max_freq";
+
+struct Fixture(PathBuf);
+
+impl Fixture {
+    fn new() -> io::Result<Self> {
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("sf-device-{}-{n}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&path)?;
+        Ok(Self(path.canonicalize()?))
+    }
+
+    fn put(&self, path: &str, text: &str) -> io::Result<()> {
+        let dest = self.0.join(path);
+        fs::DirBuilder::new().mode(0o700).recursive(true).create(dest.parent().unwrap())?;
+        fs::write(dest, text)
+    }
+
+    fn read(&self, path: &str) -> io::Result<String> {
+        fs::read_to_string(self.0.join(path))
+    }
+
+    fn engine(&self) -> io::Result<Engine> {
+        Engine::new(&self.0)
+    }
+
+    fn cpu() -> io::Result<Self> {
+        let f = Self::new()?;
+        for (id, members, low, high, min, max, table) in [
+            (0, "0-5", 384000, 3628800, 787200, 3628800, "384000 787200 1900800 1996800 2112000 2227200 3628800"),
+            (6, "6 7", 768000, 4608000, 883200, 4396800, "768000 883200 2112000 2438400 3398400 4396800"),
+        ] {
+            let dir = format!("sys/devices/system/cpu/cpufreq/policy{id}");
+            f.put(&format!("{dir}/related_cpus"), members)?;
+            f.put(&format!("{dir}/scaling_available_frequencies"), table)?;
+            for (name, value) in [("cpuinfo_min_freq", low), ("cpuinfo_max_freq", high),
+                ("scaling_min_freq", min), ("scaling_max_freq", max)] {
+                f.put(&format!("{dir}/{name}"), &format!("{value}\n"))?;
+            }
+        }
+        for cpu in [6, 7] {
+            f.put(&format!("sys/devices/system/cpu/cpu{cpu}/topology/cluster_id"), "1\n")?;
+        }
+        f.put("sys/devices/system/cpu/cpufreq/boost", "0\n")?;
+        f.put("sys/devices/system/cpu/cpufreq/policy6/boost", "0\n")?;
+        f.put("sys/devices/system/cpu/cpufreq/policy6/scaling_boost_frequencies", "4512000 4608000\n")?;
+        f.put("proc/oplus_freqreq_monitor/fqm_enable", "enabled=0\n")?;
+        f.put(MSM, "6:2147483647 7:2147483647\n")?;
+        Ok(f)
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn six_plus_two_regular_peak_not_boost_handback() -> io::Result<()> {
+    let f = Fixture::cpu()?;
+    let mut e = f.engine()?;
+    let policies = e.topology()?;
+    assert_eq!(policies.len(), 2);
+    assert_eq!((policies[0].id, policies[0].tier, policies[0].members), (0, 3, 63));
+    let big = &policies[1];
+    assert_eq!((big.id, big.tier, big.members, big.hw_max), (6, 0, 192, 4608000));
+    f.put(&MAX6.replace("max_freq", "cur_freq"), "1017600")?;
+    assert_eq!(e.cpu(6)?.cur_khz, Some(1017600));
+    f.put(&MAX6.replace("scaling_max", "cpuinfo_cur"), "1497600")?;
+    assert_eq!(e.cpu(6)?.cur_khz, Some(1497600));
+    let little = e.apply_cpu(0, policies[0].hw_max * 55 / 100)?;
+    assert_eq!((little.status, little.actual), (Status::Applied, Some(1900800)));
+    assert_eq!(e.apply_cpu(0, 1996800)?.status, Status::Lower);
+    let target = big.hw_max * 46 / 100;
+    assert_eq!(e.apply_cpu(6, target)?.status, Status::Pending);
+    std::thread::sleep(Duration::from_millis(215));
+    let cap = e.apply_cpu(6, target)?;
+    assert_eq!((cap.status, cap.actual), (Status::Applied, Some(2112000)));
+    assert_eq!(e.apply_cpu(6, 2438400)?.status, Status::Lower);
+    assert_eq!(f.read(MIN6)?, "883200\n");
+    assert!(f.read(JOURNAL)?.contains("4396800 2112000 2112000 1 0 "));
+    assert!(e.handoff()?.is_empty());
+    assert_eq!(f.read(MAX6)?, "4396800\n");
+    assert_eq!(f.read(MAX0)?, "3628800\n");
+    assert!(!f.0.join(JOURNAL).exists());
+    Ok(())
+}
+
+#[test]
+fn lower_matched_floor_and_msm_never_claimed() -> io::Result<()> {
+    let f = Fixture::cpu()?;
+    let mut e = f.engine()?;
+    for (v, how) in [("1977600", Status::Lower), ("2112000", Status::Matched)] {
+        f.put(MAX6, v)?;
+        assert_eq!(e.apply_cpu(6, 2112000)?.status, how);
+        assert!(e.handoff()?.is_empty());
+        assert_eq!(f.read(MAX6)?, v);
+    }
+    f.put(MAX6, "4396800")?;
+    f.put(MIN6, "2112000")?;
+    assert_eq!(e.apply_cpu(6, 2112000)?.status, Status::Floor);
+    f.put(MIN6, "883200")?;
+    f.put(MSM, "6:2147483647 7:4396801")?;
+    assert_eq!(e.apply_cpu(6, 2112000)?.status, Status::Pending);
+    std::thread::sleep(Duration::from_millis(215));
+    assert_eq!(e.apply_cpu(6, 2112000)?.status, Status::Pending);
+    assert_eq!(f.read(MAX6)?, "4396800");
+    assert!(e.pending().is_empty());
+    Ok(())
+}
+
+#[test]
+fn masked_then_visible_after_restart() -> io::Result<()> {
+    let f = Fixture::cpu()?;
+    let mut e = f.engine()?;
+    assert!(e.apply_cpu(0, 2227200)?.submitted);
+    assert!(e.apply_cpu(0, 1900800)?.submitted);
+    f.put(MAX0, "1700000")?;
+    assert!(e.handoff()?.only_masked());
+    drop(e);
+    let mut e = f.engine()?;
+    assert!(e.recover()?.only_masked());
+    assert_eq!(f.read(MAX0)?, "1700000");
+    f.put(MAX0, "1900800")?;
+    assert!(e.handoff()?.is_empty());
+    assert_eq!(f.read(MAX0)?, "3628800\n");
+    Ok(())
+}
+
+#[test]
+fn gone_or_unreadable_is_not_replacement() -> io::Result<()> {
+    let f = Fixture::cpu()?;
+    let mut e = f.engine()?;
+    assert!(e.apply_cpu(0, 1900800)?.submitted);
+    f.put(MAX0, "not a readback")?;
+    assert_eq!(e.handoff()?.records, 1);
+    let old = f.0.join("offline");
+    fs::rename(f.0.join(MAX0), &old)?;
+    assert_eq!(e.handoff()?.records, 1);
+    f.put(MAX0, "1900800")?;
+    assert!(e.handoff()?.is_empty());
+    assert_eq!(f.read(MAX0)?, "1900800");
+    Ok(())
+}
+
+#[test]
+fn prepare_is_not_submission_or_a_license_to_raise() -> io::Result<()> {
+    let f = Fixture::cpu()?;
+    let m = fs::metadata(f.0.join(MAX0))?;
+    let ids = format!("{} {}", m.dev(), m.ino());
+    f.put(MAX0, "1900800")?;
+    f.put(JOURNAL, &format!("/{MAX0} 3628800 3628800 1900800 1 999 {ids} P\n"))?;
+    assert!(f.engine()?.recover()?.is_empty());
+    assert_eq!(f.read(MAX0)?, "1900800");
+    f.put(JOURNAL, &format!("/{MAX0} 3628800 1900800 1000000 1 999 {ids} P\n"))?;
+    assert!(f.engine()?.recover()?.is_empty());
+    assert_eq!(f.read(MAX0)?, "3628800\n");
+    // A successfully submitted CPU write never expires by clock alone.
+    f.put(JOURNAL, &format!("/{MAX0} 3628800 3628800 1900800 1 1 {ids}\n"))?;
+    let mut e = f.engine()?;
+    assert_eq!(e.recover()?.settling, 1);
+    f.put(MAX0, "1900800")?;
+    assert!(e.handoff()?.is_empty());
+    assert_eq!(f.read(MAX0)?, "3628800\n");
+    Ok(())
+}
+
+#[test]
+fn legacy_without_identity_and_corruption_fail_closed() -> io::Result<()> {
+    let f = Fixture::cpu()?;
+    f.put(MAX0, "1900800")?;
+    let legacy = format!("/{MAX0} 3628800 1900800 1900800 1\n");
+    f.put(JOURNAL, &format!("{legacy}/{MIN6} 768000 883200 883200 0 0\n"))?;
+    assert_eq!(f.engine()?.recover()?.records, 1);
+    assert_eq!(f.read(MIN6)?, "883200\n");
+    assert_eq!(f.read(MAX0)?, "1900800");
+    for bad in [format!("{legacy}{legacy}"), format!("{legacy}truncated"),
+        "/sys/../victim 3 2 2 0 0 1 1\n".to_string()] {
+        f.put(JOURNAL, &bad)?;
+        assert!(f.engine().is_err());
+        assert_eq!(f.read(JOURNAL)?, bad);
+    }
+    Ok(())
+}
+
+#[test]
+fn reject_competing_owner_unwritable_stage_and_symlinks() -> io::Result<()> {
+    let f = Fixture::cpu()?;
+    let mut e = f.engine()?;
+    e.recover()?;
+    assert!(f.engine()?.apply_cpu(0, 1900800).is_err());
+    fs::create_dir(f.0.join("dev/soc_freqcap/caps.saved.tmp"))?;
+    assert!(e.apply_cpu(0, 1900800).is_err());
+    assert_eq!(f.read(MAX0)?, "3628800\n");
+    fs::remove_file(f.0.join(MAX0))?;
+    symlink(f.0.join(MIN6), f.0.join(MAX0))?;
+    assert!(!e.apply_cpu(0, 1900800)?.submitted);
+    assert_eq!(f.read(MIN6)?, "883200\n");
+    Ok(())
+}
+
+#[test]
+fn mali_hz_unlimited_and_live_floor() -> io::Result<()> {
+    let f = Fixture::new()?;
+    let base = "sys/class/devfreq/13000000.mali";
+    f.put(&format!("{base}/available_frequencies"), "400000000, 1000000000 700000000\n")?;
+    let max = format!("{base}/max_freq");
+    let min = format!("{base}/min_freq");
+    f.put(&max, "0")?;
+    f.put(&min, "700000000")?;
+    let mut e = f.engine()?;
+    assert_eq!(e.gpu()?.unwrap().max_hz, Some(1_000_000_000));
+    assert_eq!(e.apply_gpu(710_000_000)?.status, Status::Floor);
+    f.put(&min, "400000000")?;
+    let got = e.apply_gpu(710_000_000)?;
+    assert_eq!((got.actual, got.status), (Some(700_000_000), Status::Applied));
+    assert_eq!(e.apply_gpu(1_000_000_000)?.status, Status::Lower);
+    drop(e);
+    assert!(f.engine()?.recover()?.is_empty());
+    assert_eq!(f.read(&max)?, "0\n");
+    assert_eq!(f.read(&min)?, "400000000");
+    Ok(())
+}
+
+#[test]
+fn kgsl_mhz_and_reversed_power_levels_never_bypass_a_lower_axis() -> io::Result<()> {
+    let f = Fixture::new()?;
+    let max = format!("{KGSL}/max_clock_mhz");
+    let pwr = format!("{KGSL}/max_pwrlevel");
+    f.put(&format!("{KGSL}/freq_table_mhz"), "300 900 600")?;
+    f.put(&max, "900")?;
+    f.put(&pwr, "2")?;
+    let mut e = f.engine()?;
+    assert_eq!(e.gpu()?.unwrap().axis, GpuAxis::Mhz);
+    assert_eq!(e.apply_gpu(610_000_000)?.status, Status::Lower);
+    assert_eq!(f.read(&max)?, "900");
+    f.put(&pwr, "0")?;
+    assert_eq!(e.apply_gpu(610_000_000)?.status, Status::Applied);
+    assert_eq!(f.read(&max)?, "600\n");
+    f.put(&max, "300")?;
+    assert!(e.handoff()?.is_empty());
+    assert_eq!(f.read(&max)?, "300");
+    fs::remove_file(f.0.join(max))?;
+    assert_eq!(e.gpu()?.unwrap().axis, GpuAxis::PwrLevel);
+    assert_eq!(e.apply_gpu(610_000_000)?.actual, Some(600_000_000));
+    assert_eq!(f.read(&pwr)?, "1\n");
+    assert!(e.handoff()?.is_empty());
+    assert_eq!(f.read(&pwr)?, "0\n");
+    Ok(())
+}
+
+#[test]
+fn mtk_ged_preserves_sparse_indices_and_v2_is_read_only() -> io::Result<()> {
+    let f = Fixture::new()?;
+    let ged = "sys/kernel/ged/hal/custom_upbound_gpu_freq";
+    f.put(ged, "0")?;
+    f.put("proc/gpufreq/gpufreq_opp_dump", "[07] freq = 600000, volt = 12\n[00] freq = 900000, volt = 24\n")?;
+    let mut e = f.engine()?;
+    assert_eq!(e.gpu()?.unwrap().axis, GpuAxis::Ged);
+    assert_eq!(e.apply_gpu(610_000_000)?.status, Status::Applied);
+    assert_eq!(f.read(ged)?, "7\n");
+    assert!(e.handoff()?.is_empty());
+    assert_eq!(f.read(ged)?, "0\n");
+    let limit = "proc/gpufreqv2/limit_table";
+    let row = "1 DEBUG 10 0 1 1 1\n";
+    f.put(limit, row)?;
+    f.put("proc/gpufreqv2/stack_working_opp_table", "[00] freq: 1716000, volt: 10\n[01] freq: 754000, volt: 5\n")?;
+    let g = e.gpu()?.unwrap();
+    assert_eq!((g.axis, g.max_hz, g.min_hz), (GpuAxis::MtkV2, Some(1_716_000_000), Some(754_000_000)));
+    assert_eq!(e.apply_gpu(800_000_000)?.status, Status::Unsupported);
+    assert_eq!(f.read(limit)?, row);
+    Ok(())
+}
