@@ -147,3 +147,172 @@ pub(crate) fn focus(displays: &str, pkg: &str) -> Option<Focus> {
     }
     Some(f)
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Owner {
+    pub pid: i32,
+    pub uid: i32,
+}
+
+fn owner(s: &str) -> Option<Owner> {
+    let uid = number(value(s, "mOwnerUid=")?)?;
+    if !(10_000..20_000).contains(&uid) { return None; }
+    let raw = field(s, "mSession=")?.strip_prefix("Session{")?;
+    let (id, rest) = raw.split_once(' ')?;
+    if !hex(id) { return None; }
+    let (pid, user) = word(rest).strip_suffix('}')?.split_once(':')?;
+    let pid = number(pid)?;
+    let app = user.strip_prefix("u0a");
+    let u = number(app.unwrap_or(user))?;
+    if !(2..=4_194_304).contains(&pid) || (u != uid && (app.is_none() || u != uid - 10_000)) {
+        return None;
+    }
+    Some(Owner { pid, uid })
+}
+
+fn geometry(s: &str) -> Option<()> {
+    let mut frames = s.lines().map(str::trim_start).filter(|x| x.starts_with("Frames:"));
+    let line = frames.next()?;
+    let rect = value(line, "frame=")?;
+    let (x, y) = rect.strip_prefix("[0,0][")?.strip_suffix(']')?.split_once(',')?;
+    (frames.next().is_none() && number(x)? > 0 && number(y)? > 0
+        && value(line, "parent=")? == rect && value(line, "display=")? == rect).then_some(())
+}
+
+pub(crate) fn visible(text: &str, f: &Focus) -> Option<Owner> {
+    if !f.fullscreen { return None; }
+    for (key, app) in [("mCurrentFocus=", false), ("mFocusedApp=", true)] {
+        if field(text, key).is_some_and(|s| !f.matches(s, app, "")) { return None; }
+    }
+    let mut seen = None;
+    for block in blocks(text, "Window #") {
+        let (head, s) = block.split_once('\n')?;
+        let (index, record) = head[8..].split_once(' ')?;
+        number(index)?;
+        if !record.starts_with("Window{") { return None; }
+        let screen = number(value(s, "mDisplayId=")?)?;
+        if !f.matches(record, false, ":") {
+            if seen.is_none() && screen == 0 &&
+                (value(s, "isVisible=")? != "false" || value(s, "isOnScreen=")? != "false") {
+                return None;
+            }
+            continue;
+        }
+        if seen.is_some() || screen != 0 || value(s, "package=")? != f.pkg
+            || !f.matches(field(s, "mActivityRecord=")?, true, "")
+            || !matches!(value(s, "ty=")?, "APPLICATION" | "BASE_APPLICATION")
+            || value(s, "isVisible=")? != "true" || value(s, "isOnScreen=")? != "true"
+            || value(s, "mObscured=")? != "false" || !optional(s, "mViewVisibility=", "0x0")
+            || !optional(s, "mHaveFrame=", "true") || !optional(s, "mHasSurface=", "true")
+            || !optional(s, "mInMultiWindowMode=", "false")
+        {
+            return None;
+        }
+        geometry(s)?;
+        seen = Some(owner(s)?);
+    }
+    seen
+}
+
+const REQUEST: &str = "RequestedLayerState{";
+
+// Return the exact prefix (including any hex token), plus the unparsed suffix.
+fn surface<'a>(s: &'a str, f: &Focus) -> Option<(&'a str, &'a str)> {
+    let base = match s.split_once(' ') {
+        Some((id, rest)) if hex(id) => rest,
+        _ => s,
+    };
+    let (name, tail, size) = if let Some(body) = base.strip_prefix("SurfaceView[") {
+        let (name, tail) = body.split_once(']')?;
+        (name, tail, body.len())
+    } else {
+        let body = base.strip_prefix("SurfaceView - ")?;
+        let end = body.find(|c: char| !(c.is_ascii_alphanumeric() || "_.$/".contains(c)))
+            .unwrap_or(body.len());
+        (&body[..end], &body[end..], body.len())
+    };
+    f.name(name).then_some((&s[..s.len() - size], tail))
+}
+
+fn numeric_prefix(s: &str) -> Option<(i32, &str)> {
+    let digits = s.bytes().take_while(u8::is_ascii_digit).count();
+    Some((number(&s[..digits])?, &s[digits..]))
+}
+
+struct Node<'a> {
+    raw: &'a str,
+    name: &'a str,
+    parent: i32,
+    relative: Option<i32>,
+}
+
+// Six bounded scans, independent of the ordering and size of the tree.
+fn node(list: &str, id: i32, allow_relative: bool) -> Option<Node<'_>> {
+    let mut found = None;
+    for line in list.lines() {
+        let Some(raw) = line.strip_prefix(REQUEST) else { continue };
+        let Some((name, tail)) = raw.rsplit_once('#') else { continue };
+        let Some((n, tail)) = numeric_prefix(tail) else { continue };
+        if n != id { continue; }
+        if found.is_some() || name.contains('#') { return None; }
+        let (parent, mut tail) = numeric_prefix(tail.strip_prefix(" parentId=")?)?;
+        if parent == id { return None; }
+        let mut relative = None;
+        if let Some(s) = tail.strip_prefix(" relativeParentId=") {
+            if !allow_relative { return None; }
+            let (r, rest) = numeric_prefix(s)?;
+            relative = Some(r);
+            tail = rest;
+        }
+        if let Some(s) = tail.strip_prefix(" z=") {
+            let z = s.strip_prefix('-').unwrap_or(s).strip_suffix('}')?;
+            if !(1..=10).contains(&z.len()) || !z.bytes().all(|b| b.is_ascii_digit()) { return None; }
+        } else if tail != "}" { return None; }
+        found = Some(Node { raw: line, name, parent, relative });
+    }
+    found
+}
+
+fn chain(list: &str, f: &Focus, id: i32, leaf: &str, container: &str) -> Option<()> {
+    let child = node(list, id, false)?;
+    let wrap = node(list, child.parent, true)?;
+    let bounds = node(list, wrap.parent, false)?;
+    let vri = node(list, bounds.parent, false)?;
+    let window = node(list, vri.parent, false)?;
+    let activity = node(list, window.parent, false)?;
+    let name = window.name.strip_prefix(&f.window)?.strip_prefix(' ')?;
+    (child.raw == leaf && wrap.raw == container
+        && f.name(bounds.name.strip_prefix("Bounds for - ")?)
+        && wrap.relative.unwrap_or(bounds.parent) == bounds.parent
+        && f.name(vri.name.strip_prefix("VRI-")?) && f.name(name)
+        && f.matches(&activity.raw[REQUEST.len()..], true, "#")).then_some(())
+}
+
+pub(crate) fn layer<'a>(list: &'a str, f: &Focus) -> Option<&'a str> {
+    let (mut base, mut container, mut blast) = (None, None, None);
+    for line in list.lines() {
+        let req = line.strip_prefix(REQUEST);
+        let Some((prefix, suffix)) = surface(req.unwrap_or(line), f) else { continue };
+        let key = (req.is_some(), prefix);
+        if base.replace(key).is_some_and(|prev| prev != key) { return None; }
+        let child = suffix.strip_prefix("(BLAST)").or_else(|| suffix.strip_prefix(" (BLAST)"));
+        let tail = child.unwrap_or(suffix);
+        let id = match tail.strip_prefix('#') {
+            Some(s) if req.is_some() => numeric_prefix(s)?.0,
+            Some(s) => number(s)?,
+            None if req.is_none() && tail.is_empty() => -1,
+            None => return None,
+        };
+        if child.is_some() {
+            if blast.replace((id, line)).is_some() { return None; }
+        } else if container.replace(line).is_some() { return None; }
+    }
+    let name = if base?.0 {
+        let (id, leaf) = blast?;
+        chain(list, f, id, leaf, container?)?;
+        leaf
+    } else {
+        blast.map(|(_, s)| s).or(container)?
+    };
+    (name.len() < 1024 && !name.bytes().any(|c| c.is_ascii_control())).then_some(name)
+}

@@ -131,6 +131,7 @@ impl Config {
               games:BTreeSet::new(),modes:BTreeMap::new(),profile,profile_id,
               cat:[44,55,50,0,100,100].map(|n|([n;4],0)),members:BTreeMap::new(),stamp:0}
     }
+    pub fn raw(&self)->&str { &self.raw }
     pub fn load(p:&Paths)->io::Result<Self> {
         let start=stamp(&p.config());
         let bytes=snapshot(&p.config())?;
