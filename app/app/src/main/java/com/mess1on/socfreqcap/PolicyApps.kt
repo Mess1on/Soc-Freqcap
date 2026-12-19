@@ -99,10 +99,10 @@ internal fun MainActivity.categoryPage() {
     }
     if (caps == null) return
     if (!edit) {
-        section("应用分类", if (systemCpu) "GPU 上限" else "小核 / 超大核 / GPU")
+        section("应用分类", if (restrictedCpu) "GPU 上限" else "小核 / 超大核 / GPU")
         card {
             allowed.forEach { (cat, name) ->
-                val values = caps.categoryValues(cat, systemCpu)
+                val values = caps.categoryValues(cat, restrictedCpu)
                 val line = values?.values?.joinToString(" / ") { if (it == "0") "不限" else "$it%" }
                 row(this, name, line ?: "未读到完整上限，请刷新", data.hint("cat:$cat"), "app", enabled = values != null) {
                     go("cfg_category", "${name}分类", cat)
@@ -112,22 +112,22 @@ internal fun MainActivity.categoryPage() {
         }
         return
     }
-    val source = caps.categoryValues(id, systemCpu) ?: return note("上限缺失，返回并刷新分类。")
+    val source = caps.categoryValues(id, restrictedCpu) ?: return note("上限缺失，返回并刷新分类。")
     val f = PolicyForm(this, true, "cat:$id", source)
     section("分类上限", "0 表示不限")
     card {
-        if (!systemCpu) {
+        if (!restrictedCpu) {
             f.bar(this, "cpu_little", "小核", 0..100, 0, "%")
             f.bar(this, "cpu_big", "超大核", 0..100, 0, "%")
         }
         f.bar(this, "gpu", "GPU", 0..100, 0, "%")
     }
-    note(if(systemCpu) "只保存此分类的 GPU 上限，不修改旧 CPU 配置。" else "分类向下选档。保存会一并设置这三个上限，不改中间簇和应用名单。")
+    note(if(restrictedCpu) "只保存此分类的 GPU 上限，不修改旧 CPU 配置。" else "分类向下选档。保存会一并设置这三个上限，不改中间簇和应用名单。")
     val target = source.keys.associateWith { f.value(it) }
     f.finish(custom = {
         if (data.category === caps && data.categoryBasis == categoryBasis && f.canEdit) {
             data.category = null
-            if(systemCpu) mutate("保存分类", "cat_set", id, "gpu", target.getValue("gpu")) { readCategories(id, target) }
+            if(restrictedCpu) mutate("保存分类", "cat_set", id, "gpu", target.getValue("gpu")) { readCategories(id, target) }
             else mutate("保存分类", "cat_set_many", id, *target.values.toTypedArray()) { readCategories(id, target) }
         }
     })

@@ -56,14 +56,14 @@ case "$(getprop ro.build.version.sdk 2>/dev/null)" in
   *) [ "$(getprop ro.build.version.sdk)" -ge 29 ] || abort '需要 Android 10 或更新系统' ;;
 esac
 set_perm "$MODPATH/socfreqd" 0 0 0755
-[ "$("$MODPATH/socfreqd" version 2>/dev/null)" = 'socfreqd 2.6 R2 System CPU' ] || abort 'ARM64 守护无法启动；原有配置未变更'
+[ "$("$MODPATH/socfreqd" version 2>/dev/null)" = 'socfreqd 2.6 R3 Down Only' ] || abort 'ARM64 守护无法启动；原有配置未变更'
 for _root in /data/adb/modules /data/adb/ap/modules /data/adb/ksu/modules /data/adb/modules_update /data/adb/ap/modules_update; do
   _ktu=$_root/powerd_freqcap
   if [ -d "$_ktu" ] && [ ! -f "$_ktu/disable" ] && [ ! -f "$_ktu/remove" ]; then
     abort '请先在管理器停用 KTU 动态智能限频，再安装本模块，避免两套守护同时写频率'
   fi
 done
-ui_print '  预览版 App 2.6.11 · 仅管理 GPU 上限 · 请重启生效'
+ui_print '  预览版 App 2.6.11 · CPU/GPU 超限下压 · 请重启生效'
 # 提示
 MODEL="$(getprop ro.product.model 2>/dev/null)"
 . "$MODPATH/scripts/soc_preset.sh"
@@ -75,7 +75,7 @@ ui_print "  Soc智能限频"
 ui_print "  $MODEL · $SOC"
 ui_print "━━━━━━━━━━━━━━━━━━━━"
 ui_print ""
-ui_print "  常态：GPU 按配置限频；CPU Max、Min 和 WALT 由系统管理"
+ui_print "  日用：CPU/GPU 超限才下压；低于目标不抬高，CPU Min、WALT 由系统管理"
 ui_print "  游戏：检测到前台游戏自动放开并交还系统调度"
 ui_print ""
 ui_print "  配置：/data/adb/soc_freqcap/socfreq.conf"

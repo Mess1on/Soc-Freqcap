@@ -74,11 +74,13 @@ private class Trace(val ui:MainActivity):View(ui){
     }
 }
 
-/** Same policy order and units in Overview, Readback and Policy. No frequency picker on CPU rows. */
-internal fun MainActivity.systemCpuCard(bindings:MutableList<(List<Domain>)->Unit>?=null){
-    section("CPU 系统读数", "只读 · MHz")
+/** Same policy order and units in Overview, Readback and Policy. */
+internal fun MainActivity.restrictedCpuCard(bindings:MutableList<(List<Domain>)->Unit>?=null){
+    val down=downOnlyCpu
+    section("CPU 系统读数", if(down) "Max 只降 · MHz" else "只读 · MHz")
     val metrics=listOf("Max","Min","Cur")
     val cells=mutableListOf<Pair<Int,List<TextView>>>()
+    val targets=mutableMapOf<Int,TextView>()
     val state=label("",13,muted,true)
     card {
         fun entry(name:String, header:Boolean=false):List<TextView>{
@@ -97,10 +99,16 @@ internal fun MainActivity.systemCpuCard(bindings:MutableList<(List<Domain>)->Uni
         readings.forEachIndexed { i,d -> if(d.source!="GPU"){
             line(this)
             cells.add(i to entry("${d.name}\n${d.source}"))
+            if(down){
+                val detail=label("",13,muted).apply {setPadding(dp(16),0,dp(16),dp(12))}
+                targets[i]=detail
+                addView(detail,lp())
+            }
         }}
         if(cells.isEmpty())bodyText(this,"未读到 CPU 频率簇，请刷新。",13)
         line(this)
         state.setPadding(dp(16),dp(12),dp(16),dp(12));addView(state,lp())
+        if(down && route in listOf("home","readback"))row(this,"设置 CPU Max","按簇选择频点或百分比",icon="cpu"){go("cfg_freq",frequencyTitle)}
     }
     val update:(List<Domain>)->Unit={rows->
         for((i,labels) in cells){
@@ -109,9 +117,14 @@ internal fun MainActivity.systemCpuCard(bindings:MutableList<(List<Domain>)->Uni
                 if(v.text!=values[j])v.text=values[j]
                 v.contentDescription="${rows[i].source} ${metrics[j]} ${values[j]} MHz"
             }
+            targets[i]?.let { detail ->
+                val d=rows[i]
+                detail.text=d.cpuTargetSummary()
+                detail.setTextColor(if(d.result in listOf("floor","locked","rejected"))danger else muted)
+            }
         }
         val cpu=status.cpuSummary();val walt=status.waltSummary()
-        state.text="CPU $cpu    ·    WALT $walt"
+        state.text=if(down) "CPU $cpu\nWALT $walt  ·  事件 ${status.capEventBackend()}" else "CPU $cpu    ·    WALT $walt"
         state.setTextColor(if(cpu=="交权待确认" || walt=="等待恢复")danger else muted)
     }
     update(readings)
@@ -175,14 +188,14 @@ internal fun MainActivity.drawHome(){
         isFocusable=true;setOnClickListener{go("monitor","实时监控")};foreground=pressed()
     }
     val domains=readings
-    if(systemCpu)systemCpuCard(notes)
-    section(if(systemCpu)"GPU 上限" else "当前上限","读回值 / 硬件峰值")
+    if(restrictedCpu)restrictedCpuCard(notes)
+    section(if(restrictedCpu)"GPU 上限" else "当前上限","读回值 / 硬件峰值")
     card {
         domains.forEachIndexed {i,dom->
-            if(systemCpu && dom.source!="GPU")return@forEachIndexed
+            if(restrictedCpu && dom.source!="GPU")return@forEachIndexed
             val bar=horizontal().apply{setPadding(dp(18),dp(12),dp(18),dp(7))}
             val title=label(dom.name,15,ink,true)
-            if(systemCpu)notes.add { rows ->
+            if(restrictedCpu)notes.add { rows ->
                 val result=rows[i].result
                 title.text="GPU · "+when {
                     status["handoff_pending"]=="1" -> "交权中"
@@ -207,7 +220,9 @@ internal fun MainActivity.drawHome(){
                 filled.scaleX=d?.pct?:0f
             }
         }
-        row(this,frequencyTitle,"选择硬件档位或百分比",icon=if(systemCpu)"gpu" else "cpu"){go("cfg_freq",frequencyTitle)}
+        row(this,if(downOnlyCpu)"设置 GPU 上限" else frequencyTitle,"选择硬件档位或百分比",icon=if(restrictedCpu)"gpu" else "cpu"){
+            go("cfg_freq",frequencyTitle,if(restrictedCpu)"GPU" else "")
+        }
         row(this,"策略与读回明细",icon="sliders"){go("readback","上限明细")}
     }
     card {
@@ -218,7 +233,7 @@ internal fun MainActivity.drawHome(){
     refreshReadings={
         val title=status.summary()
         if(state.text!=title)state.text=title
-        val now=if(systemCpu)status.peak() else if(status.running())corePeak else "—"
+        val now=if(restrictedCpu)status.peak() else if(status.running())corePeak else "—"
         if(peak.text!=now)peak.text=now
         detail.text="SoC  ${status.unitValue("temp","°C")}    ·    电量  ${status.unitValue("batt","%")}" 
         sampleInfo.text=when{demo->"示例曲线";historyHz.isEmpty()->"等待有效采样";else->"${historyHz.size} 个采样点"}

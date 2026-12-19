@@ -24,8 +24,8 @@ internal fun MainActivity.fasPage() {
     val label = when {
         !fasSupported -> "未检测到 FAS 接口"
         !active -> "守护未运行或已暂停"
-        systemCpu && s["handoff_pending"] == "1" -> "正在交还系统"
-        systemCpu && (s["fas_pending"] == "1" || s["fas_state"] == "pending") -> "交权待确认"
+        restrictedCpu && s["handoff_pending"] == "1" -> "正在交还系统"
+        restrictedCpu && (s["fas_pending"] == "1" || s["fas_state"] == "pending") -> "交权待确认"
         s["fas_pending"] == "1" || s["fas_state"] == "pending" -> "等待恢复 CPU 上限"
         !pCap -> "已暂停"
         s["fas_mode"] != conf["FAS_ENABLED"] -> "等待守护确认"
@@ -38,7 +38,7 @@ internal fun MainActivity.fasPage() {
             s["fas_policy"] == "-" && listOf("fas_actual", "fas_base", "fas_target").all { s[it] == "0" } -> "仅观察"
         s["fas_state"]?.let { it == "warmup" || it == "baseline" } == true -> "采样中"
         s["fas_state"] == "cooldown" -> "冷却中"
-        s["fas_state"] == "blocked" -> if (systemCpu) "观察暂停" else "暂不调频"
+        s["fas_state"] == "blocked" -> if (restrictedCpu) "观察暂停" else "暂不调频"
         else -> "等待确认"
     }
     if (capOnly) {

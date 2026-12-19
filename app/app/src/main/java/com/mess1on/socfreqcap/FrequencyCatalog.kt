@@ -10,7 +10,7 @@ internal class FrequencyCatalog {
     fun get(snapshot:Fields):List<FrequencyOptions> {
         if(snapshot !== source){
             rows=snapshot.frequencyDomains().map { d ->
-                FrequencyOptions(d,mappableFrequencyChoices(d.maxNative,d.points,d.kind))
+                FrequencyOptions(d,mappableFrequencyChoices(d.maxNative,d.points,d.kind,d.downOnly))
             }
             source=snapshot
         }

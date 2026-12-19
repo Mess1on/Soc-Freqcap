@@ -49,7 +49,7 @@ internal fun profileInput(id: String, mode: String?, f: Fields, st: Fields): Pro
     val preserved = linkedMapOf<String, String>()
     for ((axis, domain) in hw.domains) {
         val now = f["current_$axis"]
-        if (st.systemCpu() && axis != "gpu") {
+        if (st.restrictedCpu() && axis != "gpu") {
             // v3 echoes all stored axes; compare unchanged CPU fields without offering them as edits.
             preserved[axis] = now.orEmpty()
             continue

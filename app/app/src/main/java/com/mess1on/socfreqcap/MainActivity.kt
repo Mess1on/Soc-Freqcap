@@ -87,6 +87,7 @@ internal class MainActivity:Activity(){
         private set
     var status:Fields=emptyMap()
         set(next){
+            if(field.cpuMode()!=next.cpuMode())undo=null
             field=next
             frequencyCatalog.clear()
             readings=next.domains()
@@ -240,7 +241,7 @@ internal class MainActivity:Activity(){
         if(animate)stage.requestFocus()
         dock.visibility=if(primary)View.VISIBLE else View.GONE
         if(!primary || !dockWasVisible)dock.settle(index) else dock.select(index,animate)
-        heading(history.last().title,primary)
+        heading(if(route=="cfg_freq")frequencyTitle else history.last().title,primary)
         if(page.parent==null)stage.addView(page,lp())
         if(route !in listOf("home","wallpaper","theme") && !ready)card{row(this,when{demo->"只读预览";connected->"模块已停用";else->"模块未连接"},if(demo)"示例数据，不写入设备" else currentError.take(72),if(!connected)"连接" else "",icon="info",action=if(!connected)({requestConnection()}) else null)}
         when(route){"home"->drawHome();"apps","sleep","white"->drawBook();"settings","access","theme","wallpaper","logs","about","manage","features","support"->drawSettings();"monitor","energy","readback"->drawMonitor();"ai","quota","fps"->drawStudio();else->if(route.startsWith("ai_"))drawStudio() else drawPolicy()}
@@ -318,11 +319,11 @@ internal class MainActivity:Activity(){
                 showBusy(null);demo=false;appsState.loaded=false;installed=emptyList()
                 appsState.entries=emptyList();appsState.whitelist=emptyList();appsState.installed=emptyList();logs="";undo=null
                 r.fold(onSuccess={link=it.first;conf=it.second;status=it.third;connected=true;currentError="";prefs.edit().putBoolean("connect",true).apply()},onFailure={connected=false;link=ModuleBackend.Connection();conf=emptyMap();status=emptyMap();currentError=it.message?:"未连接"})
-                if(ready && status.running() && (systemCpu || status.hasCompleteCoreSample()))recordCores(status)
+                if(ready && status.running() && (restrictedCpu || status.hasCompleteCoreSample()))recordCores(status)
                 render()
                 if(ready)when(route){
                     "apps","sleep","white"->readBook()
-                    "home","monitor"->if(status.running() && !systemCpu && !status.hasCompleteCoreSample())poll()
+                    "home","monitor"->if(status.running() && !restrictedCpu && !status.hasCompleteCoreSample())poll()
                     "logs"->readLogs()
                     "ai","quota"->queryGuestQuota()
                 }
@@ -400,7 +401,7 @@ internal class MainActivity:Activity(){
                     if(live || !st.running())recordCores(cs)
                     val bind=refreshReadings
                     if (bind!=null && old["soc"]==st["soc"] && old["disabled"]==st["disabled"] &&
-                        old.systemCpu()==st.systemCpu() && rows.sameShape(readings)) {
+                        old.cpuMode()==st.cpuMode() && rows.sameShape(readings)) {
                         bind();dock.changed()
                     } else if(modal==null)render()
                 },onFailure={currentError="读取失败，点击刷新重新连接";connected=false;status=emptyMap();conf=emptyMap();cores=emptyMap();historyHz.clear();render()})
@@ -419,10 +420,13 @@ internal class MainActivity:Activity(){
             val result=runCatching{
                 val before=fields(api("status"));check(before["disabled"]=="0"){"模块已停用，请刷新"}
                 val write=words[0];val changes=if(write=="conf_set_many")fields(words.drop(1).joinToString("\n")) else emptyMap()
-                if (before.systemCpu() || systemCpu) {
+                if (before.restrictedCpu() || restrictedCpu) {
                     check(write !in setOf("preset_apply","cat_set_many") && (write!="cat_set" || words.getOrNull(2)=="gpu")) { "控制能力已变化，请刷新" }
                     if (write=="conf_set_many" || write=="conf_import_many") {
-                        check(words.drop(1).all { gpuConfigAllowed(it.substringBefore('='),it.substringAfter('=')) }) { "当前仅支持 GPU 和通用设置，请刷新" }
+                        check(before.cpuMode()==status.cpuMode() && words.drop(1).all {
+                            val k=it.substringBefore('=');val v=it.substringAfter('=')
+                            status.restrictedConfigAllowed(k,v) && before.restrictedConfigAllowed(k,v)
+                        }) { "控制能力或频率域已变化，请刷新" }
                     }
                 }
                 if(changes.isNotEmpty()){
@@ -438,7 +442,7 @@ internal class MainActivity:Activity(){
                 if(isDestroyed||isFinishing)return@runOnUiThread
                 showBusy(null)
                 result.fold(onSuccess={conf=it.first;status=it.second;currentError="";val keys=if(words[0]=="conf_set_many")words.drop(1).map{word->word.substringBefore('=')}.toMutableSet() else mutableSetOf()
-                    if(systemCpu) keys.remove("FAS_OBSERVE")
+                    if(restrictedCpu) keys.remove("FAS_OBSERVE")
                     else if(keys.any{k->k.startsWith("CPU_PCT_") || k=="GPU_PCT"}) keys.add("PERF_STRENGTH")
                     undo=if(keys.isNotEmpty() && keys.all{k->!base[k].isNullOrBlank() && !conf[k].isNullOrBlank()}) base.filterKeys{k->k in keys} to conf.filterKeys{k->k in keys} else null
                     if(e==epoch)after?.invoke();toast("$label · 已提交");render();if(ready&&route in listOf("apps","white","sleep"))readBook()},onFailure={currentError=it.message?:"写入未确认";toast(currentError);connect()})

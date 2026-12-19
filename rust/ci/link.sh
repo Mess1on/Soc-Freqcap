@@ -25,7 +25,7 @@ cc "${flags[@]}" rust/ci/cycle.c rust/app/target/release/libpolicy.a "${libs[@]}
 timeout 5 build/cycle | tee out/cycle.txt
 grep -Fxq 'OB|W|W|R|P|YS|CSFG|CSFG|CSFH|CSFHD|CSFD|E' out/cycle.txt
 host=(build/wired/{socfreqd,adapt,icon,appinfo}.c tools/props_fallback.c)
-cc "${flags[@]}" '-DSF_VERSION="2.6 R2 System CPU"' "${host[@]}" rust/app/target/release/libpolicy.a "${libs[@]}" -o build/cli/socfreqd
+cc "${flags[@]}" '-DSF_VERSION="2.6 R3 Down Only"' "${host[@]}" rust/app/target/release/libpolicy.a "${libs[@]}" -o build/cli/socfreqd
 rust-anything app replay build/cli --build ./socfreqd | tee out/cli-candidate.txt
 cp build/cli/rust/app-cases/replay-report.md out/replay.md
 if test -f rust/ci/parity.sh; then bash rust/ci/parity.sh; fi

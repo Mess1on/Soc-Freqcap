@@ -18,7 +18,9 @@ def body(s,name,code):
 def fast(src,dst):
     shutil.copytree(src,dst)
     p=dst/'socfreqd.c';s=p.read_text()
-    s=change(s,'#define SF_VERSION "2.6 Beta4"','#define SF_VERSION "2.6 R2 System CPU"')
+    s=change(s,'#define SF_VERSION "2.6 Beta4"','#define SF_VERSION "2.6 R3 Down Only"')
+    marker='  if (!strcmp(cmd, "ai-active-mode")) {'
+    s=change(s,marker,'  if (!strcmp(cmd,"cap-probe")) return sf_event_probe(argc,argv);\n'+marker)
     start=s.index('static void load_game_pkgs(void) {')
     end=s.index('\n}',start)+2
     s=s[:start]+Path('rust/ci/games.h').read_text()+s[end:]
@@ -43,14 +45,14 @@ def fast(src,dst):
     # An explicit probe must not silently change the hardware floor either.
     start=s.index('  if (!strcmp(cmd, "probe_min")) {');stop=s.index('\n  }',start)+4
     s=s[:start]+'''  if (!strcmp(cmd,"probe_min")) { puts("min=system"); return 0; }'''+s[stop:]
-    # CPU patrol is release-only in both fixed and smart mode. GPU still runs
-    # at the original foreground, screen and gpu_patrol call sites, not twice.
+    # Single foreground-aware writer. Only the poll() dispatcher observes events.
     start=s.index('static void caps_patrol_v20(')
     stop=s.index('static void caps_patrol(int force)',start)
-    s=s[:start]+Path('rust/ci/fast.h').read_text()+'''
+    heads='\n'.join(Path('rust/ci',name).read_text() for name in ('fast.h','limit_events.h','downonly.h','events_probe.h'))
+    s=s[:start]+heads+'''
 static void caps_patrol_ex(int force, unsigned ai_groups) {
   (void)force; (void)ai_groups;
-  if (!g_stop) sf_cpu_system_takeover();
+  sf_patrol();
 }
 
 '''+s[stop:]
@@ -62,14 +64,16 @@ static void caps_patrol_ex(int force, unsigned ai_groups) {
     s=body(s,'restore_governors_core','(void)keep; return 0;')
     s=body(s,'be_handback','return;')
     s=body(s,'be_restore_cleanup','return;')
-    s=body(s,'cap_backend_init','log("CPU Max/Min/WALT: system control; GPU limits only");')
-    s=body(s,'cap_backend_report',r'(void)p; (void)n; puts("cpu_system=1\ncapbe_cfg=system\ncapbe=system");')
-    s=change(s,'g_npol > 0 ? cap_backend_name(g_pol[0].be) : "sysfs",','"system",')
+    from down_wire import watch, gpu
+    s=watch(s,change)
+    s=gpu(s,change)
+    s=body(s,'cap_backend_init','cap_backend_detect(); log("R3: CPU/GPU down only; Min/WALT system");')
+    s=body(s,'cap_backend_report',r'(void)p; (void)n; puts("cpu_downonly=1\ncapbe_cfg=sysfs\ncapbe=sysfs");')
     s=change(s,'cfg.cpu_min_lock=cfg.min_window=cfg.big_offline=0;',
              'cfg.cpu_min_lock=cfg.min_window=cfg.big_min=cfg.big_offline=0;')
-    s=change(s,'log("→ 常态封顶");','log("→ CPU 系统管理，GPU 日用策略");')
+    s=change(s,'log("→ 常态封顶");','log("→ R3 CPU/GPU 超限下压，Min/WALT 交给系统");')
     s=change(s,'档位%d/%d 厂商%ld 硬件%ld 意图%d%% 生效%d%% 封顶%ld',
-             'CPU 只读：档位%d/%d 厂商%ld 硬件%ld 旧设置%d%% 参考%d%% 未应用%ld')
+             '档位%d/%d 厂商%ld 硬件%ld 设置%d%% 动态参考%d%% 吸附前参考%ld')
     s=change(s,'static void apply_gpu_cap(int force) {','''static void apply_gpu_cap(int force) {
   if (g_stop || strcmp(g_state,"normal")) return;''')
     s=change(s,'static void write_gpu(long want_hz) {','''static void write_gpu(long want_hz) {
@@ -94,26 +98,29 @@ static void caps_patrol_ex(int force, unsigned ai_groups) {
     s=change(s,'  g_game_release_next = now + (g_cap_records_n ? 1 : 5);','  g_game_release_next = now + ((g_cap_records_n || sf_walt_pending) ? 1 : 5);')
     s=change(s,'  big_offline_restore_boot();','  sf_walt_release();\n  big_offline_restore_boot();')
     s=change(s,'  if (!g_have_lock) return;\n  ta_recover();','  if (!g_have_lock) return;\n  sf_walt_release();\n  ta_recover();')
-    s=change(s,'  g_screen_off = 1;\n  sleep_invalidate();','  g_screen_off = 1;\n  sf_cpu_system_takeover();\n  sleep_invalidate();')
+    s=change(s,'  g_screen_off = 1;\n  sleep_invalidate();','  g_screen_off = 1;\n  sf_suspend(); sf_walt_release();\n  sleep_invalidate();')
     # Report actual readback in all states. Never present an unused percent
     # target as a live CPU cap, nor hide a failed restore behind a constant 0.
     start=s.index('  int game_readback = ',s.index('  int show_caps = '))
     stop=s.index('  if (show_caps && g_gpu.ok)',start)
-    s=s[:start]+'''  char system_row[256];
+    s=s[:start]+r'''  char system_row[448];
   sf_cpu_control(system_row,sizeof system_row);
+  n=ps_append(buf,sizeof buf,n,"%s",system_row);
+  sf_event_status(system_row,sizeof system_row);
   n=ps_append(buf,sizeof buf,n,"%s",system_row);
   for (int i=0;i<g_npol;i++) {
     struct policy *p=g_pol+i;
     long maximum=sf_cpu_read(p,"scaling_max_freq");
     sf_cpu_sample(p,maximum,system_row,sizeof system_row);
-    n=ps_append(buf,sizeof buf,n,"%s",system_row);
+    n=ps_append(buf,sizeof buf,n,"%scpu_goal_%d=%ld\ncpu_result_%d=%s\n",system_row,p->pol_no,
+                sf_daily_active()?sf_down[i].goal:0L,p->pol_no,sf_result(i,maximum));
   }
 '''+s[stop:]
     start=s.index('    long target = g_lim_target[i] > 0 ?',s.index('static size_t kin_status('))
     stop=s.index('  }\n  if (cfg.strategy && cfg.fsm_bounds)',start)
     s=s[:start]+r'''    long maximum=sf_cpu_read(p,"scaling_max_freq");
     n=ps_append(buf,size,n,"kin_cpu%d=%d,%ld,%ld,%ld,%ld,%d,%d,0\n",
-        i,p->pol_no,p->hw_min,p->hw_max,maximum,maximum,!maximum,r!=NULL || sf_cpu_pending());
+        i,p->pol_no,p->hw_min,p->hw_max,maximum,maximum,!maximum,(r && (r->settle_until || r->preparing)) || sf_cpu_pending());
 '''+s[stop:]
     start=s.index('      printf("cpucap_%s=')
     stop=s.index('      printf("cpucfg_%s=',start)
@@ -122,7 +129,7 @@ static void caps_patrol_ex(int force, unsigned ai_groups) {
 '''+s[stop:]
     start=s.index('    printf("=== cpufreq policy ===')
     stop=s.index('    printf("=== cap backend ===',start)
-    s=s[:start]+'''    puts("=== CPU: system (kHz) ===");
+    s=s[:start]+'''    puts("=== CPU: down only (kHz); Min and WALT: system ===");
     for(int i=0;i<n;i++){
       char row[192];sf_cpu_sample(&p[i],sf_cpu_read(&p[i],"scaling_max_freq"),row,sizeof row);
       fputs(row,stdout);
@@ -184,7 +191,8 @@ static void caps_patrol_ex(int force, unsigned ai_groups) {
   }''')
     h=change(h,'  if (cpu) for (int i = 0; i < 2 && (got < 0 || got == current); i++) {\n    usleep(1000);',
         '  if (cpu) for (int i = 0; i < 7 && (got < 0 || got == current); i++) {\n    usleep(5000);')
-    q.write_text(h)
+    from down_wire import guards
+    q.write_text(guards(h,change))
     q=dst/'fas_runtime.h';h=q.read_text()
     h=change(h,'  fas_reserved=!tune.observe;', '  tune.observe=1; /* game is always exempt */\n  fas_reserved=!tune.observe;')
     h=change(h,'static const char *fas_apply(void) {','static const char *fas_apply(void) {\n  return "observe"; /* no CPU trial, even for a stale session */')

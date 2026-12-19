@@ -92,7 +92,8 @@ internal fun MainActivity.profilePage() {
     if (b != null && request != null) return profileReview(s, b, request)
     val name = profileLabel(s.id)
     val mode = when (conf["STRATEGY"]) { "cap" -> "固定限频"; "smart" -> "智能调度"; else -> "模式未知" }
-    if (systemCpu) note("只编辑 GPU 额外上限。旧 CPU 画像保留但不生效；若模块未授权画像，可直接设置 GPU 上限。")
+    if (downOnlyCpu) note("画像仅编辑 GPU 额外上限。CPU Max 可在全局上限按簇设置。")
+    else if (restrictedCpu) note("只编辑 GPU 额外上限。旧 CPU 画像保留但不生效；若模块未授权画像，可直接设置 GPU 上限。")
     section("编辑画像", mode)
     card {
         row(this, "选择画像", "仅切换编辑对象，不会启用", name, "layers", enabled = !busy) {
@@ -111,7 +112,7 @@ internal fun MainActivity.profilePage() {
     if (!ready || demo) note("只读预览 · 连接配套模块后可读取画像。")
     else button(if (b == null) "读取${name} · 真实频点" else "重新读取${name}", profileReady, b != null) { loadProfile(s) }
     if (b == null) {
-        if (systemCpu) card { row(this, "GPU 上限", "不依赖画像授权", icon = "gpu") { go("cfg_freq", frequencyTitle) } }
+        if (restrictedCpu) card { row(this, frequencyTitle, "不依赖画像授权", icon = if (downOnlyCpu) "cpu" else "gpu") { go("cfg_freq", frequencyTitle) } }
         else note("每组画像只保存 CPU / GPU 的额外上限，不更改调度模式。旧模块只能浏览频表。")
         val hw = kinHardware(emptyMap(), status)
         section("本机频表", "只读")

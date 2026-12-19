@@ -30,21 +30,8 @@ static void sf_walt_release(void) {
 static int sf_cpu_pending(void) {
   if(g_cap_records_bad || sf_walt_pending)return 1;
   for(int i=0;i<g_cap_records_n;i++)
-    if(g_cap_records[i].cpu || cap_record_is_walt(&g_cap_records[i]))return 1;
+    if((g_cap_records[i].cpu && (g_cap_records[i].preparing || g_cap_records[i].settle_until)) || cap_record_is_walt(&g_cap_records[i]))return 1;
   return 0;
-}
-static void sf_cpu_system_takeover(void) {
-  if(!g_have_lock)return;
-  sf_walt_release();
-  if(g_cap_records_bad)return;
-  /* Retry only a previous boot-local CPU request; a masked external value
-   * stays untouched. Never call cap_release_remaining(0) here: that is GPU too. */
-  for(int i=0;i<g_cap_records_n;){
-    const struct cap_record *r=g_cap_records+i;
-    if(!r->cpu && !cap_record_is_walt(r) && !cap_record_is_floor(r)){i++;continue;}
-    char path[sizeof r->path];snprintf(path,sizeof path,"%s",r->path);
-    if(cap_restore_pending(path))i++;
-  }
 }
 
 /* Live reads are keyed by policy number, not position, frequency tier or
@@ -62,6 +49,6 @@ static void sf_cpu_sample(const struct policy *p,long maximum,char *out,size_t s
            id,lo,id,maximum>0 && maximum<=10000000?maximum:0L,id,live);
 }
 static void sf_cpu_control(char *out,size_t size) {
-  snprintf(out,size,"cap_only=1\ncpu_control=%s\nmin_control=system\nwalt_cap_active=%d\nwalt_cap_pending=%d\ngame_cap=0\n",
-           sf_cpu_pending()?"pending":"system",sf_walt_count,sf_walt_pending);
+  snprintf(out,size,"cap_only=1\ncpu_downonly=1\ncpu_control=%s\nmin_control=system\nwalt_cap_active=%d\nwalt_cap_pending=%d\ngame_cap=0\n",
+           sf_cpu_pending()?"pending":"downonly",sf_walt_count,sf_walt_pending);
 }
