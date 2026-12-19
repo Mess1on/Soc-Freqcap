@@ -248,6 +248,9 @@ mod tests {
         fs::write(&n,"1500000 2700000\n")?;
         assert_eq!(c.sync(&pair)?,2);
         let mut drift=pair; drift[0].target=2100000;
+        // The CPU ceiling transaction has already committed before WALT is
+        // mirrored; verified() must therefore see the new policy value.
+        fs::write(root.join("cpufreq/policy6/scaling_max_freq"),"2100000")?;
         assert_eq!(c.sync(&drift)?,2);
         assert_eq!(vector(&n)?,[2100000,2700000]);
         let wrong_boot=Controller{boot:"other",..c};
