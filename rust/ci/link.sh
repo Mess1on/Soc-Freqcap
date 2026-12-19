@@ -30,7 +30,9 @@ if test -f rust/ci/parity.sh; then bash rust/ci/parity.sh; fi
 # Match the existing standalone toolchain instead of accepting duplicate symbols.
 ndk="$ANDROID_HOME/ndk/27.2.12479018"
 if [[ ! -d $ndk/toolchains ]]; then
-  sdkmanager --install 'ndk;27.2.12479018' >build/ndk-install.txt
+  manager=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | sort -V | tail -1)
+  test -x "$manager"
+  "$manager" --install 'ndk;27.2.12479018' >build/ndk-install.txt || { tail -20 build/ndk-install.txt; exit 1; }
 fi
 head -2 "$ndk/source.properties" | tee out/ndk.txt
 ndkbin="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"

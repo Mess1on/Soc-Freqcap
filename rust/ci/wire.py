@@ -151,6 +151,7 @@ def wire():
     p.write_text(opp(lifecycle(p.read_text())))
     adapter(DEST,None,wire=True)
     foreground(DEST)
+    runpy.run_path('rust/ci/topology.py')['wire'](DEST)
     for unit in ['adaptive','frames','smart']:
         runpy.run_path('rust/'+unit+'/wire.py')['wire'](DEST)
 
