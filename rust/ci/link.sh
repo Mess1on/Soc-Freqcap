@@ -33,7 +33,7 @@ cc="$ndkbin/aarch64-linux-android26-clang"
 rustup target add aarch64-linux-android
 cargo build --manifest-path "$M" --release --features daemon --target aarch64-linux-android
 mkdir candidate
-"$cc" -O2 -ffp-contract=off -static -include limits.h -fdata-sections -ffunction-sections -Wl,--gc-sections,-z,max-page-size=16384 build/wired/{socfreqd,adapt,icon,appinfo}.c rust/app/target/aarch64-linux-android/release/libpolicy.a -lz -lm -ldl -llog -o build/socfreqd
+"$cc" -O2 -ffp-contract=off -static -D_GNU_SOURCE -include limits.h -fdata-sections -ffunction-sections -Wl,--gc-sections,-z,max-page-size=16384 build/wired/{socfreqd,adapt,icon,appinfo}.c rust/app/target/aarch64-linux-android/release/libpolicy.a -lz -lm -ldl -o build/socfreqd
 "$ndkbin/llvm-nm" build/socfreqd | grep -E ' [Tt] (main|sf_|rs_)' | tee out/linked-symbols.txt
 "$ndkbin/llvm-strip" build/socfreqd -o candidate/socfreqd
 node tools/fix_tls_align.js candidate/socfreqd
