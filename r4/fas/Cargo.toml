@@ -1,0 +1,10 @@
+[package]
+name = "sf-fas"
+version = "0.1.0"
+edition = "2021"
+license = "PolyForm-Noncommercial-1.0.0"
+publish = false
+rust-version = "1.77"
+
+[dependencies]
+libc = "0.2"

@@ -1,0 +1,2 @@
+use sf_fas::Observer;use std::{fs,path::PathBuf};
+#[test]fn mirror_observation(){let p=std::env::temp_dir().join(format!("fas-{}",std::process::id()));fs::create_dir_all(p.join("dev/soc_freqcap")).unwrap();fs::write(p.join("dev/soc_freqcap/surface_latency"),"10 2\n20 1\n").unwrap();let r=Observer::default().step(&p,Some("com.game"),1000);assert_eq!(r.status,"observe");assert_eq!(r.jank,3);let _=fs::remove_dir_all(p);}
