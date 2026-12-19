@@ -7,7 +7,7 @@ from pathlib import Path
 import hashlib,io,re,stat,sys,zipfile
 
 BASE='a3f64e5cf3f8101cc7a2b63718ab8f3eb1a614873aaaae4e1e0c19f25d5458a7'
-PIN={'socfreqd':'654d3b3082c0e1ac19c7882d62acd1baabff4612d7e33ecafdb1b89f98e2b8f9',
+PIN={'socfreqd':'654d3b3082c0e1ac19c7882d62acd1baabff4612d7e33ecaf09911e9c01fd5f7',
      'ktufps':'619d12431f7ee70c413505bdf64bbcf4149d468526cd5f51af0e3bf5244395b8',
      'soc_freqcap.apk':'87fd9bb8953cec63f476b0890fb983303a660053a75c680470db9007cfa3338f',
      'module.prop':'d134012352b98ce0e5252c4d20f042f70dcf525a67e40ece13c951abb381985b'}
