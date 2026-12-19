@@ -247,9 +247,9 @@ mod tests {
         fs::rename(&n,&old_node)?;
         fs::write(&n,"1500000 2700000\n")?;
         assert_eq!(c.sync(&pair)?,2);
-        let mut drift=pair; drift[1].target=2100000;
+        let mut drift=pair; drift[0].target=2100000;
         assert_eq!(c.sync(&drift)?,2);
-        assert_eq!(vector(&n)?,[1500000,2100000]);
+        assert_eq!(vector(&n)?,[2100000,2700000]);
         let wrong_boot=Controller{boot:"other",..c};
         assert!(wrong_boot.sync(&[]).is_err());
         fs::write(&n,"    700000    2700000\n")?;
