@@ -21,6 +21,9 @@ for unit in adaptive frames smart; do
   timeout 30 build/"$unit" | tee out/"$unit.txt"
 done
 cargo build --manifest-path "$M" --release --features daemon
+cc "${flags[@]}" rust/ci/cycle.c rust/app/target/release/libpolicy.a "${libs[@]}" -o build/cycle
+timeout 5 build/cycle | tee out/cycle.txt
+grep -Fxq 'OB|W|W|R|P|YS|CSFG|CSFG|CSFH|CSFHD|CSFD|E' out/cycle.txt
 host=(build/wired/{socfreqd,adapt,icon,appinfo}.c tools/props_fallback.c)
 cc "${flags[@]}" "${host[@]}" rust/app/target/release/libpolicy.a "${libs[@]}" -o build/cli/socfreqd
 rust-anything app replay build/cli --build ./socfreqd | tee out/cli-candidate.txt
@@ -36,7 +39,7 @@ if [[ ! -d $ndk/toolchains ]]; then
 fi
 head -2 "$ndk/source.properties" | tee out/ndk.txt
 ndkbin="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
-cc="$ndkbin/aarch64-linux-android26-clang"
+cc="$ndkbin/aarch64-linux-android29-clang"
 rustup target add aarch64-linux-android
 cargo build --manifest-path "$M" --release --features daemon --target aarch64-linux-android
 mkdir candidate
