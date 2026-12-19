@@ -3,14 +3,18 @@
  * a number happens to match configuration. A boot-local file in tmpfs holds
  * the vector transaction independently of the existing scalar journal. */
 #define SF_WALT_FILE TMP_RUN "/soc-walt.saved"
+#if defined(SF_TEST) && defined(SF_WALT_FIXTURE)
+#define SF_WALT_NODE TMP_RUN "/walt-vector"
+#else
 #define SF_WALT_NODE "/proc/sys/walt/sched_high_perf_cluster_freq_cap"
+#endif
 struct sf_cluster {int id, target; uint64_t dev, ino;};
 _Static_assert(sizeof(struct sf_cluster)==24,"cluster ABI");
 extern int rs_walt_cap(const char *,const struct sf_cluster *,int);
 static int sf_walt_count, sf_walt_pending;
 static long sf_walt_retry;
 static int sf_walt_available(void){
-#ifdef SF_TEST
+#if defined(SF_TEST) && !defined(SF_WALT_FIXTURE)
   return 0;
 #else
   struct stat s;
@@ -41,10 +45,15 @@ static void sf_walt_sync(int daily) {
     if(!daily)sf_walt_retry=0;
     return;
   }
-  if(active && now<sf_walt_retry && !sf_walt_pending)return;
+  if(active && now<sf_walt_retry)return;
   int n=rs_walt_cap(SF_WALT_FILE,active?slots:NULL,active?g_npol:0);
+  static long warn_after;
+  if(n<0 && now>=warn_after){
+    log("WARN WALT sync: candidates=%d daily=%d journal=%d",active,daily,!access(SF_WALT_FILE,F_OK));
+    warn_after=now+60000;
+  }
   if(n<0 && active){
-    sf_walt_retry=now+10000;
+    sf_walt_retry=now+1000;
     /* Never let an invalid topology leave a known mirror in place. */
     if(!access(SF_WALT_FILE,F_OK))n=rs_walt_cap(SF_WALT_FILE,NULL,0);
   }

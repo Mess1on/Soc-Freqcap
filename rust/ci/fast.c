@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
+#define SF_WALT_FIXTURE 1
 #define main baseline_test_main
 #include "socfreqd.c"
 #undef main
@@ -44,5 +45,6 @@ int main(void){
   g_have_lock=0;g_npol=0;g_gpu=(struct gpu){0};
   ft_inputs();uint64_t stamp=cfg_stamp();assert(fas_begin(stamp) && fas.tune.observe && !fas_reserved);
   for(int i=0;i<40;i++){(void)ft_batch(i);assert(!fas.held && !g_cap_records_n && read_num(FT_MAX)==2000000);}
+  #include "regular_test.h"
   printf("PASS cap-only: fixed first tick=%ldms; 0444,0666 preserved; non-WALT, lower external, pinned floor, GPU, game/full, 40 FAS batches\n",elapsed);
 }

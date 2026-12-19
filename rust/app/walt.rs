@@ -4,9 +4,14 @@ use std::{ffi::{CStr,c_char},fs::{self,OpenOptions},io::{self,Read,Write},
     os::unix::{ffi::OsStrExt,fs::{MetadataExt,OpenOptionsExt}},path::Path};
 const NOFOLLOW:i32=0x20000;
 const LIMIT:usize=4;
-const NODE:&str="/proc/sys/walt/sched_high_perf_cluster_freq_cap";
-const CPU:&str="/sys/devices/system/cpu";
-const ID:&str="/proc/sys/kernel/random/boot_id";
+// Only the CI static test library can access fixture paths. No environment
+// override in either daemon (Android or Linux replay).
+#[cfg(all(target_os="linux",not(feature="daemon")))]
+const PATHS:(&str,&str,&str)=("/data/local/tmp/sf-cap-test/walt-vector",
+    "/data/local/tmp/sf-cap-test/ta-cpu","/data/local/tmp/sf-cap-test/boot-id");
+#[cfg(not(all(target_os="linux",not(feature="daemon"))))]
+const PATHS:(&str,&str,&str)=("/proc/sys/walt/sched_high_perf_cluster_freq_cap",
+    "/sys/devices/system/cpu","/proc/sys/kernel/random/boot_id");
 #[derive(Clone,Copy,Default,PartialEq,Debug)]
 #[repr(C)]
 struct Cluster {id:i32, target:i32, dev:u64, ino:u64}
@@ -102,17 +107,16 @@ fn load(path:&Path,boot:&str,node_dev:u64,n:usize)->io::Result<Vec<Slot>> {
         Ok(s)=>s,Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(vec![Slot::default();n]),Err(e)=>return Err(e),
     };
     let mut lines=raw.strip_suffix('\n').ok_or_else(invalid)?.split('\n');
-    let fields=lines.next().ok_or_else(invalid)?.split_ascii_whitespace().collect::<Vec<_>>();
-    // Accept the previous format once, but deliberately ignore its unstable
-    // inode field.  A different boot, filesystem or slot count is still fatal.
-    let valid=match fields.as_slice(){
-        [kind,b,d,count] if *kind=="soc-walt-2" =>
-            *b==boot && d.parse::<u64>().ok()==Some(node_dev) && count.parse::<usize>().ok()==Some(n),
-        [kind,b,d,_ino,count] if *kind=="soc-walt-1" =>
-            *b==boot && d.parse::<u64>().ok()==Some(node_dev) && count.parse::<usize>().ok()==Some(n),
-        _=>false,
-    };
-    if !valid {return Err(invalid());}
+    let header=lines.next().ok_or_else(invalid)?;
+    // For a v1 journal validate the old inode syntax, but not its value.
+    // Slot::observe still has to corroborate ownership against live values.
+    if header!=format!("soc-walt-2 {boot} {node_dev} {n}") {
+        let ino=header.strip_prefix(&format!("soc-walt-1 {boot} {node_dev} "))
+            .and_then(|s|s.strip_suffix(&format!(" {n}"))).ok_or_else(invalid)?;
+        if !ino.bytes().all(|c|c.is_ascii_digit()) || !ino.parse::<u64>().is_ok_and(|v|v>0) {
+            return Err(invalid());
+        }
+    }
     let mut rows=Vec::new();
     for line in lines {
         let v=line.split(' ').map(number).collect::<io::Result<Vec<_>>>()?;
@@ -144,8 +148,13 @@ impl Controller<'_>{
     fn sync(&self,input:&[Cluster])->io::Result<i32>{
         let release=input.is_empty();
         if release && !self.journal.try_exists()? {return Ok(0);}
-        let meta=fs::symlink_metadata(self.node)?;
+        // Pin this instance across reads and pre-write checks, not across ticks.
+        let pin=OpenOptions::new().read(true).custom_flags(NOFOLLOW).open(self.node)?;
+        let meta=pin.metadata()?;
         if !meta.is_file() || meta.ino()==0 || meta.mode()&0o222==0 {return Err(invalid());}
+        if self.node.starts_with("/proc") && (meta.uid()!=0 || meta.dev()!=fs::metadata("/proc")?.dev()) {
+            return Err(invalid());
+        }
         let id=(meta.dev(),meta.ino());
         let current=vector(self.node)?;
         let mut slots=load(self.journal,self.boot,id.0,current.len())?;
@@ -206,10 +215,13 @@ unsafe extern "C" fn rs_walt_cap(path:*const c_char,rows:*const Cluster,n:i32)->
     let journal=Path::new(std::ffi::OsStr::from_bytes(unsafe{CStr::from_ptr(path)}.to_bytes()));
     let input=if n==0 {&[]}else{unsafe{std::slice::from_raw_parts(rows,n as usize)}};
     if n==0 && !journal.exists(){return 0;}
-    let Ok(boot)=text(Path::new(ID),64) else{return -1;};
+    let (node,cpu,id)=PATHS;
+    let Ok(boot)=text(Path::new(id),64) else{return -1;};
     let boot=boot.trim_ascii();
-    if boot.len()!=36 || !boot.bytes().all(|c|c.is_ascii_hexdigit()||c==b'-'){return -1;}
-    Controller{node:Path::new(NODE),cpu:Path::new(CPU),journal,boot}.sync(input).unwrap_or(-1)
+    if boot.len()!=36 || !boot.bytes().enumerate().all(|(i,c)|match i {
+        8|13|18|23=>c==b'-', _=>c.is_ascii_hexdigit(),
+    }){return -1;}
+    Controller{node:Path::new(node),cpu:Path::new(cpu),journal,boot}.sync(input).unwrap_or(-1)
 }
 
 #[cfg(test)]
@@ -252,11 +264,12 @@ mod tests {
         // mirrored; verified() must therefore see the new policy value.
         fs::write(root.join("cpufreq/policy6/scaling_max_freq"),"2100000")?;
         assert_eq!(c.sync(&drift)?,2);
-        assert_eq!(vector(&n)?,[2100000,2700000]);
+        // Input order [6,0] is not WALT order [0,6].
+        assert_eq!(vector(&n)?,[1500000,2100000]);
         let wrong_boot=Controller{boot:"other",..c};
         assert!(wrong_boot.sync(&[]).is_err());
-        fs::write(&n,"    700000    2700000\n")?;
-        assert_eq!(c.sync(&pair)?,1);assert_eq!(c.sync(&[])?,0);
+        fs::write(&n,"    700000    2100000\n")?;
+        assert_eq!(c.sync(&drift)?,1);assert_eq!(c.sync(&[])?,0);
         assert_eq!(vector(&n)?,[700000,2147483647]);assert!(!j.exists());
         fs::write(root.join("cpufreq/policy6/scaling_governor"),"schedutil")?;
         assert_eq!(c.sync(&pair)?,0);assert!(!j.exists());
@@ -272,6 +285,24 @@ mod tests {
         assert_eq!(rows.iter().map(|r|r.id).collect::<Vec<_>>(),[0,2,1,6]);
         assert!(ordered(&root,&pair).is_err());
         fs::remove_dir_all(root)
+    }
+    #[test]
+    fn legacy_handoff_with_external_lower_slot()->io::Result<()> {
+        let root=std::env::temp_dir().join(format!("sf-v1-{}",std::process::id()));
+        fs::create_dir(&root)?;
+        let n=root.join("cap");let j=root.join("journal");
+        let c=Controller{node:&n,cpu:&root,journal:&j,boot:"same"};
+        fs::write(&n,"1996800\t2438400\n")?;
+        let dev=fs::metadata(&n)?.dev();
+        let cells="2147483647 2227200 0 0\n2147483647 2438400 0 0\n";
+        for hdr in [format!("same {dev} bad 2"),format!("other {dev} 123 2"),
+            format!("same {} 123 2",dev+1),format!("same {dev} 123 3")] {
+            fs::write(&j,format!("soc-walt-1 {hdr}\n{cells}"))?;
+            assert!(c.sync(&[]).is_err());assert_eq!(vector(&n)?,[1996800,2438400]);
+        }
+        fs::write(&j,format!("soc-walt-1 same {dev} 265397 2\n{cells}"))?;
+        assert_eq!(c.sync(&[])?,0);assert_eq!(vector(&n)?,[1996800,i32::MAX]);
+        assert!(!j.exists());fs::remove_dir_all(root)
     }
     #[test]
     fn topology_and_pending(){
