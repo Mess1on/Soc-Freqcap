@@ -9,4 +9,5 @@ mod smart;
 #[path = "../frames/mod.rs"]
 mod frames;
 mod opp;
+mod foreground;
 pub mod runtime;

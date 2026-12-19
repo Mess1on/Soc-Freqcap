@@ -26,8 +26,13 @@ cc "${flags[@]}" "${host[@]}" rust/app/target/release/libpolicy.a "${libs[@]}" -
 rust-anything app replay build/cli --build ./socfreqd | tee out/cli-candidate.txt
 cp build/cli/rust/app-cases/replay-report.md out/replay.md
 if test -f rust/ci/parity.sh; then bash rust/ci/parity.sh; fi
-ndk="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
-if [[ ! -d $ndk/toolchains ]]; then ndk=$(find "$ANDROID_HOME/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1); fi
+# NDK 30's static libc.a embeds another Rust std (duplicate rust_eh_personality).
+# Match the existing standalone toolchain instead of accepting duplicate symbols.
+ndk="$ANDROID_HOME/ndk/27.2.12479018"
+if [[ ! -d $ndk/toolchains ]]; then
+  sdkmanager --install 'ndk;27.2.12479018' >build/ndk-install.txt
+fi
+head -2 "$ndk/source.properties" | tee out/ndk.txt
 ndkbin="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
 cc="$ndkbin/aarch64-linux-android26-clang"
 rustup target add aarch64-linux-android

@@ -115,11 +115,42 @@ extern struct sf_gpu_out rs_gpu_target(struct sf_gpu_in);
     return text
 
 
+def foreground(root):
+    p=root/'socfreqd.c'
+    s=p.read_text()
+    for name,expr in {
+        'grab_pkg_relaxed':'rs_grab_pkg(line,out,0)', 'grab_pkg':'rs_grab_pkg(line,out,1)',
+        'focus_aux':'rs_pkg_check(p,1)', 'is_game_overlay':'rs_pkg_check(p,3)',
+        'fg_launcher':'rs_pkg_check(p,2)', 'fg_valid_pkg':'rs_pkg_check(p,0)',
+        'pkg_base_eq':'rs_pkg_equal(a,b)',
+        'game_grace_left':'rs_grace(since,now,grace,confirmed_exit)',
+        'batt_current_ma':'rs_current(raw,unit_ma,0,0)',
+        'batt_current_ma_auto':'rs_current(raw,unit_ma,auto_unit,1)',
+        'idle_step':'rs_idle(ema,hold,ma,valid,idle_ma,hold_cycle,wake_delta)',
+    }.items():
+        h,_,_,_,end=locate(s,name)
+        s=s[:h.end()]+'\n  return '+expr+';\n}'+s[end:]
+    p.write_text('''extern int rs_grab_pkg(const char *,char *,int);
+extern int rs_pkg_check(const char *,int);
+extern int rs_pkg_equal(const char *,const char *);
+extern long rs_grace(long *,long,int,int);
+extern long rs_current(long,int,int,int);
+extern int rs_idle(long *,int *,long,int,int,int,int);
+'''+s)
+    p=root/'scan_camera.h'
+    s=p.read_text(); h,_,_,_,end=locate(s,'scan_step')
+    p.write_text(s[:h.start()]+'''_Static_assert(sizeof(struct scan_state)==40,"scan state ABI");
+extern int rs_scan(struct scan_state *,int,long,int,long,int,int);
+'''+h[0]+'\n  return rs_scan(&g_scan,app,now,event,at,active,assisted);\n}'+s[end:])
+
+
 def wire():
     shutil.copytree(SRC,DEST)
+    # The lifecycle split is pinned before any secondary rewrites.
     p=DEST/'socfreqd.c'
     p.write_text(opp(lifecycle(p.read_text())))
     adapter(DEST,None,wire=True)
+    foreground(DEST)
     for unit in ['adaptive','frames','smart']:
         runpy.run_path('rust/'+unit+'/wire.py')['wire'](DEST)
 
