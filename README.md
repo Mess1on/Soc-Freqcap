@@ -1,194 +1,321 @@
-<div align="center">
+# Soc 智能限频
 
-# Soc智能限频
+[![CI](https://github.com/Mess1on/Soc-Freqcap/actions/workflows/soc-rust.yml/badge.svg?branch=rust%2Fsocfreqd-b41d)](https://github.com/Mess1on/Soc-Freqcap/actions/workflows/soc-rust.yml)
+[![Platform](https://img.shields.io/badge/Android-arm64--v8a-3ddc84)](#兼容性)
+[![Root](https://img.shields.io/badge/Root-KernelSU%20%7C%20Magisk%20%7C%20APatch-orange)](#安装)
+[![License](https://img.shields.io/badge/License-PolyForm%20Noncommercial-orange)](LICENSE)
 
-**按百分比给 CPU / GPU 封顶，进游戏自动交还系统**
+面向 Android arm64 设备的 CPU/GPU 频率控制模块与原生 Android 控制端。
 
-[![License](https://img.shields.io/badge/License-PolyForm--Noncommercial--1.0.0-orange.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/Version-V2.6%20Beta4-2f6bff.svg)](CHANGELOG.md)
-[![Platform](https://img.shields.io/badge/Platform-Android%20%C2%B7%20arm64--v8a-3ddc84.svg)](#安装)
-[![Root](https://img.shields.io/badge/Root-KernelSU%20%7C%20Magisk%20%7C%20APatch-orange.svg)](#安装)
+当前稳定源码状态为 **R3 / versionCode 2601219**：
 
-适用于 KernelSU / Magisk / APatch 的调频模块，附带深度睡眠与独立 Android 控制端。
+- CPU 与 GPU 采用 **down-only（只向下压）** 语义；
+- 当前上限高于目标时才写入；当前上限等于或低于目标时不写入、不抬高；
+- CPU Min、Governor、WALT CAP 和节点权限由系统管理；
+- CPU Max 与 GPU Max 只在超限时收紧；
+- 游戏、满血场景、暂停和停止时撤回模块自己持有的请求；
+- CPU Max 变化可通过 eBPF 监听，自动降级到 perf tracepoint，再降级到低频轮询。
 
-最新测试版：[V2.6 Beta4（26004）](https://github.com/Mess1on/Soc-Freqcap/releases/tag/v2.6-beta4) · [夸克网盘](https://pan.quark.cn/s/d5b3b91c03e2)
+> 当前 R3 已合入 [`main`](https://github.com/Mess1on/Soc-Freqcap/commit/5a54f8e7f1a11e916035fb8c7c3391aeea6bf367)。仓库尚未发布对应的 GitHub Release 或 OTA；刷机包和 APK 属于构建产物，不把本地文件冒充公开下载地址。
 
-作者：梦笙Mess1on & Ktwo　·　[文档](#文档)　·　[配置](#配置)　·　[许可](#许可)
+## 目录
 
-</div>
+- [功能概览](#功能概览)
+- [CPU 控制语义](#cpu-控制语义)
+- [事件后端与 eBPF](#事件后端与-ebpf)
+- [架构说明](#架构说明)
+- [兼容性](#兼容性)
+- [安装](#安装)
+- [控制端](#控制端)
+- [命令行](#命令行)
+- [构建与测试](#构建与测试)
+- [仓库结构](#仓库结构)
+- [已知边界](#已知边界)
+- [许可](#许可)
 
-> 此分支提供 [KTU / 账号 / AI 提示词预览源码](docs/ktu-cloud-preview.md)。正式发布及 OTA 仍由上游主分支维护。
+## 功能概览
 
----
+| 功能 | 当前状态 | 说明 |
+| --- | --- | --- |
+| CPU Max | 支持 | 按簇计算目标频点，超限时只向下压 |
+| CPU Min | 系统管理 | 守护只读，不写 `scaling_min_freq` |
+| CPU Cur | 系统管理 | 仅读回展示，不把当前频率当作控制目标 |
+| GPU Max | 支持 | 超限时向下压；已存在更低外部值时不抬高 |
+| WALT CAP | **不启用** | 不写 `sched_high_perf_cluster_freq_cap` |
+| Governor | 系统管理 | 不切换调速器 |
+| 权限 | 保持不变 | 不执行 `chmod` / `chown` 改变系统节点权限 |
+| 游戏 / 满血 | 支持 | 交还模块自己持有的 CPU/GPU 请求 |
+| CPU Max 事件 | 支持 | eBPF → perf tracepoint → polling 三级降级 |
+| 深度睡眠 | 保留 | 由模块脚本和原生状态机负责 |
+| FAS / Kin / 应用策略 | 保留 | 具体效果以设备节点和前台能力为准 |
 
-## 它做什么
+## CPU 控制语义
 
-- **平时限频**：按百分比封顶 CPU 各簇与 GPU，封顶值向下吸附到真实频点，绝不超过设定比例。
-- **游戏默认放开**：识别到游戏、满血应用或开机满血时先撤掉日用限制。只有打开 [FAS](docs/fas.md) 且没有排除该游戏，才会在交权后自动识别帧档、评估是否试降一档 CPU 上限。
-- **按设备能力适配**：按 `policy*` 和实际频率表分档，不写死核心编号；内置主流骁龙 / 天玑平台的省电、均衡落档参数。帧源、内核接口或保护信号不足时，FAS 不控制频率。
-- **两种策略**：固定百分比封顶，或按六态负载自动给目标的智能调度。
+R3 不把“目标频率”写成永久硬锁，而是执行以下判断：
 
-## 核心特性
+```text
+当前 scaling_max_freq > 目标频点
+    → 尝试向下压，并回读确认
 
-| 特性 | 说明 |
-|---|---|
-| 按簇自动分档 | 读每个 `policy*` 的频率表自动分档，不写死 CPU 编号；封顶值向下吸附到频点，绝不超过设定百分比 |
-| 芯片预设 | 全新安装按对应 SoC 套用省电预设；可选省电 / 均衡；升级保留用户设置 |
-| 禁止 GPU Boost | 默认关闭；只取消支持的 GPU 抬频请求，不改变频率上限、下限或调速器 |
-| 超大核离线 | 常态关掉最高频簇；游戏、满血应用、开机满血窗口先拉回在线（最多 2.5 秒）再交还，熄屏保持离线；开机完成前不执行，退出 / 停用按账本还原 |
-| 应用分类 | 视频 / 社交 / 阅读自动归类，可手动调整；每类可按 BIG / MID2 / MID / LITTLE 分别设 CPU 上限，GPU 0 = 跟随当前封顶。分类只收紧，不会抬高当前上限 |
-| 智能调度 | 按六态负载、热样本和学习结果实时调整上限；可查看实际状态与采样 |
-| 游戏与分应用放开 | `games.txt` 识别游戏，归还模块持有的上限与调优参数，保留厂商限制；`app_modes.conf` 支持 `full` / `keep` / 单独数值 |
-| 日用内核调优 | 可选关闭、均衡、省电和自定义；只写当前系统支持的参数 |
-| 自动线程分配 | 调控 → 限频模式 → 线程分配二级页分别启用日常 / 游戏，均默认关闭。根据实时拓扑和任务负载分配算力，为交互留出峰值核心，不绑单核，不接管主线程或音视频。智能模式保留设置但暂停运行 |
-| [FAS 帧感调频](docs/fas.md) | 调控 → 限频模式 → FAS。默认关闭，打开总开关即可自动识别帧档，也可按游戏排除。高级调节默认收起：按帧档缩放的余量、千分位微调、短窗实时修正、1% Low 目标和仅观察。控制条件不足不调频，不改最低频、GPU 或刷新率 |
-| 辅助调速器 | 亮屏日用固定封顶可选整簇平均、最忙单核或 perf 事件。默认关闭，低载稳定后才浅收一个频点 |
-| GPU 多后端 | 高通 KGSL、MTK Mali devfreq、天玑 `gpufreqv2 limit_table`，以及老 MTK 的 `gpufreq_opp_dump` + GED `custom_upbound_gpu_freq` |
-| 深度睡眠 | 熄屏放电时有限推进原生 Doze，区分临近提醒与远期闹钟；确认空闲后按实际频表降一档，亮屏事件优先撤回 |
-| 参数导入 / 导出 | 一键导出 `socfreq.conf`，粘贴导入；逐项校验、原子替换，失败不留半份配置 |
+当前 scaling_max_freq == 目标频点
+    → 不写
 
-## 模块与 App
+当前 scaling_max_freq < 目标频点
+    → 不写，不抬高外部或系统限制
+```
 
-模块 ZIP 负责全部判频与限频逻辑；Android App 只是它的**控制端**，不内置第二份守护。
+目标频点由真实频率表向下吸附得到。例如，硬件最高频为 `4608000 kHz`、设置比例为 `46%` 时：
 
-| | 模块版 | App |
-|---|---|---|
-| 限频、游戏识别、深睡 | `socfreqd` + `scripts/` | 调用已安装模块的同一份后端 |
-| 界面 | 无管理器 WebUI | 独立 App 控制台 |
-| 安装 / 卸载 | 模块管理器 | 由管理器负责，App 不代劳 |
-| 数据 | `/data/adb/soc_freqcap` | 调用模块 API 读取、修改同一份配置 |
+```text
+4608000 × 46% = 2119680
+实际目标 = 2112000 kHz
+```
 
-- **刷模块时自动安装配套 App**，不再等待音量键。包管理器未就绪会在开机后重试；没装模块时 App 只展示演示界面。
-- 装全新的 APK **不会**更新模块核心；核心只随模块 ZIP 发布。
-- 模块与 APK 建议使用同一版本，避免新页面调用旧后端不存在的接口。
-- App 可选用 Android 无障碍入口，将前台包名提交给守护。
+目标低于系统当前 Max 时，守护不会因为配置目标改变而把 Max 抬高。CPU Min 始终只读；如果系统、温控、QoS、厂商服务或 UFS 请求改变 Min，守护不会覆盖它。
+
+### CPU 状态字段
+
+状态接口按真实 policy 编号返回：
+
+```text
+cpu_downonly=1
+cpu_control=downonly
+min_control=system
+cpu_min_khz_0=...
+cpu_max_khz_0=...
+cpu_cur_khz_0=...
+cpu_goal_0=...
+cpu_result_0=matched|lower|pending|floor|locked|rejected|unconfirmed
+```
+
+`cpu_max_khz_*`、`cpu_min_khz_*` 和 `cpu_cur_khz_*` 是实时读回值；`cpu_goal_*` 是守护计算的目标，不代表写入一定成功。
+
+## 事件后端与 eBPF
+
+R3 只监听 `power:cpu_frequency_limits`，关注 `max_freq` 超过目标的事件，不监听每一次 `cpu_frequency` 当前频率变化，避免高频无效唤醒。
+
+后端优先级：
+
+1. **eBPF tracepoint + ring buffer**：内核过滤 CPU 编号和目标上限，用户态只收到需要复核的提示；
+2. **perf tracepoint**：eBPF 加载、验证器、SELinux 或内核能力不满足时降级；
+3. **polling**：事件流不可用时使用低频巡检；
+4. **off**：节点、事件格式或权限不安全时关闭事件监听，不绕过系统权限。
+
+事件后端只负责唤醒和提示，最终写入仍由守护在用户态完成，并且必须重新读取节点、检查 Min、检查节点身份，再执行向下写入。
+
+只读诊断命令：
+
+```sh
+/data/adb/modules/soc_freqcap/socfreqd cap-probe auto 8
+/data/adb/modules/soc_freqcap/socfreqd cap-probe ebpf 8
+/data/adb/modules/soc_freqcap/socfreqd cap-probe perf 8
+/data/adb/modules/soc_freqcap/socfreqd cap-probe poll 8
+```
+
+诊断输出包含后端、事件数、丢失数、错误码、唤醒次数、检查次数和进程自身 CPU 时间。命令不会打开 tracepoint 开关、不会 pin BPF 对象、不会读取任务内存，也不会改频率节点。
+
+### 为什么不使用 WALT CAP
+
+本机实测将 WALT 向量临时写为 `2227200 2438400` 后观察约 30 秒，向量始终保持该值，系统没有自动恢复到 `2147483647 2147483647`。测试结束后由脚本显式恢复，恢复成功。
+
+因此 R3 不写 WALT CAP。WALT CAP 不是当前设备上可靠的可撤销 `freq_qos` 请求，不能当作 CPU Max 的硬上限，也不能把“写入后系统会自动接管”当作已验证行为。
+
+## 架构说明
+
+```text
+Android App (Kotlin)
+        │ api.sh
+        ▼
+socfreqd
+ ┌─────────────────────────────────────────────┐
+ │ Rust policy / decision layer                │
+ │ - adaptive / smart / frames / config        │
+ │ - ledger / OPP / down-only rules             │
+ │ - R3 event policy and strict target checks   │
+ ├─────────────────────────────────────────────┤
+ │ C Android platform boundary                 │
+ │ - sysfs / procfs / tracefs I/O              │
+ │ - cpufreq policy discovery                   │
+ │ - foreground / game / lifecycle              │
+ │ - KGSL, MTK, FAS, deep sleep and installer   │
+ └─────────────────────────────────────────────┘
+        │
+        ├── CPU Max: down-only write + readback
+        ├── CPU Min: system-owned, read-only
+        ├── GPU Max: independent down-only write
+        └── WALT CAP: deliberately unused
+```
+
+### 为什么 GitHub 语言统计仍然显示 C 为主
+
+GitHub 的 Languages 统计按仓库中的源文件体积计算，**不会按 README 中的架构描述计算**。当前仓库仍包含约 47 万字节的 `src/socfreqd.c`、大量 C 平台头文件和 C 测试夹具，因此显示 C 为主是准确的，不是 README 或 Rust 构建失效。
+
+当前迁移不是“纯 Rust 重写”：
+
+- Rust 已承担策略、决策、频点计算、账本和 R3 down-only 规则；
+- C 仍承担 Android 平台 I/O、生命周期、GPU 后端、前台识别、安装恢复和兼容性边界；
+- 原始 `src/` 还被保留为行为 oracle，用于 C/Rust 差分与回放；
+- `rust/ci` 会在构建副本中注入经过校验的 R3 适配层，不修改 `src/` oracle。
+
+如果未来要让 GitHub 的 C 占比真正下降，需要继续把 C 平台边界迁移到 Rust，或明确把已经不参与生产构建的测试/历史代码标记为 generated/vendor。**不能只修改 README 或伪造 Linguist 属性来声称已经是纯 Rust。**
+
+## 兼容性
+
+### 已验证环境
+
+- SoC：OnePlus PLK110 / SM8850
+- Android：Android 17，SDK 37
+- ABI：`arm64-v8a`
+- Kernel：`6.12.69-android16-6-g5fd39602326e-ab16372235-4k`
+- CPU policy：`policy0`（0–5）、`policy6`（6–7）
+- Governor：WALT
+- Root：KernelSU / Magisk / APatch（以实际节点权限为准）
+
+### 适配原则
+
+- 通过 `policy*`、`related_cpus` 和真实频率表识别 CPU 簇；
+- 不写死 CPU 核心编号；
+- 只在频率表和节点身份验证通过时写入；
+- 不把 QEMU、静态 ELF 检查或 CI 结果当成所有真机都支持；
+- eBPF/perf 不可用时必须安全降级，不绕过 SELinux 或 tracefs 权限。
 
 ## 安装
 
-需要 root（KernelSU / Magisk / APatch）。禁止 GPU Boost 和 perf 采样是否可用，以内核实际提供的节点或计数器为准。
-
-| 管理器 | 安装 |
-|---|---|
-| KernelSU / SukiSU Ultra | 模块页「从本地安装」选 zip；SukiSU ≥ v4.2.1-r2 可热安装。KernelSU 稳定版 3.3.1 尚未包含热安装，需重启或等后续正式版 |
-| Magisk | 模块页「从本地安装」选 zip，重启生效 |
-| APatch | 模块页安装到 `/data/adb/ap/modules`，重启生效 |
-
-升级保留 `/data/adb/soc_freqcap` 内的用户封顶与调优选择；从 Beta8 / Beta8 Fix 升级请重启一次，清除旧版未保存原值的调优节点状态。
-
-> **装不上、提示 `Installation Blocked / A metamodule with custom installer is active`？**
-> 这不是本模块的问题：你装过声明 `metamodule=1` 的模块（常见是 Hybrid Mount）又把它停用了，
-> 管理器会拒绝安装任何新模块。重新启用或卸载它、重启后再装即可。
-> 详细步骤见 [docs/troubleshooting.md](docs/troubleshooting.md)（「装不上：Installation Blocked」一节），
-> 模块内也带了修复脚本 `tools/fix_metamodule.sh`。
-
-## 更新
-
-**V2.6 Beta4（26004）**：[模块 ZIP](releases/Soc-Freqcap_V2.6_Beta4.zip) · [控制端 APK](https://github.com/Mess1on/Soc-Freqcap/releases/download/v2.6-beta4/Soc._V2.6_Beta4.apk) · [夸克网盘](https://pan.quark.cn/s/d5b3b91c03e2) · [全部历史版本](https://github.com/Mess1on/Soc-Freqcap/releases)。
-
-GitHub 发布包已接入管理器[云更新](update.json)。没有 `updateJson` 的本地测试包需手动刷一次 GitHub 发布 ZIP；仅安装 APK 不会启用模块更新。
-
-历史版本请在 [GitHub Releases](https://github.com/Mess1on/Soc-Freqcap/releases) 按版本号下载附件。模块请选 `Soc-Freqcap` 或 `Soc` 开头的 ZIP，不要刷入 GitHub 自动生成的 Source code。发布流程见 [版本检查](docs/cli.md#版本检查)。
-
-## 快速开始
-
-```sh
-D=/data/adb/modules/soc_freqcap       # APatch: /data/adb/ap/modules/soc_freqcap
-$D/socfreqd status                    # 守护在不在、当前档位
-$D/socfreqd probe                     # 会封到多少（只读，不改任何东西）
-$D/socfreqd cores                     # 各簇当前频点与封顶
-```
-
-- **App**：打开独立控制台，查看「常态限频中」「游戏中 · 已解锁」等状态。
-- **日志**：`/data/adb/soc_freqcap/socfreqd.log`；深睡日志在同目录 `dsleep.log`。
-- **暂停**：App 内暂停会让守护停止并还原节点；打开 App 不会自动解除暂停、安全模式或停用状态。
-
-### App 需要保活吗？
-
-- **未开启无障碍**：等待配置保存成功后，可以划掉最近任务卡片。限频和游戏识别由独立守护 `socfreqd` 执行，App 不需要自启动或常驻。划掉卡片与在面板中点击「暂停」不同。
-- **开启「Soc智能限频 · 游戏识别」**：需要保持系统无障碍服务连接，不需要一直打开面板。面板会自动隐藏最近任务卡片，桌面图标保留。关闭服务后重新打开面板即可恢复卡片。
-- 隐藏卡片只防误划，不能保证系统不回收进程。若首页「前台来源」显示已授权但长期未连接，请检查系统无障碍、自启动和后台省电限制。服务断开时守护仍可通过 top-app、窗口和输入焦点识别。
-
-## 配置
-
-配置在 `/data/adb/soc_freqcap/socfreq.conf`，每项带注释。常用项：
-
-| 键 | 默认 | 说明 |
-|---|---|---|
-| `CPU_PCT_BIG` / `CPU_PCT_MID2` / `CPU_PCT_MID` / `CPU_PCT_LITTLE` | 65 / 64 / 66 / 65 | 四簇封顶百分比；没有的簇忽略 |
-| `CPU_MIN_PCT_*` | 0 | 进阶最低频百分比，0 = 跟随系统 |
-| `CPU_FLOOR_M` | 0 | M 簇封顶下限（Hz，0 = 不设）；智能 / 温控 / 电量偏移都不会压到该值以下 |
-| `GPU_PCT` | 45 | GPU 封顶百分比 |
-| `STRATEGY` | cap | `cap` 固定百分比封顶；`smart` 六态智能调度，百分比只当天花板 |
-| `THREAD_ALLOC` | 0 | 「限频模式 → 线程分配 → 日常应用」，`1` 开启；只处理固定封顶下的轻量维护/读写线程。详见[适配与撤回规则](docs/daily-profiles.md#自动线程分配) |
-| `THREAD_ALLOC_GAME` | 0 | 「限频模式 → 线程分配 → 游戏应用」，`1` 开启；只处理游戏名单内经负载确认的图形/工作线程，频率仍交还系统 |
-| `APP_SWITCH_TIER` | 0 | 智能模式切前台首拍预热档：0 = 关、1 = 轻载、2 = 中载、3 = 重载 |
-| `SCREEN_POLICY` | cap | 熄屏保持封顶；`uncap` 熄屏交还系统；高级用户可手工写 `keep` |
-| `CAP_BACKEND` | auto | CPU 封顶第二道锁：自动叠加 MTK PPM；`sysfs` 退回只写 sysfs。隐藏项，无页面开关 |
-| `INTERVAL` | 5 | 巡检间隔（秒） |
-
-数值会被夹回合法区间，调速器名只认白名单。完整键表、分应用档位、实时偏移（PSI / 温控 / 电量阶梯）见 [配置文档](docs/configuration.md)。
-
-## 智能调度
-
-首页「调度策略」可在「限频 / 智能」间切换，对应 `STRATEGY=cap|smart`。
-
-| 负载状态 | 目标（通用比例） |
-|---|---|
-| 空闲 | 天花板 ×45% |
-| 轻载 | 天花板 ×65% |
-| 中载 | 天花板 ×85% |
-| 重载 | 天花板 ×100% |
-
-每个簇按自己的 `CPU_PCT_*` 算，重载就是天花板；部分机型对超大核与主簇另有细分比例。
-切换带驻留与回差，参数可在页面调整。
-智能模式由 FSM 独占：PSI 借额度和实时温控都不生效；电量阶梯仍保留。
-插电时充电地板仍会把目标抬高，省电对比请拔电。游戏、满血、熄屏交还三条路径两种策略完全一样。
-
-## 模块目录
+需要 root 权限。请使用 KernelSU、Magisk 或 APatch 的模块安装入口刷入 ZIP，然后按管理器要求重启或完成热安装。
 
 ```text
-/data/adb/modules/soc_freqcap/     # 模块本体（升级会重建）
-├── socfreqd                       # 守护（静态 aarch64）
-├── api.sh                         # App 调用的模块后端
-├── scripts/deep_sleep.sh          # 深睡脚本
-├── adapt/                         # 芯片适配表
-└── module.prop
-
-/data/adb/soc_freqcap/             # 可变数据（升级保留）
-├── socfreq.conf                   # 运行配置
-├── games.txt / app_modes.conf / app_categories.conf
-├── dsleep.conf                    # 深睡与白名单
-├── run/                           # 状态、账本、pid
-└── socfreqd.log / dsleep.log
+Soc-Freqcap-2601219-Compact-DownOnly-R3.zip
 ```
 
-卸载会先停止守护、按账本还原被改过的节点，再删除模块目录和整个 `/data/adb/soc_freqcap`
-（配置、名单、日志一并删除）。需要保留配置请先导出或自行备份。
+升级会保留：
 
-## 文档
+```text
+/data/adb/soc_freqcap/
+```
 
-| 文档 | 内容 |
-|---|---|
-| [设计与行为](docs/design.md) | 按簇分档、封顶吸附、与系统调度相处 |
-| [视觉语言](docs/design-language.md) | G2 连续圆角、材质分层、控件与验收 |
-| [安装、升级与卸载](docs/install.md) | 兼容性、KernelSU 热安装、卸载 |
-| [配置](docs/configuration.md) | 全部配置键、分应用档位、实时偏移、SoC 频率表 |
-| [日用内核调优](docs/kernel-tune.md) | 均衡、省电和调优边界 |
-| [深度睡眠](docs/deep-sleep.md) | Doze 时序、豁免、唤醒榜、待机耗电排查 |
-| [芯片适配包](docs/adaptation.md) | 自动探测扑空时怎么导出、修改、验证 |
-| [界面](docs/webui.md) | 页面资源、主题、发行商词典与图标 |
-| [命令行与音量键](docs/cli.md) | `socfreqd` 子命令、`action.sh` 按键菜单、版本检查与发版流程 |
-| [排查与恢复](docs/troubleshooting.md) | 卸载残留、管理器输出、已知边界 |
-| [开发与自检](docs/development.md) | 文件清单、测试命令、从源码编译 |
+该目录包含用户配置、游戏名单、应用模式、分类、深睡设置和日志。模块与 App 必须尽量使用同一版本；只安装 APK 不会更新模块守护。
 
-## 反馈
+> 请勿将 GitHub 自动生成的 `Source code.zip` 当作可刷模块。发布模块必须是项目生成并经过 `payload.sha256` 校验的 ZIP。
 
-- 问题与建议：[GitHub Issues](https://github.com/Mess1on/Soc-Freqcap/issues)
-- 提交问题请附：机型 / 系统 / 管理器版本、`socfreqd status` 输出、`socfreqd.log` 末尾若干行，以及复现步骤。
-- 涉及具体的应用名单或账号信息，请先自行删减。
+## 控制端
+
+Android 控制端使用 Kotlin 原生 Views / Canvas，通过已安装模块的 `api.sh` 读取状态和写入允许的配置。它不包含第二份守护，不会单独控制 CPU Min、Governor 或 WALT CAP。
+
+- 包名：`com.mess1on.socfreqcap.prism`
+- 版本：`2.6.11 / 26016`
+- 渠道：preview
+- 证书 SHA-256：`af8de62ede8893ec143b0aa920085634af9eb9651bff2d6ee35a14577e0e7269`
+- CPU 页面显示 Max / Min / Cur / Goal / Result；缺失读数显示 `—`；
+- R3 允许编辑 CPU 百分比和 GPU 百分比，但不提供 CPU Min、WALT、Governor、线程或核心在线状态的写入口；
+- 游戏、满血、暂停和交权状态不会把历史目标冒充为当前生效值。
+
+## 命令行
+
+```sh
+D=/data/adb/modules/soc_freqcap
+
+# 状态与实时读回
+$D/socfreqd status
+$D/socfreqd export
+
+# 查看 CPU Min：只读，不写节点
+$D/socfreqd probe_min
+
+# 事件后端诊断
+$D/socfreqd cap-probe auto 8
+
+# 守护控制
+$D/socfreqd start
+$D/socfreqd stop
+$D/socfreqd restart
+```
+
+日志位置：
+
+```text
+/data/adb/soc_freqcap/socfreqd.log
+```
+
+当前运行状态还会发布到：
+
+```text
+/dev/soc_freqcap/status
+/dev/soc_freqcap/caps.saved
+```
+
+## 构建与测试
+
+移动端不承担编译任务。守护和 Rust 差分应在 Linux/CI 构建机完成；Android App 使用 JDK 17、Android SDK 36、Build Tools 35、Gradle 8.13、AGP 8.13.2 和 Kotlin 2.1.0。
+
+### 守护与 Rust
+
+```sh
+bash rust/ci/baseline.sh
+bash rust/ci/verify.sh
+bash rust/ci/link.sh
+bash rust/ci/module.sh
+```
+
+关键验收包括：
+
+- Rust 单元测试；
+- C/Rust 记录差分；
+- CLI 回放；
+- ARM64 静态链接、TLS 和 16 KiB 页对齐；
+- eBPF / perf / polling 事件后端专项；
+- CPU/GPU down-only、外部低值保护、CPU Min 不写、WALT 不写；
+- 安装迁移、签名覆盖、看门狗和 QEMU ARM64 台架。
+
+R3 的已验证结果：
+
+| 项目 | 结果 |
+| --- | ---: |
+| Rust | 38 passed / 0 failed |
+| App JVM | 113 tests / 11 suites |
+| C/Rust 差分 | 8015 / 8015 |
+| CLI 回放 | 12 / 12 |
+| 安装迁移 | 178 / 178 |
+| 看门狗 | 15 / 15 |
+| ARM64 隔离台架 | profiles、api、install、live 全部通过 |
+
+### Android App
+
+```sh
+cd app
+./gradlew --no-daemon :app:testReleaseUnitTest :app:exportApk
+
+# 预览渠道
+./gradlew --no-daemon -PsocPreview=true :app:testReleaseUnitTest :app:exportApk
+```
+
+请使用 `apksigner verify --verbose --print-certs`、`zipalign -c 4` 和 `aapt2 dump badging` 验证 APK。私钥、密码、keystore 不提交到仓库。
+
+## 仓库结构
+
+```text
+src/                 C 平台边界、Android I/O 和行为 oracle
+rust/app/            Rust 策略、账本、频点和 down-only 规则
+rust/adaptive/       电池、PSI、温控和状态转换
+rust/smart/          智能状态机与决策逻辑
+rust/frames/         FAS 计算和帧样本解析
+rust/ledger/         CPU/GPU/WALT 账本桥接与安全恢复
+rust/ci/             post-parity 生成、事件后端、差分和构建门禁
+app/                 Kotlin Android 控制端
+scripts/             安装、深睡、Kin、适配和配置脚本
+docs/                配置、设计、安装、开发和排障文档
+```
+
+## 已知边界
+
+- eBPF/perf 后端是否可用取决于设备内核、BTF、tracepoint、perf 权限和 SELinux；不可用时会降级；
+- 当前 eBPF 监听的是 CPU Max 限制事件，不是每一次 CPU Cur 变化；
+- WALT CAP 已验证不能可靠自动交还系统，因此 R3 不使用它；
+- GPU 可能被温控、厂商 QoS、KGSL 或其他服务覆盖，`gpu_result=unconfirmed` 时不能把目标频率当成已生效；
+- QEMU 和 CI 只证明隔离台架行为，不替代具体设备的冷启动、游戏切换、功耗和温控实测；
+- 当前不是纯 Rust 守护，C 平台层和 oracle 仍是仓库的重要组成部分。
 
 ## 许可
 
-本项目以 **PolyForm Noncommercial License 1.0.0（PolyForm 非商业许可 1.0.0）** 发布，仅允许非商业用途，**禁止商用**。完整条款见 [LICENSE](LICENSE)，版权与许可声明见 [NOTICE.md](NOTICE.md)。
+本项目使用 **PolyForm Noncommercial License 1.0.0**，仅允许非商业用途。完整条款见 [LICENSE](LICENSE)，第三方和版权说明见 [NOTICE.md](NOTICE.md)。
 
-再分发时请保留版权与许可证声明并注明修改；商业使用须事先取得版权人书面授权。本软件不提供任何担保。
+再分发时请保留版权与许可证声明并注明修改；商业使用须事先取得版权人的书面授权。本软件不提供任何担保。
