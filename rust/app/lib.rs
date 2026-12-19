@@ -13,4 +13,8 @@ mod foreground;
 mod threads;
 mod nodes;
 mod walt;
+#[path = "../ledger/mod.rs"]
+mod ledger;
+#[path = "../config/mod.rs"]
+mod config;
 pub mod runtime;

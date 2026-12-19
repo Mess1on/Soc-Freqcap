@@ -14,9 +14,9 @@ cargo build --manifest-path "$M" --release
 cp rust/app/target/release/libpolicy.a build/libpolicy.a
 flags=(-D_GNU_SOURCE -include limits.h -O2 -ffp-contract=off -Itools/include -ffunction-sections -fdata-sections -Wl,--gc-sections)
 libs=(-lz -ldl -lpthread -lm)
-for unit in adaptive frames smart; do
+for unit in adaptive frames smart ledger config; do
   extra=()
-  if [[ $unit == smart ]]; then extra=(src/{adapt,icon,appinfo}.c tools/props_fallback.c); fi
+  if [[ $unit == smart || $unit == ledger || $unit == config ]]; then extra=(src/{adapt,icon,appinfo}.c tools/props_fallback.c); fi
   cc "${flags[@]}" -Isrc rust/"$unit"/compare.c "${extra[@]}" build/libpolicy.a "${libs[@]}" -o build/"$unit"
   timeout 30 build/"$unit" | tee out/"$unit.txt"
 done

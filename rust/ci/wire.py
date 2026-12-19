@@ -153,7 +153,7 @@ def wire():
     foreground(DEST)
     runpy.run_path('rust/ci/topology.py')['wire'](DEST)
     runpy.run_path('rust/ci/node_io.py')['wire'](DEST)
-    for unit in ['adaptive','frames','smart']:
+    for unit in ['adaptive','frames','smart','config','ledger']:
         runpy.run_path('rust/'+unit+'/wire.py')['wire'](DEST)
 
 if __name__=='__main__':wire()
