@@ -19,6 +19,11 @@ def fast(src,dst):
     shutil.copytree(src,dst)
     p=dst/'socfreqd.c';s=p.read_text()
     s=change(s,'#define SF_VERSION "2.6 Beta4"','#define SF_VERSION "2.6 KTU Cap-only Rust"')
+    start=s.index('static void load_game_pkgs(void) {')
+    end=s.index('\n}',start)+2
+    s=s[:start]+Path('rust/ci/games.h').read_text()+s[end:]
+    s=change(s,'static int is_game(const char *pkg) {','''static int is_game(const char *pkg) {
+  if (sf_index_rows==g_npkg) return rs_is_game(&sf_games,g_pkgs,pkg);''')
     # No node permission recovery, even for legacy 0666 entries; leave their journal intact.
     s=body(s,'perms_restore','return 0; /* no chmod, leave legacy metadata intact */')
     s=body(s,'perms_reclaim_world_writable','return;')

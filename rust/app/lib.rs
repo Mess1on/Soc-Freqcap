@@ -10,6 +10,7 @@ mod smart;
 mod frames;
 mod opp;
 mod foreground;
+mod games;
 mod threads;
 mod nodes;
 mod walt;

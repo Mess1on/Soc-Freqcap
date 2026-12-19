@@ -44,6 +44,8 @@ jobs:
       - name: Validate Rust units and link ARM64 candidate
         if: hashFiles('rust/ci/verify.sh') != ''
         run: bash rust/ci/verify.sh
+      - name: Check flash payload, upgrade and APK installer
+        run: bash rust/ci/module.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:

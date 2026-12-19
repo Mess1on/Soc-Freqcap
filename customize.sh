@@ -48,6 +48,22 @@ if ! ls /sys/devices/system/cpu/cpufreq/policy*/cpuinfo_max_freq >/dev/null 2>&1
   abort
 fi
 
+# Validate the payload before touching configuration or installing the APK.
+[ -s "$MODPATH/soc_freqcap.apk" ] && [ -s "$MODPATH/scripts/install_app.sh" ] && [ -s "$MODPATH/socfreqd" ] || abort '缺少配套 App 或守护，请重新下载完整 ZIP'
+[ -s "$MODPATH/payload.sha256" ] && (cd "$MODPATH" && sha256sum -c payload.sha256 >/dev/null 2>&1) || abort '模块文件校验失败，请勿解压或用源码 ZIP 刷入'
+case "$(getprop ro.build.version.sdk 2>/dev/null)" in
+  ''|*[!0-9]*) ;;
+  *) [ "$(getprop ro.build.version.sdk)" -ge 29 ] || abort '需要 Android 10 或更新系统' ;;
+esac
+set_perm "$MODPATH/socfreqd" 0 0 0755
+[ "$("$MODPATH/socfreqd" version 2>/dev/null)" = 'socfreqd 2.6 KTU Cap-only Rust' ] || abort 'ARM64 守护无法启动；原有配置未变更'
+for _root in /data/adb/modules /data/adb/ap/modules /data/adb/ksu/modules /data/adb/modules_update /data/adb/ap/modules_update; do
+  _ktu=$_root/powerd_freqcap
+  if [ -d "$_ktu" ] && [ ! -f "$_ktu/disable" ] && [ ! -f "$_ktu/remove" ]; then
+    abort '请先在管理器停用 KTU 动态智能限频，再安装本模块，避免两套守护同时写频率'
+  fi
+done
+ui_print '  预览版 App 2.6.11 · 仅管理频率上限 · 请重启生效'
 # 提示
 MODEL="$(getprop ro.product.model 2>/dev/null)"
 . "$MODPATH/scripts/soc_preset.sh"
@@ -68,7 +84,7 @@ ui_print "  日志：/data/adb/soc_freqcap/socfreqd.log"
 ui_print "  深度睡眠新装默认开启，可在独立 App 的「睡眠」页关闭"
 ui_print "  （都在模块目录之外，升级模块不会覆盖你的改动）"
 ui_print ""
-ui_print "  安装完成后按最后一行提示操作（重启 / 直接打开独立 App）"
+ui_print "  请在模块管理器中安装并重启，勿与其他限频守护同时运行"
 ui_print "━━━━━━━━━━━━━━━━━━━━"
 ui_print " "
 
@@ -98,7 +114,7 @@ set_perm "$MODPATH/api.sh" 0 0 0755
 # WebUI 已取消：模块里不再保留 webroot，管理器不会出现「打开」入口
 rm -rf "$MODPATH/webroot" 2>/dev/null
 # WebUI 已取消：控制台只用 App。旧版本留下的页面文件一并清掉。
-rm -f "$MODPATH/webroot/index.html" "$DATA/webroot/index.html" 2>/dev/null
+rm -f "$MODPATH/webroot/index.html" 2>/dev/null
 rm -f "$MODPATH/webroot/reward-wechat.webp" "$MODPATH/webroot/reward-alipay.webp" 2>/dev/null
 
 # 名单统一成 LF：CRLF 行尾的 \r 会让 api.sh 的 grep -x 整行比对全部失配且不报错。
@@ -603,40 +619,10 @@ cleanup_legacy() {
 }
 cleanup_legacy
 
-# Keep upstream's installer when the official package embeds its app. The
-# source-only branch's test bundle does not embed/overwrite any APK.
-if [ -f "$MODPATH/soc_freqcap.apk" ]; then
-  ui_print "  正在自动安装配套 App…"
-  install_msg=$(sh "$MODPATH/scripts/install_app.sh" "$MODPATH" 2>&1)
-  ui_print "  $install_msg"
-else
-  ui_print "  本包只包含模块，控制台 APK 单独安装。"
-fi
+ui_print "  正在自动安装配套 App…"
+install_msg=$(sh "$MODPATH/scripts/install_app.sh" "$MODPATH" 2>&1)
+ui_print "  $install_msg"
 
-# 待更新目录由管理器激活，先保留正在运行的版本。
-case "$MODPATH" in
-  */modules_update/*)
-    ui_print "  已安装到待更新目录，重启后自动接管"
-    ;;
-  *)
-    if [ -x "$MODPATH/socfreqd" ] && [ ! -f "$DATA/pause" ] &&
-       [ ! -f "$DATA/safemode" ] && [ ! -f "$MODPATH/disable" ] && [ ! -f "$MODPATH/remove" ] &&
-       ! pidof socfreqd >/dev/null 2>&1; then
-      ( setsid "$MODPATH/socfreqd" start >/dev/null 2>&1 </dev/null & )
-    fi
-    ;;
-esac
-
-# 申请 KernelSU 热安装
-export MODULE_HOT_INSTALL_REQUEST=true
-export MODULE_HOT_RUN_SCRIPT=scripts/hotinstall.sh
-case "${KSU_HAS_HOT_INSTALL:-}" in
-  true|1)
-    ui_print "  安装完成：热更新后请打开 Soc智能限频 App"
-    ;;
-  *)
-    ui_print "  安装完成：请重启手机后再使用"
-    ui_print "  （当前安装器未提供热安装；KernelSU 稳定版 3.3.1 尚未包含该功能）"
-    ui_print "  （SukiSU Ultra 需 v4.2.1-r2+；KernelSU 需含 2026-10-15 热安装提交的构建）"
-    ;;
-esac
+# A disable marker does not stop a legacy KTU process until reboot.
+unset MODULE_HOT_INSTALL_REQUEST MODULE_HOT_RUN_SCRIPT
+ui_print "  安装完成：请重启后打开 Soc智能限频，点连接本机模块。"

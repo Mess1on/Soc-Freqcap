@@ -29,6 +29,17 @@ HB="$DATA/run/heartbeat"
 DS_PID="$DATA/run/dsleep.pid"
 DS_SH="$MODDIR/scripts/deep_sleep.sh"
 
+# A paused daemon still needs its companion APK after a recovery install.
+if [ -f "$PAUSE" ] && [ -f "$MODDIR/.apk_pending" ] && [ ! -f "$DATA/safemode" ]; then
+  (
+    i=0
+    while [ "$("$GETPROP" sys.boot_completed 2>/dev/null)" != 1 ] && [ "$i" -lt 150 ]; do
+      "$SLEEP" 2; i=$((i+1))
+    done
+    [ ! -f "$MODDIR/disable" ] && [ ! -f "$MODDIR/remove" ] && [ ! -f "$DATA/safemode" ] &&
+      sh "$MODDIR/scripts/install_app.sh" "$MODDIR"
+  ) >> "$DATA/install.log" 2>&1 &
+fi
 [ -f "$PAUSE" ] && exit 0
 # 安全模式：数据目录里放一个 safemode 文件，守护就不再启动。
 # 万一某个版本在某台机器上把系统带坏，或者你只想彻底停掉它：
