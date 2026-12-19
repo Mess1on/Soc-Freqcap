@@ -77,8 +77,50 @@ def fast(src,dst):
     # Never use a temporary post-game QoS value as a restore point. A verified
     # return to the real peak can, however, be used on the first normal tick.
     q=dst/'cpu_snapshot.h'
-    q.write_text(change(q.read_text(),'if (now < g_cpu_reacquire_at || current <= 0 || current > p->hw_max) return 1;',
-        'if (current <= 0 || current > p->hw_max || (now < g_cpu_reacquire_at && current != p->hw_max)) return 1;'))
+    h=q.read_text()
+    h=change(h,'static int cpu_snapshot_busy(const struct policy *p, long current, long now) {',r'''static int sf_cpu_boost_disabled(const struct policy *p) {
+  char path[256], b[32];
+  snprintf(path,sizeof path,"%s/boost",p->dir);
+  if (!read_file(path,b,sizeof b)) return !strcmp(b,"0");
+  snprintf(path,sizeof path,"%s/cpufreq/boost",SNAP_CPU);
+  return !read_file(path,b,sizeof b) && !strcmp(b,"0");
+}
+
+/* A disabled CPU boost switch makes scaling_available_frequencies' highest
+ * entry the real ordinary peak. The separate boost table must contain a
+ * higher entry before we accept that peak as a safe pre-module baseline. */
+static long sf_cpu_regular_peak(const struct policy *p) {
+  if (!sf_cpu_boost_disabled(p)) return 0;
+  long peak=hw_max_table_scan(p->dir);
+  if (peak<=0 || peak>=p->hw_max) return 0;
+  char path[256], b[4096];
+  snprintf(path,sizeof path,"%s/scaling_boost_frequencies",p->dir);
+  if (read_file(path,b,sizeof b)) return 0;
+  char *save=NULL;
+  for (char *t=strtok_r(b," \\t\\n",&save);t;t=strtok_r(NULL," \\t\\n",&save)) {
+    if (!isdigit((unsigned char)*t)) continue;
+    if (strtol(t,NULL,10)>peak) return peak;
+  }
+  return 0;
+}
+
+static int cpu_snapshot_busy(const struct policy *p, long current, long now) {''')
+    h=change(h,'if (now < g_cpu_reacquire_at || current <= 0 || current > p->hw_max) return 1;',
+        'if (current <= 0 || current > p->hw_max || (now < g_cpu_reacquire_at && current != p->hw_max)) return 1;\n  long regular_peak=sf_cpu_regular_peak(p);\n  int regular_peak_current=regular_peak>0 && current==regular_peak;')
+    h=change(h,'  if (!monitor && !g_msm_ok) return 0;',r'''  if (!monitor && !g_msm_ok) return 0;
+  int ignore_fqm = 0;
+  /* FQM is present on some ColorOS builds but deliberately disabled. Once
+   * the ordinary peak is proven and Boost is off, that disabled monitor is
+   * not evidence of an external temporary cap. Keep MSM/QoS checks below. */
+  if (regular_peak_current && monitor) {
+    char enabled[32];
+    if (!read_file(SNAP_FQM "/fqm_enable", enabled, sizeof enabled) &&
+        strcmp(enabled,"enabled=1")) ignore_fqm = 1;
+  }''')
+h=change(h,'  if (!monitor) return 0;
+  long cluster = -1;','  if (ignore_fqm || !monitor) return 0;
+  long cluster = -1;')
+    q.write_text(h)
     assert not re.search(r'\b(?:f?chmod|chown)\s*\(',s)
     p.write_text(s)
     q=dst/'cap_journal.h';h=q.read_text()

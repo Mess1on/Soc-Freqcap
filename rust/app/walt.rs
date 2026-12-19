@@ -80,27 +80,39 @@ fn verified(cpu:&Path,c:Cluster)->bool {
 
 #[derive(Clone,Copy,Default,Debug,PartialEq)]
 struct Slot {before:i32, held:i32, intent:i32, yielded:i32}
-fn save(path:&Path,boot:&str,node:(u64,u64),rows:&[Slot])->io::Result<()> {
+fn save(path:&Path,boot:&str,node_dev:u64,rows:&[Slot])->io::Result<()> {
     if rows.iter().all(|r|*r==Slot::default()) {
         return match fs::remove_file(path){Err(e) if e.kind()==io::ErrorKind::NotFound=>Ok(()),r=>r};
     }
     let tmp=path.with_extension(format!("next.{}",std::process::id()));
     let mut out=OpenOptions::new().create_new(true).mode(0o600).write(true).open(&tmp)?;
     let result=(|| {
-        writeln!(out,"soc-walt-1 {boot} {} {} {}",node.0,node.1,rows.len())?;
+        // procfs/sysctl inode numbers are recreated while the path remains the
+        // same.  Boot, filesystem device and vector length are the durable
+        // identity; the opened node is still checked before every transaction.
+        writeln!(out,"soc-walt-2 {boot} {node_dev} {}",rows.len())?;
         for s in rows {writeln!(out,"{} {} {} {}",s.before,s.held,s.intent,s.yielded)?;}
         out.sync_all()?;fs::rename(&tmp,path)
     })();
     if result.is_err(){let _=fs::remove_file(tmp);}result
 }
 
-fn load(path:&Path,boot:&str,node:(u64,u64),n:usize)->io::Result<Vec<Slot>> {
+fn load(path:&Path,boot:&str,node_dev:u64,n:usize)->io::Result<Vec<Slot>> {
     let raw=match text(path,1024) {
         Ok(s)=>s,Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(vec![Slot::default();n]),Err(e)=>return Err(e),
     };
     let mut lines=raw.strip_suffix('\n').ok_or_else(invalid)?.split('\n');
-    let header=format!("soc-walt-1 {boot} {} {} {n}",node.0,node.1);
-    if lines.next()!=Some(header.as_str()) {return Err(invalid());}
+    let fields=lines.next().ok_or_else(invalid)?.split_ascii_whitespace().collect::<Vec<_>>();
+    // Accept the previous format once, but deliberately ignore its unstable
+    // inode field.  A different boot, filesystem or slot count is still fatal.
+    let valid=match fields.as_slice(){
+        [kind,b,d,count] if *kind=="soc-walt-2" =>
+            *b==boot && d.parse::<u64>().ok()==Some(node_dev) && count.parse::<usize>().ok()==Some(n),
+        [kind,b,d,_ino,count] if *kind=="soc-walt-1" =>
+            *b==boot && d.parse::<u64>().ok()==Some(node_dev) && count.parse::<usize>().ok()==Some(n),
+        _=>false,
+    };
+    if !valid {return Err(invalid());}
     let mut rows=Vec::new();
     for line in lines {
         let v=line.split(' ').map(number).collect::<io::Result<Vec<_>>>()?;
@@ -136,7 +148,7 @@ impl Controller<'_>{
         if !meta.is_file() || meta.ino()==0 || meta.mode()&0o222==0 {return Err(invalid());}
         let id=(meta.dev(),meta.ino());
         let current=vector(self.node)?;
-        let mut slots=load(self.journal,self.boot,id,current.len())?;
+        let mut slots=load(self.journal,self.boot,id.0,current.len())?;
         let original=slots.clone();
         let targets=if release {vec![Cluster::default();current.len()]} else {
             if current.len()!=input.len(){return Err(invalid());}
@@ -154,7 +166,7 @@ impl Controller<'_>{
             let info=fd.metadata()?;
             if (info.dev(),info.ino())!=id || info.mode()&0o222==0{return Err(invalid());}
             let prior=slots.clone();
-            save(self.journal,self.boot,id,&slots)?;
+            save(self.journal,self.boot,id.0,&slots)?;
             let matches=||->io::Result<bool>{
                 let live=fs::symlink_metadata(self.node)?;
                 if !live.is_file() || (live.dev(),live.ino())!=id || live.mode()!=info.mode() || live.uid()!=info.uid() || live.gid()!=info.gid(){return Ok(false);}
@@ -166,7 +178,7 @@ impl Controller<'_>{
             if !matches().unwrap_or(false){
                 slots=prior;
                 for (s,&v) in slots.iter_mut().zip(&current){s.observe(v);}
-                save(self.journal,self.boot,id,&slots)?;return Err(invalid());
+                save(self.journal,self.boot,id.0,&slots)?;return Err(invalid());
             }
             let mut data=String::new();
             for v in &next {data.push_str(&format!("{v:10} "));}
@@ -174,14 +186,14 @@ impl Controller<'_>{
             let wrote=fd.write(data.as_bytes());drop(fd);
             if !matches!(wrote,Ok(n) if n==data.len()){
                 // A failed write cannot confer ownership of an identical outside value.
-                save(self.journal,self.boot,id,&original)?;return Err(invalid());
+                save(self.journal,self.boot,id.0,&original)?;return Err(invalid());
             }
             let after=vector(self.node)?;
             if after.len()!=current.len(){return Err(invalid());}
             for (s,&v) in slots.iter_mut().zip(&after){s.observe(v);}
-            save(self.journal,self.boot,id,&slots)?;
+            save(self.journal,self.boot,id.0,&slots)?;
             if after!=next {return Err(invalid());}
-        } else if original!=slots {save(self.journal,self.boot,id,&slots)?;}
+        } else if original!=slots {save(self.journal,self.boot,id.0,&slots)?;}
         Ok(slots.iter().filter(|s|s.held!=0).count() as i32)
     }
 }
@@ -229,6 +241,15 @@ mod tests {
         let mode=fs::metadata(&n)?.mode();
         assert_eq!(c.sync(&pair)?,2); assert_eq!(vector(&n)?,[1500000,2700000]);
         assert_eq!(c.sync(&pair)?,2);
+        // procfs-style node recreation keeps the same boot/device but changes
+        // the inode; the durable WALT ledger must remain usable.
+        let old_node=root.join("cap.old");
+        fs::rename(&n,&old_node)?;
+        fs::write(&n,"1500000 2700000\n")?;
+        assert_eq!(c.sync(&pair)?,2);
+        let mut drift=pair; drift[1].target=2100000;
+        assert_eq!(c.sync(&drift)?,2);
+        assert_eq!(vector(&n)?,[1500000,2100000]);
         let wrong_boot=Controller{boot:"other",..c};
         assert!(wrong_boot.sync(&[]).is_err());
         fs::write(&n,"    700000    2700000\n")?;
