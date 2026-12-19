@@ -29,6 +29,15 @@ cc "${flags[@]}" "${host[@]}" rust/app/target/release/libpolicy.a "${libs[@]}" -
 rust-anything app replay build/cli --build ./socfreqd | tee out/cli-candidate.txt
 cp build/cli/rust/app-cases/replay-report.md out/replay.md
 if test -f rust/ci/parity.sh; then bash rust/ci/parity.sh; fi
+# Explicit post-parity cap-only contract. Old tests exercise the unchanged port;
+# the final candidate below is checked against the new game-exempt contract.
+python3 rust/ci/fast.py
+cc "${flags[@]}" build/cap/{socfreqd,adapt,icon,appinfo}.c tools/props_fallback.c rust/app/target/release/libpolicy.a "${libs[@]}" -o build/cli/fast
+rust-anything app replay build/cli --build ./fast | tee out/cli-fast.txt
+if test -f rust/ci/fast.c;then
+  cc "${flags[@]}" -DSF_TEST -Ibuild/cap '-DTMP_RUN="/data/local/tmp/sf-cap-test"' '-DSF_DATADIR="/data/local/tmp/sf-cap-data"' '-DSF_MODDIR="/data/local/tmp/sf-cap-mod"' rust/ci/fast.c build/cap/{adapt,icon,appinfo}.c tools/props_fallback.c build/libpolicy.a "${libs[@]}" -o build/cap-test
+  timeout 20 build/cap-test | tee out/fast.txt
+fi
 # NDK 30's static libc.a embeds another Rust std (duplicate rust_eh_personality).
 # Match the existing standalone toolchain instead of accepting duplicate symbols.
 ndk="$ANDROID_HOME/ndk/27.2.12479018"
@@ -43,7 +52,7 @@ cc="$ndkbin/aarch64-linux-android29-clang"
 rustup target add aarch64-linux-android
 cargo build --manifest-path "$M" --release --features daemon --target aarch64-linux-android
 mkdir candidate
-"$cc" -O2 -ffp-contract=off -static -D_GNU_SOURCE -include limits.h -fdata-sections -ffunction-sections -Wl,--gc-sections,-z,max-page-size=16384 build/wired/{socfreqd,adapt,icon,appinfo}.c rust/app/target/aarch64-linux-android/release/libpolicy.a -lz -lm -ldl -o build/socfreqd
+"$cc" -O2 -ffp-contract=off -static -D_GNU_SOURCE -include limits.h -fdata-sections -ffunction-sections -Wl,--gc-sections,-z,max-page-size=16384 build/cap/{socfreqd,adapt,icon,appinfo}.c rust/app/target/aarch64-linux-android/release/libpolicy.a -lz -lm -ldl -o build/socfreqd
 "$ndkbin/llvm-nm" build/socfreqd | grep -E ' [Tt] (main|sf_|rs_)' | tee out/linked-symbols.txt
 "$ndkbin/llvm-strip" build/socfreqd -o candidate/socfreqd
 node tools/fix_tls_align.js candidate/socfreqd

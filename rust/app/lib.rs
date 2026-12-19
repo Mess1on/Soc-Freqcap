@@ -12,4 +12,5 @@ mod opp;
 mod foreground;
 mod threads;
 mod nodes;
+mod walt;
 pub mod runtime;
