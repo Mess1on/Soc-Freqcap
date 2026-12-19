@@ -9,6 +9,12 @@ fi
 [ -r "$apk" ] && [ "$(head -c 4 "$apk" | od -An -tx1 | tr -d ' \n')" = 504b0304 ] || {
   echo '配套 APK 缺失或损坏，请使用完整模块 ZIP'; exit 1;
 }
+# The same bytes checked on the build host must survive deferred installation.
+if [ -s "$module/payload.sha256" ]; then
+  expected=$(awk '$2=="soc_freqcap.apk" {print $1}' "$module/payload.sha256")
+  actual=$(sha256sum "$apk" 2>/dev/null | awk '{print $1}')
+  [ "${#expected}" = 64 ] && [ "$actual" = "$expected" ] || { echo 'APK 校验失败，跳过安装'; exit 1; }
+fi
 # 先记待安装：若管理器中途退出，下一次启动仍能补装。
 : > "$pending" || { echo '无法记录 APK 安装状态'; exit 1; }
 if [ "$(getprop sys.boot_completed 2>/dev/null)" != 1 ] || ! command -v cmd >/dev/null 2>&1; then

@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+set -euo pipefail
+export JAVA_HOME="$JAVA_HOME_17_X64"; export PATH="$JAVA_HOME/bin:$PATH"
+python3 rust/signing/verify.py
+mkdir -p ui
+cd app
+[[ ! -f keystore.properties ]]
+echo '498495120a03b9a6ab5d155f5de3c8f0d986a449153702fb80fc80e134484f17  gradle/wrapper/gradle-wrapper.jar' | sha256sum -c
+cat > ../ui/unsigned.gradle <<'GRADLE'
+allprojects { p ->
+    p.plugins.withId('com.android.application') {
+        p.androidComponents.finalizeDsl { dsl ->
+            dsl.buildTypes.release.signingConfig = null
+        }
+    }
+}
+GRADLE
+bash gradlew --no-daemon --max-workers=2 --console=plain -PsocPreview=true -I ../ui/unsigned.gradle :app:testReleaseUnitTest :app:assembleRelease
+cp app/build/outputs/apk/release/app-release-unsigned.apk ../ui/preview.apk
+python3 - <<'PY'
+import glob,xml.etree.ElementTree as ET,zipfile
+from pathlib import Path
+s=[ET.parse(p).getroot() for p in glob.glob('app/build/test-results/testReleaseUnitTest/TEST-*.xml')]
+total=sum(int(x.get('tests')) for x in s)
+assert total>=98 and all(int(x.get(k,'0'))==0 for x in s for k in ['failures','skipped','errors'])
+with zipfile.ZipFile('../ui/preview.apk') as z:
+ assert not z.testzip();assert not any(n.endswith(('.css','.js','.html','.RSA','.DSA','.EC')) for n in z.namelist())
+ assert b'Landroid/webkit/WebView;' not in z.read('classes.dex')
+Path('../ui/jvm.txt').write_text(f'PASS {total} tests / {len(s)} suites; no failures, skips or errors.\n')
+PY
+cd ..
+sdk="$ANDROID_HOME/build-tools/35.0.0"
+if [[ ! -x $sdk/aapt2 ]]; then sdk=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d|sort -V|tail -1);fi
+"$sdk/aapt2" dump badging ui/preview.apk >ui/badging.txt
+grep -F "name='com.mess1on.socfreqcap.prism' versionCode='26016' versionName='2.6.11'" ui/badging.txt
+"$sdk/zipalign" -c 4 ui/preview.apk
+sha256sum ui/preview.apk >ui/unsigned.sha256
+cat ui/jvm.txt

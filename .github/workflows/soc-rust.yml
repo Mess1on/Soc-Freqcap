@@ -1,0 +1,60 @@
+name: socfreqd migration lab
+on:
+  push:
+    branches: [rust/socfreqd-b41d]
+permissions:
+  contents: read
+concurrency:
+  group: soc-rust-b41d
+  cancel-in-progress: false
+jobs:
+  controller:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: R8 and JVM checks without signing material
+        run: bash rust/ci/app.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: preview-unsigned
+          path: ui/
+          retention-days: 3
+  parity:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify upstream CLI
+        run: |
+          set -euxo pipefail
+          v=v6.3.0
+          curl --fail --location --retry 3 "https://github.com/erkamyaman/rust-anything/releases/download/$v/rust-anything-$v-x86_64-unknown-linux-gnu.tar.gz" -o /tmp/ra.tar.gz
+          echo '5222c9e87721f2cbe0a1c60b402c1127ecfac03551133c30d3ed3f62a78b6b46  /tmp/ra.tar.gz' | sha256sum -c
+          mkdir /tmp/tools out
+          tar -C /tmp/tools --strip-components=0 -xzf /tmp/ra.tar.gz
+          dirname "$(find /tmp/tools -name rust-anything -type f | head -1)" >> "$GITHUB_PATH"
+          rustc --version
+      - name: Analyze original and check Linux baseline
+        run: bash rust/ci/baseline.sh
+      - name: Validate Rust units and link ARM64 candidate
+        if: hashFiles('rust/ci/verify.sh') != ''
+        run: bash rust/ci/verify.sh
+      - name: Check flash payload, upgrade and APK installer
+        run: bash rust/ci/module.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: evidence
+          path: out/
+          retention-days: 5
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: success() && hashFiles('candidate/socfreqd') != ''
+        with:
+          name: candidate
+          path: candidate/
+          retention-days: 5

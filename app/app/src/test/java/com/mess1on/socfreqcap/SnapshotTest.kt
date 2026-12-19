@@ -27,6 +27,16 @@ fas_target=3600000
 fas_actual=3600000
 cpu_cap0=0,3600000,3600000,3600000,fas,0,4396800
 cpucur_6=3600000""")
+    @Test fun waltOnlyReportsConfirmedNormalSlots() {
+        val s=valid + mapOf("state" to "normal", "cap_only" to "1", "walt_cap_pending" to "0", "walt_cap_active" to "2")
+        assertEquals("已同步 2 簇",s.waltSummary())
+        assertEquals("未确认",(s+ ("walt_cap_active" to "-1")).waltSummary())
+        assertEquals("等待恢复",(s+ ("walt_cap_pending" to "1")).waltSummary())
+        assertEquals("待复核",(s+ ("state" to "game")).waltSummary())
+        assertEquals("未同步",(s+ ("walt_cap_active" to "0")).waltSummary())
+        assertEquals("未确认",(s+ ("paused" to "1")).waltSummary())
+        assertEquals("未确认",valid.waltSummary())
+    }
     @Test fun fieldsKeepEqualsAndHandleCrLf(){
         assertEquals(mapOf("x" to "a=b","empty" to ""),fields("x = a=b\r\nnoise\nempty=\n"))
     }

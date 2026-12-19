@@ -114,6 +114,7 @@ internal fun MainActivity.drawHome(){
     }
     frame.foreground=pressed(radius=30)
     page.addView(frame,lp().apply{bottomMargin=dp(10)})
+    if(demo) button("连接本机模块 · 申请 Root", !busy) { requestConnection() }
     if(!demo&&!connected){
         note(currentError.ifBlank{"正在检查模块连接…"})
         button("重新连接",!busy){requestConnection()}

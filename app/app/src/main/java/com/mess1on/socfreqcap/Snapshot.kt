@@ -36,6 +36,14 @@ internal inline fun Fields.liveCores(legacy:()->Fields):Fields = when {
     hasCompleteCoreSample() -> this
     else -> legacy()
 }
+internal fun Fields.waltSummary(): String = when {
+    !running() || get("cap_only") != "1" -> "未确认"
+    get("walt_cap_pending") == "1" -> "等待恢复"
+    get("walt_cap_pending") != "0" || number("walt_cap_active") !in 0L..4L -> "未确认"
+    number("walt_cap_active") == 0L -> "未同步"
+    get("state") != "normal" || get("screen") != "on" -> "待复核"
+    else -> "已同步 ${number("walt_cap_active")} 簇"
+}
 internal fun Fields.inFas():Boolean {
     if (!running() || get("state")!="game" || get("reason")!="game" || get("screen")!="on" || get("strat")!="0" ||
         get("fas_api")!="2" || get("fas_mode")!="1" || get("fas_effective")!="1" || get("fas_pending")!="0" ||

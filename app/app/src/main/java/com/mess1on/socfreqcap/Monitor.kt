@@ -67,6 +67,10 @@ internal fun MainActivity.drawMonitor(){
                 }
             }
         }
+        if (capOnly) card {
+            row(this, "WALT CAP", "不切换调速器，不改变节点权限", s.waltSummary(), "cpu")
+            row(this, "游戏与满血应用", value = "交还系统", icon = "game")
+        }
         note("上限不是实时频率。温控和系统策略都可能影响读回。")
         button("查看状态原文",connected||demo,true){showText("模块状态",status.entries.joinToString("\n"){"${it.key}=${it.value}"})}
         return
@@ -88,7 +92,7 @@ internal fun MainActivity.drawMonitor(){
     }
     section("游戏与帧率")
     card {
-        row(this,"FAS",value=if(s.inFas())"调频中" else if(s["fas_pending"]=="1")"待恢复" else "未确认接管",icon="game"){go("fas","FAS 帧感调频")}
+        row(this,"FAS",value=if(capOnly) (if(s["fas_mode"]=="1") "仅观察" else "已关闭") else if(s.inFas())"调频中" else if(s["fas_pending"]=="1")"待恢复" else "未确认接管",icon="game"){go("fas","FAS 帧感调频")}
         row(this,"帧提交采样",icon="pulse"){go("fps","帧提交采样")}
     }
 }

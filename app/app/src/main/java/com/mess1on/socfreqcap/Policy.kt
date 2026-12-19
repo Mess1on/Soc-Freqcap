@@ -48,6 +48,7 @@ internal val MainActivity.policyData: PolicyState get() {
     if (s != null && s.root == rootDir && s.connected == ready) return s
     return PolicyState(rootDir, ready).also { policies[this] = it }
 }
+internal val MainActivity.capOnly get() = !demo && status["cap_only"] == "1"
 internal val MainActivity.pWritable get() = ready && !demo && !busy
 internal val MainActivity.pCap get() = conf["STRATEGY"] == "cap" && status["strat"] != "1"
 internal val MainActivity.pSmart get() = conf["STRATEGY"] == "smart"
@@ -70,7 +71,8 @@ private fun MainActivity.policyHome() {
             row(this, title, text, if (chosen) "已选" else "", mark,
                 enabled = chosen || (pWritable && "STRATEGY" in conf), tint = if (chosen) accent else ink,
                 action = if (chosen) null else ({
-                    val detail = if (id == "smart") "按负载和温度调节。游戏调频、线程分配和内核调优暂停，设置保留。"
+                    val detail = if (capOnly) "只管理 CPU / GPU 上限。名单游戏和满血应用交还系统，保留厂商温控限制。"
+                    else if (id == "smart") "按负载和温度调节。游戏调频、线程分配和内核调优暂停，设置保留。"
                     else "按已保存的分簇上限调度，同时恢复已开启的游戏和线程策略。"
                     ask("切换到$title？", detail, "切换") {
                         if (pWritable && route == "policy" && conf["STRATEGY"] == selected)
@@ -97,16 +99,20 @@ private fun MainActivity.policyHome() {
         section("固定限频", if (pCap) "" else "只读")
         card {
             row(this, "限频策略", "性能强度、分簇与核心控制", icon = "sliders") { go("cap", "限频策略") }
-            row(this, "线程分配", icon = "cpu") { go("threads", "线程分配") }
-            row(this, "内核参数调优", icon = "gear") { go("tuning", "内核参数调优") }
-            row(this, "FAS 帧感调频", icon = "game") { go("fas", "FAS 帧感调频") }
+            if (!capOnly) {
+                row(this, "线程分配", icon = "cpu") { go("threads", "线程分配") }
+                row(this, "内核参数调优", icon = "gear") { go("tuning", "内核参数调优") }
+            }
+            val gameTitle = if (capOnly) "FAS 帧率观察" else "FAS 帧感调频"
+            row(this, gameTitle, icon = "game") { go("fas", gameTitle) }
+            if (capOnly) row(this, "WALT CAP", "只跟随已确认的 CPU 上限", status.waltSummary(), "cpu") { go("readback", "上限明细") }
         }
     }
     if (pSmart) smartGroup() else capGroup()
     section("通用")
     card {
         row(this, "AI 调节", icon = "star") { go("ai", "AI 调节") }
-        row(this, "全局配置", "辅助调速、低电与夜间、系统优化", icon = "bolt") { go("global", "全局配置") }
+        row(this, "全局配置", if (capOnly) "辅助调速、低电与夜间" else "辅助调速、低电与夜间、系统优化", icon = "bolt") { go("global", "全局配置") }
         row(this, "分类上限", icon = "app") { go("categories", "分类上限") }
         row(this, "后台与休眠", icon = "moon") { go("sleep", "后台与休眠") }
     }
