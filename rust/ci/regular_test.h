@@ -41,22 +41,24 @@
   put(R6 "/boost","0\n");put(R6 "/scaling_boost_frequencies","4512000 4608000x\n");
   assert(!sf_regular_peak(big,4396800));put(R6 "/scaling_boost_frequencies","4512000 4608000\n");
   g_cpu_reacquire_at=mono_ms()+3000;assert(cpu_snapshot_busy(big,4396800,mono_ms()));g_cpu_reacquire_at=0;
-  put(M6,"3398400\n");caps_patrol_ex(1,0);assert(read_num(M6)==3398400 && !big->max_owned);
-  CHECK_VECTOR(1996800,INT_MAX);assert(sf_walt_count==1);
-  put(M6,"1977600\n");caps_patrol_ex(1,0);assert(read_num(M6)==1977600 && !cap_record_find(M6));
-  put(M6,"2112000\n");caps_patrol_ex(1,0);assert(!big->max_owned && !cap_record_find(M6));
+  put(M6,"3398400\n");caps_patrol_ex(1,0);
+  assert(read_num(M6)==3398400 && !big->max_owned && !cap_record_find(M6));
+  CHECK_VECTOR(INT_MAX,INT_MAX); assert(!sf_walt_count);
+  put(M6,"1977600\n");caps_patrol_ex(1,0);
+  assert(read_num(M6)==1977600 && !big->max_owned && !cap_record_find(M6));
+  put(M6,"2112000\n");caps_patrol_ex(1,0);
+  assert(!big->max_owned && !cap_record_find(M6));
   put(M6,"4396800\n");put(R6 "/scaling_min_freq","4396800\n");
   caps_patrol_ex(1,0);assert(read_num(M6)==4396800 && !big->max_owned);
-  put(R6 "/scaling_min_freq","883200\n");caps_patrol_ex(1,0);assert(!big->max_owned && sf_peaks[6].at);
-  sf_peaks[6].at-=250;caps_patrol_ex(1,0);
-  assert(big->max_owned==2112000 && big->max_before==4396800 && read_num(M6)==2112000);
-  assert(sf_walt_count==2 && !sf_walt_pending);CHECK_VECTOR(1996800,2112000);
-  assert(!rename(SF_WALT_NODE,TMP_RUN "/old-vector"));put(SF_WALT_NODE,"1996800\t2112000\n");
-  big->cap=2438400;caps_patrol_ex(1,0);CHECK_VECTOR(1996800,2438400);
-  assert(read_num(M6)==2438400 && big->max_before==4396800);
+  put(R6 "/scaling_min_freq","883200\n");caps_patrol_ex(1,0);
+  assert(!big->max_owned && !cap_record_find(M6));assert(read_num(M6)==4396800);
+  /* System frequency drift is not a reason to wake or reclaim the CPU. */
+  big->cap=2438400;caps_patrol_ex(1,0);
+  assert(read_num(M6)==4396800 && !sf_fast_drift(mono_ms()));
+  assert(read_num(R6 "/scaling_min_freq")==883200 && !sf_walt_count);
+  CHECK_VECTOR(INT_MAX,INT_MAX);
   strcpy(g_state,"game");release_owned_caps(0);
   assert(!sf_walt_count && !sf_walt_pending && !g_cap_records_n && access(SF_WALT_FILE,F_OK));
   assert(read_num(M6)==4396800 && read_num(R6 "/scaling_min_freq")==883200);
-  CHECK_VECTOR(INT_MAX,INT_MAX);
-  puts("PASS 6+2 WALT patrol: 4396800 boost-off, MSM/FQM veto, lower/equal, floor, own 2112000->2438400, inode change, handback");
+  puts("PASS 6+2 CPU system takeover: external high/low/free Max and Min unchanged, WALT free, handback");
 }

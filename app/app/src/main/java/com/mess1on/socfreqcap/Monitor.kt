@@ -68,7 +68,12 @@ internal fun MainActivity.drawMonitor(){
             }
         }
         if (capOnly) card {
-            row(this, "WALT CAP", "不切换调速器，不改变节点权限", s.waltSummary(), "cpu")
+            if(s["cpu_control"]=="system") {
+                row(this, "CPU Max / Min", "读取系统频率，不写 CPU 上下限", "系统接管", "cpu")
+                row(this, "WALT CAP", "只读，不再持有 WALT 上限", "系统接管", "cpu")
+            } else {
+                row(this, "WALT CAP", "不切换调速器，不改变节点权限", s.waltSummary(), "cpu")
+            }
             row(this, "游戏与满血应用", value = "交还系统", icon = "game")
         }
         note("上限不是实时频率。温控和系统策略都可能影响读回。")

@@ -38,6 +38,7 @@ internal inline fun Fields.liveCores(legacy:()->Fields):Fields = when {
 }
 internal fun Fields.waltSummary(): String = when {
     !running() || get("cap_only") != "1" -> "未确认"
+    get("cpu_control") == "system" && get("min_control") == "system" -> "系统接管"
     get("walt_cap_pending") == "1" -> "等待恢复"
     get("walt_cap_pending") != "0" || number("walt_cap_active") !in 0L..4L -> "未确认"
     number("walt_cap_active") == 0L -> "未同步"

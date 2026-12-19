@@ -23,7 +23,7 @@ int main(void){
   assert(mode(MAXF)==0444 && !access(PERM_JOURNAL,F_OK));
   assert(cpu_cap_write(p,MAXF,3000000,1600000)<0 && read_num(MAXF)==3000000 && !g_cap_records_n);
   assert(mode(MAXF)==0444);assert(!chmod(MAXF,0666));perms_reclaim_world_writable();assert(mode(MAXF)==0666);
-  p->cap_yield_until=0;put(MAXF,"1300000\n");assert(!cpu_cap_write(p,MAXF,1300000,1600000));assert(read_num(MAXF)==1300000);
+  p->cap_yield_until=0;put(MAXF,"1300000\n");assert(cpu_cap_write(p,MAXF,1300000,1600000)<0);assert(read_num(MAXF)==1300000);
   put(MAXF,"3000000\n");put(MINF,"1650000\n");assert(cpu_cap_write(p,MAXF,3000000,1600000)<0 && read_num(MAXF)==3000000);
   put(MINF,"600000\n");g_cpu_reacquire_at=mono_ms()+3000;
   assert(cpu_snapshot_busy(p,2400000,mono_ms()));
@@ -41,7 +41,7 @@ int main(void){
     assert(cpu_cap_write(p,MAXF,3000000,1600000)<0);caps_patrol_ex(1,0);write_gpu(660000000);sf_walt_sync(1);
     assert(!sf_fast_drift(mono_ms()) && read_num(MAXF)==3000000 && read_num(GPUF)==1200000000 && !g_cap_records_n);
   }
-  strcpy(g_state,"normal");put(MAXF,"3000000\n");p->cap_check_at=0;assert(sf_fast_drift(mono_ms()));
+  strcpy(g_state,"normal");put(MAXF,"3000000\n");p->cap_check_at=0;assert(!sf_fast_drift(mono_ms()));
   assert(!chmod(MAXF,0644));assert(!unlink(PERM_JOURNAL));
   g_have_lock=0;g_npol=0;g_gpu=(struct gpu){0};
   ft_inputs();uint64_t stamp=cfg_stamp();assert(fas_begin(stamp) && fas.tune.observe && !fas_reserved);

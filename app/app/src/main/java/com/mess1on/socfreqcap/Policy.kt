@@ -105,7 +105,7 @@ private fun MainActivity.policyHome() {
             }
             val gameTitle = if (capOnly) "FAS 帧率观察" else "FAS 帧感调频"
             row(this, gameTitle, icon = "game") { go("fas", gameTitle) }
-            if (capOnly) row(this, "WALT CAP", "只跟随已确认的 CPU 上限", status.waltSummary(), "cpu") { go("readback", "上限明细") }
+            if (capOnly) row(this, "CPU / WALT", if(status["cpu_control"]=="system") "CPU 上下限与 WALT 均由系统管理" else "只跟随已确认的 CPU 上限", status.waltSummary(), "cpu") { go("readback", "上限明细") }
         }
     }
     if (pSmart) smartGroup() else capGroup()

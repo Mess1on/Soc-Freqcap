@@ -66,7 +66,7 @@ internal fun MainActivity.limitsPage() {
         row(this,"名单游戏","默认撤回日常限频，保留温控",icon="game"){go("fas","FAS 帧感调频")}
     }
     if (capOnly) {
-        note("仅管理 CPU / GPU 上限。最低频率、Boost、核心在线状态和调速器由系统管理。")
+        note(if (status["cpu_control"]=="system") "CPU Max、Min 与 WALT 交给系统；本模块只保留 GPU 限频，不修改调速器或权限。" else "仅管理 CPU / GPU 上限。最低频率、Boost、核心在线状态和调速器由系统管理。")
         f.finish()
         return
     }

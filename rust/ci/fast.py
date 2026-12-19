@@ -47,15 +47,16 @@ def fast(src,dst):
     s=change(s,'if (cfg.strategy != 1) { caps_patrol_v20(force, ai_groups); return; }','''if (g_stop || strcmp(g_state,"normal")) return;
   sf_cpu_system_takeover();
   /* R2: CPU Max/Min/WALT belong to the system. GPU remains independent. */
-  if (cfg.strategy != 1) { apply_gpu_cap(force); return; }''')
+  apply_gpu_cap(force); return;''')
     s=change(s,'  walt_follow_apply();\n  min_window_guard();','  sf_walt_sync(1);')
     s=change(s,'static void apply_gpu_cap(int force) {','''static void apply_gpu_cap(int force) {
   if (g_stop || strcmp(g_state,"normal")) return;''')
     s=change(s,'static void write_gpu(long want_hz) {','''static void write_gpu(long want_hz) {
   if (g_stop || strcmp(g_state,"normal")) return;''')
     s=change(s,'static int cpu_cap_write(struct policy *p, const char *path, long current, long want) {','''static int cpu_cap_write(struct policy *p, const char *path, long current, long want) {
-  if (g_stop || strcmp(g_state,"normal") || p->hw_min<=0 || want<=p->hw_min ||
-      want>p->hw_max || want>10000000) return -1;''')
+  /* System takeover: there is no CPU ceiling writer in R2.  A stale branch
+   * calling this function must fail closed instead of reclaiming a max. */
+  (void)p; (void)path; (void)current; (void)want; return -1;''')
     s=change(s,'  cap_release_walt();\n  for (int i = 0; i < g_npol; i++) {','  sf_walt_sync(0);\n  cap_release_walt();\n  for (int i = 0; i < g_npol; i++) {')
     s=change(s,'static int release_pending_except_caps(void) {','static int release_pending_except_caps(void) {\n  if(sf_walt_pending)return 1;')
     s=change(s,'  g_game_release_next = now + (g_cap_records_n ? 1 : 5);','  g_game_release_next = now + ((g_cap_records_n || sf_walt_pending) ? 1 : 5);')
