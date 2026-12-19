@@ -10,6 +10,7 @@ mod smart;
 mod frames;
 mod opp;
 mod downonly;
+mod policy_core;
 mod foreground;
 mod games;
 mod threads;
