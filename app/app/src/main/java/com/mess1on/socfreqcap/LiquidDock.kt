@@ -73,14 +73,21 @@ private class Refraction(val ui:MainActivity) {
 
 internal class LiquidDock(val ui:MainActivity):LinearLayout(ui){
     private val blur=Refraction(ui)
-    private val items=listOf("概览" to "home","策略" to "sliders","应用" to "app","设置" to "gear")
+    private val items = mainTabs
     private val blend=DockBlend(items.size)
     private val glideCurve=PathInterpolator(.26f,.04f,.2f,1f)
     private val slop=ViewConfiguration.get(context).scaledTouchSlop
     private var highlighted=-1
     private val icons=mutableListOf<SymbolView>()
     private val labels=mutableListOf<TextView>()
-    private val edge=ui.dp(5)
+    private var docked=false
+    private val edge get()=if(docked)0 else ui.dp(4)
+    fun setDocked(value:Boolean){
+        if(docked==value)return
+        docked=value
+        setPadding(edge,ui.dp(4),edge,ui.dp(4))
+        invalidateOutline();changed()
+    }
     private val p=Paint(Paint.ANTI_ALIAS_FLAG)
     private val clip=Path();private val rect=RectF();private val lens=RectF()
     private var shine:Shader?=null
@@ -90,29 +97,29 @@ internal class LiquidDock(val ui:MainActivity):LinearLayout(ui){
     private var blurOk=true
     init {
         setWillNotDraw(false);orientation=HORIZONTAL;setPadding(edge,edge,edge,edge)
-        outlineProvider=object:ViewOutlineProvider(){override fun getOutline(v:View,o:Outline){o.setRoundRect(0,0,v.width,v.height,v.height*.5f)}}
+        outlineProvider=object:ViewOutlineProvider(){override fun getOutline(v:View,o:Outline){o.setRoundRect(0,0,v.width,v.height,if(docked)0f else v.height*.5f)}}
         elevation=ui.dp(9).toFloat()
-        items.forEachIndexed { i,(name,icon) ->
+        val iconDp=TabLayout.iconDp(resources.configuration.fontScale)
+        items.forEachIndexed { i,tab ->
+            val name=tab.title;val icon=tab.icon
             val b=LinearLayout(ui).apply {
                 orientation=VERTICAL
                 gravity=Gravity.CENTER
                 isFocusable=true
                 contentDescription=name
                 setOnClickListener { ui.tab(i) }
-                val mark=SymbolView(ui,icon,ui.muted,23)
+                val mark=SymbolView(ui,icon,ui.ink,iconDp)
                 icons.add(mark)
-                addView(mark,LayoutParams(LayoutParams.MATCH_PARENT,ui.dp(26)))
-                // A vertical LinearLayout gives an unspecified child MATCH_PARENT width.
-                // Centre the glyphs *inside* that width, not just the TextView itself.
-                val title=ui.label(name,12,ui.muted,true).apply {
-                    isSingleLine=true
+                addView(mark,LayoutParams(LayoutParams.MATCH_PARENT,ui.dp(iconDp)))
+                val title=ui.label(name,11,ui.ink).apply {
+                    isSingleLine=true;ellipsize=android.text.TextUtils.TruncateAt.END
                     gravity=Gravity.CENTER
                     textAlignment=View.TEXT_ALIGNMENT_CENTER
-                    setPadding(0,ui.dp(2),0,0)
+                    minimumHeight=(textSize*14f/11f).roundToInt()
                     importantForAccessibility=View.IMPORTANT_FOR_ACCESSIBILITY_NO
                 }
                 labels.add(title)
-                addView(title,LayoutParams(LayoutParams.MATCH_PARENT,LayoutParams.WRAP_CONTENT))
+                addView(title,LayoutParams(LayoutParams.MATCH_PARENT,LayoutParams.WRAP_CONTENT).apply{topMargin=ui.dp(1)})
             }
             addView(b,LayoutParams(0,-1,1f))
         }
@@ -134,7 +141,7 @@ internal class LiquidDock(val ui:MainActivity):LinearLayout(ui){
     }
     private fun paintLabels(){
         icons.indices.forEach { k ->
-            val c=mix(ui.muted,ui.accent,blend[k])
+            val c=mix(ui.ink,ui.accent,blend[k])
             if(icons[k].tone!=c)icons[k].tone=c
             if(labels[k].currentTextColor!=c)labels[k].setTextColor(c)
         }
@@ -171,13 +178,16 @@ internal class LiquidDock(val ui:MainActivity):LinearLayout(ui){
         changed()
     }
     override fun onDraw(c:Canvas){
-        val count=c.save();c.clipPath(clip)
-        if(ui.glass && blurOk)try{blur.render(c,this)}catch(_:RuntimeException){blurOk=false}
+        val count=c.save()
+        if(!docked)c.clipPath(clip)
+        val glass=ui.glass && !docked
+        if(glass && blurOk)try{blur.render(c,this)}catch(_:RuntimeException){blurOk=false}
         p.style=Paint.Style.FILL;p.color=ui.surface
-        if(ui.glass && blurOk)p.shader=tint
-        c.drawRect(rect,p);p.shader=null
+        if(glass && blurOk)p.shader=tint
+        if(docked)c.drawColor(ui.surface) else c.drawRect(rect,p)
+        p.shader=null
         // Backdrop and text baselines stay fixed. Only the foreground lens travels.
-        if(ui.glass){
+        if(glass){
             p.style=Paint.Style.STROKE;p.strokeWidth=resources.displayMetrics.density*.85f
             p.color=Color.WHITE;p.shader=shine;p.alpha=if(ui.dark)92 else 255
             c.drawRoundRect(rect,height*.5f,height*.5f,p)
@@ -187,15 +197,15 @@ internal class LiquidDock(val ui:MainActivity):LinearLayout(ui){
             val middle=blend.center(centres)
             val half=(width-2*edge)*.5f/items.size
             val extra=ui.level.stretchDp*resources.displayMetrics.density*blend.stretch
-            val inset=edge.toFloat()
+            val inset=paddingTop.toFloat()
             lens.set(max(inset,middle-half-extra),inset,
                 min(width-inset,middle+half+extra),height-inset)
-            val radius=lens.height()*.5f
+            val radius=if(docked)ui.dp(16).toFloat() else lens.height()*.5f
             p.style=Paint.Style.FILL
-            p.color=mix(ui.surface,ui.accent,if(ui.dark).23f else .16f)
-            if(ui.glass)p.alpha=230
+            p.color=mix(ui.surface,ui.accent,if(ui.dark).23f else .13f)
+            if(glass)p.alpha=230
             c.drawRoundRect(lens,radius,radius,p)
-            if(ui.glass){
+            if(glass){
                 p.style=Paint.Style.STROKE;p.color=Color.WHITE;p.shader=shine
                 p.alpha=if(ui.dark)64 else 208
                 c.drawRoundRect(lens,radius,radius,p);p.shader=null

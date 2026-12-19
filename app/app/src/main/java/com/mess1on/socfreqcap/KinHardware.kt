@@ -24,7 +24,7 @@ private fun kinTable(raw: String?, max: Int, legacy: Boolean, divisor: Int = 1):
 
 internal fun kinError(raw: String): String = when (raw.substringAfter("E/").substringBefore('\n').trim()) {
     "KIN_STALE", "AI_STALE", "STALE" -> "配置或状态已变化，请重新读取并预览。"
-    "KIN_MODE", "AI_MODE", "MODE_CHANGED" -> "调度模式已变化，请返回策略页刷新。"
+    "KIN_MODE", "AI_MODE", "MODE_CHANGED" -> "调度模式已变化，请返回「功能」页刷新。"
     "KIN_UNSAFE" -> "安全条件未满足，请核对温电保护、六态包络、学习和分类开关。"
     "KIN_CONFIG" -> "目标配置或动态基线不完整，请刷新并核对原策略。"
     "KIN_UNCHANGED" -> "目标上限未变化，无需写入。"

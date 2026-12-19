@@ -34,7 +34,7 @@ internal fun MainActivity.fasGames() {
     }
     if (games == null) return
     note("关闭即排除，仅改变该游戏的参与标记。总开关关闭时也可预先设置。")
-    if (games.isEmpty()) return note("没有可参与的游戏，可在应用页补录。")
+    if (games.isEmpty()) return note("没有可参与的游戏，可在「功能 → 应用策略」补录。")
     val labels = installed.toMap()
     card {
         games.entries.take(data.count).forEach { (pkg, value) ->

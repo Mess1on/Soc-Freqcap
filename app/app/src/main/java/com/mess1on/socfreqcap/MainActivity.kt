@@ -26,7 +26,7 @@ internal class AppBook {
     var whitelist:List<String> = emptyList()
     var loaded=false
 }
-internal val roots=listOf(Screen("home","概览"),Screen("policy","策略"),Screen("apps","应用"),Screen("settings","设置"))
+internal val roots = mainTabs.map { Screen(it.route, it.title) }
 
 internal class MainActivity:Activity(){
     val prefs:SharedPreferences by lazy {
@@ -70,7 +70,8 @@ internal class MainActivity:Activity(){
     val route get()=history.last().name
     val args get()=history.last().param
     lateinit var container:FrameLayout;lateinit var scroll:StableScroll;lateinit var page:LinearLayout
-    // Stage reserves the stationary title. Only the body participates in navigation.
+    // Root titles sit above the viewport. Only content scrolls under the glass dock.
+    private lateinit var tabHeader:FrameLayout
     lateinit var stage:LinearLayout
     lateinit var dock:LiquidDock;lateinit var busyView:TextView
     var modal:Dialog?=null;var insetTop=0;var insetBottom=0
@@ -161,16 +162,47 @@ internal class MainActivity:Activity(){
         scroll=StableScroll(this)
         stage=column().apply{isFocusableInTouchMode=true;clipToPadding=false}
         page=column()
-        val width=resources.displayMetrics.widthPixels;val pad=max(dp(if(resources.configuration.screenWidthDp<360)14 else 18),(width-dp(620))/2)
-        stage.setPadding(pad,dp(12),pad,dp(128));scroll.addView(stage,FrameLayout.LayoutParams(-1,-2));container.addView(scroll,FrameLayout.LayoutParams(-1,-1))
+        scroll.addView(stage,FrameLayout.LayoutParams(-1,-2))
+        container.addView(scroll,FrameLayout.LayoutParams(-1,-1))
+        tabHeader=FrameLayout(this)
+        container.addView(tabHeader,FrameLayout.LayoutParams(-1,dp(64),Gravity.TOP))
         dock=LiquidDock(this)
-        val dockParams=FrameLayout.LayoutParams(min(width-dp(48),dp(408)),dp(72+((resources.configuration.fontScale-1).coerceIn(0f,1f)*20).roundToInt()),Gravity.CENTER_HORIZONTAL or Gravity.BOTTOM);dockParams.bottomMargin=dp(12);container.addView(dock,dockParams)
+        container.addView(dock,FrameLayout.LayoutParams(-1,dp(64),Gravity.CENTER_HORIZONTAL or Gravity.BOTTOM))
         busyView=label("",14f,ink,true).apply{visibility=View.GONE;gravity=Gravity.CENTER;setPadding(dp(18),dp(10),dp(18),dp(10));background=round(surface,20);elevation=dp(8).toFloat()}
         container.addView(busyView,FrameLayout.LayoutParams(-2,-2,Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply{topMargin=dp(9)})
-        container.setOnApplyWindowInsetsListener{v,i->insetTop=i.systemWindowInsetTop;insetBottom=i.systemWindowInsetBottom;v.setPadding(i.systemWindowInsetLeft,insetTop,i.systemWindowInsetRight,0);dockParams.bottomMargin=dp(12)+insetBottom;dock.layoutParams=dockParams;stage.setPadding(pad,dp(12),pad,insetBottom+dp(140));i}
+        container.setOnApplyWindowInsetsListener { v,i ->
+            insetTop=i.systemWindowInsetTop; insetBottom=i.systemWindowInsetBottom
+            v.setPadding(i.systemWindowInsetLeft,insetTop,i.systemWindowInsetRight,0)
+            positionBars(); i
+        }
+        container.addOnLayoutChangeListener { v,l,_,r,_,oldLeft,_,oldRight,_ ->
+            if (v===container && r-l!=oldRight-oldLeft) positionBars()
+        }
         return container
     }
-    private val offsets=IntArray(4)
+    private fun positionBars(){
+        val primary=history.size==1
+        val width=container.width.takeIf { it>0 } ?: resources.displayMetrics.widthPixels
+        val safe=width-container.paddingLeft-container.paddingRight
+        val spec=TabLayout(safe,resources.displayMetrics.density,resources.configuration.fontScale)
+        val frame=dock.layoutParams as FrameLayout.LayoutParams
+        if(frame.width!=spec.width || frame.height!=spec.height || frame.bottomMargin!=insetBottom+spec.gap){
+            frame.width=spec.width; frame.height=spec.height; frame.bottomMargin=insetBottom+spec.gap
+            dock.layoutParams=frame
+        }
+        dock.setDocked(spec.docked)
+        tabHeader.setPadding(spec.gutter,0,spec.gutter,0)
+        val overlay=primary && glass && !spec.docked
+        val viewport=scroll.layoutParams as FrameLayout.LayoutParams
+        val top=if(primary)spec.header else 0
+        val bottom=if(primary && !overlay)insetBottom+spec.clearance else 0
+        if(viewport.topMargin!=top || viewport.bottomMargin!=bottom){
+            viewport.topMargin=top;viewport.bottomMargin=bottom;scroll.layoutParams=viewport
+        }
+        val tail=dp(16)+when { overlay->spec.clearance+insetBottom; primary->0; else->insetBottom }
+        stage.setPadding(spec.gutter,dp(if(primary)8 else 12),spec.gutter,tail)
+    }
+    private val offsets=IntArray(roots.size)
     private fun replaceScroller(keepContent:Boolean=false){
         // Detach the old scroller with its fling. Never reattach old rows on navigation.
         val old=scroll
@@ -220,10 +252,11 @@ internal class MainActivity:Activity(){
     private fun move(y:Int,delta:Int){
         epoch++;modal?.dismiss();replaceScroller()
         val direction=FlowMotion.sign(delta,container.layoutDirection==View.LAYOUT_DIRECTION_RTL)
+        deferredLogs=route=="logs" && ready && busy
         render(false,y,direction)
         when(route){
             "apps","sleep","white"->if(ready)readBook()
-            "logs"->if(ready)readLogs()
+            "logs"->if(ready && !busy)readLogs()
             "home","monitor"->poll()
             "quota","ai"->if(ready)queryGuestQuota()
         }
@@ -237,14 +270,25 @@ internal class MainActivity:Activity(){
         if(animate || !motion)stopEntrance()
         refreshReadings=null
         page.removeAllViews()
-        if(stage.childCount>0)stage.removeViewAt(0)
+        tabHeader.removeAllViews()
+        tabHeader.visibility=if(primary)View.VISIBLE else View.GONE
+        if(stage.childCount>0 && stage.getChildAt(0)!==page)stage.removeViewAt(0)
         if(animate)stage.requestFocus()
         dock.visibility=if(primary)View.VISIBLE else View.GONE
+        positionBars()
         if(!primary || !dockWasVisible)dock.settle(index) else dock.select(index,animate)
-        heading(if(route=="cfg_freq")frequencyTitle else history.last().title,primary)
+        heading(when(route){"cfg_freq"->frequencyTitle;"apps"->"应用策略";else->history.last().title},primary)
         if(page.parent==null)stage.addView(page,lp())
-        if(route !in listOf("home","wallpaper","theme") && !ready)card{row(this,when{demo->"只读预览";connected->"模块已停用";else->"模块未连接"},if(demo)"示例数据，不写入设备" else currentError.take(72),if(!connected)"连接" else "",icon="info",action=if(!connected)({requestConnection()}) else null)}
-        when(route){"home"->drawHome();"apps","sleep","white"->drawBook();"settings","access","theme","wallpaper","logs","about","manage","features","support"->drawSettings();"monitor","energy","readback"->drawMonitor();"ai","quota","fps"->drawStudio();else->if(route.startsWith("ai_"))drawStudio() else drawPolicy()}
+        if(route !in listOf("home","wallpaper","theme","about","support","features") && !ready)card{row(this,when{demo->"只读预览";connected->"模块已停用";else->"模块未连接"},if(demo)"示例数据，不写入设备" else currentError.take(72),if(!connected)"连接" else "",icon="info",action=if(!connected)({requestConnection()}) else null)}
+        when(route){
+            "home"->drawHome()
+            "features"->drawFeatures()
+            "apps","sleep","white"->drawBook()
+            "settings","access","theme","wallpaper","logs","about","manage","support"->drawSettings()
+            "monitor","energy","readback"->drawMonitor()
+            "ai","quota","fps"->drawStudio()
+            else->if(route.startsWith("ai_"))drawStudio() else drawPolicy()
+        }
         scroll.restoreAtLayout(y)
         if(animate && motion){
             page.translationX=level.entrance(primary,direction)*resources.displayMetrics.density
@@ -254,20 +298,42 @@ internal class MainActivity:Activity(){
         }
     }
     private fun heading(title:String,primary:Boolean){
-        val bar=horizontal().apply{setPadding(if(primary)dp(5) else 0,dp(3),0,dp(12))}
+        val bar=horizontal().apply{if(!primary)setPadding(0,dp(3),0,dp(12))}
         if(!primary)bar.addView(iconButton("back","返回"){back()},lp(dp(48),dp(48)))
-        val t=label(title,if(primary)32f else 26f,ink,true);if(Build.VERSION.SDK_INT>=28)t.isAccessibilityHeading=true;t.letterSpacing=-.02f;bar.addView(t,lp(0,-2,1f))
-        if(primary)t.setTypeface(android.graphics.Typeface.DEFAULT,android.graphics.Typeface.BOLD)
+        val t=label(title,if(primary)22f else 26f,ink,true)
+        if(Build.VERSION.SDK_INT>=28)t.isAccessibilityHeading=true
+        if(primary){
+            t.setTypeface(android.graphics.Typeface.DEFAULT,android.graphics.Typeface.BOLD)
+            t.maxLines=1;t.ellipsize=android.text.TextUtils.TruncateAt.END
+        }else t.letterSpacing=-.02f
+        bar.addView(t,lp(0,-2,1f))
         if(pagePaper!=null){
             t.background=round(alphaOf(bg,.88f),18)
             t.setPadding(dp(12),dp(5),dp(12),dp(6))
             (t.layoutParams as LinearLayout.LayoutParams).marginEnd=dp(5)
         }
         if(route=="home")bar.addView(iconButton("spark","AI 调节"){go("ai","AI 调节")},lp(dp(48),dp(48)))
-        when(route){"settings"->bar.addView(iconButton("sun","外观"){go("theme","外观")},lp(dp(48),dp(48)));"apps","white"->bar.addView(iconButton("search","搜索应用"){searchBook()},lp(dp(48),dp(48)));"home","monitor","energy","logs","policy","readback","cfg_freq"->bar.addView(iconButton("refresh",if(demo)"刷新：确认连接本机模块" else "刷新"){refreshPage()},lp(dp(48),dp(48)))};stage.addView(bar,0,lp())
+        when(route){
+            "apps","white"->bar.addView(iconButton("search","搜索应用"){searchBook()},lp(dp(48),dp(48)))
+            "home","features","monitor","energy","logs","policy","readback","cfg_freq"->
+                bar.addView(iconButton("refresh",if(demo)"刷新：确认连接本机模块" else "刷新"){refreshPage()},lp(dp(48),dp(48)))
+        }
+        if(primary)tabHeader.addView(bar,FrameLayout.LayoutParams(-1,-1))
+        else stage.addView(bar,0,lp())
     }
 
-    private fun showBusy(label:String?){pending=label!=null;busyView.text=label.orEmpty();busyView.visibility=if(label==null)View.GONE else View.VISIBLE}
+    private var deferredLogs=false
+    private fun showBusy(label:String?){
+        pending=label!=null;busyView.text=label.orEmpty();busyView.visibility=if(label==null)View.GONE else View.VISIBLE
+        // A quick switch away and back can outlive the previous request. Don't reuse its result.
+        if(!pending && deferredLogs){
+            deferredLogs=false
+            val requested=epoch
+            main.post {
+                if(!isFinishing && !isDestroyed && epoch==requested && route=="logs" && ready && !busy)readLogs()
+            }
+        }
+    }
     fun fetch(label:String,work:()->String,done:(String)->Unit){
         if(pending||isFinishing||isDestroyed)return
         val e=epoch;showBusy(label)

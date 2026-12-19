@@ -6,18 +6,24 @@ import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import android.view.Gravity
+import android.view.View
 import android.widget.ImageView
 import android.widget.LinearLayout
 
 internal fun MainActivity.readLogs(){
     val tab=source
-    fetch("读取日志",{api("logs",tab,"180")}) {logs=it;render()}
+    fetch("读取日志",{api("logs",tab,"180")}) { text ->
+        if(route=="logs" && source==tab){logs=text;render()}
+    }
 }
 private val logSources=linkedMapOf("all" to "全部","daemon" to "守护","sleep" to "深睡","service" to "看门狗","install" to "安装")
 private fun MainActivity.logsPage(){
     card {
-        row(this,"日志来源",value=logSources[source].orEmpty(),icon="log",enabled=ready){
+        row(this,"日志来源",value=logSources[source].orEmpty(),icon="log",enabled=ready && !busy){
+            if(busy)return@row toast("正在读取，请稍后再切换来源")
             choose("日志来源",logSources.values.toList(),logSources.keys.indexOf(source)){
+                if(busy || !ready || route!="logs")return@choose
                 source=logSources.keys.elementAt(it);logs="";render(false);readLogs()
             }
         }
@@ -154,12 +160,35 @@ internal fun MainActivity.drawSettings(){
         "manage"->manage()
         "about"->{
             card {
-                row(this,"Soc 智能限频","梦笙 Mess1on & Ktwo",BuildConfig.VERSION_NAME,"pulse")
+                gravity=Gravity.CENTER_HORIZONTAL
+                setPadding(dp(16),dp(14),dp(16),dp(14))
+                if(pagePaper==null)background=round(mix(surface,accent,if(dark).16f else .09f),24)
+                addView(ImageView(this@drawSettings).apply {
+                    setImageResource(R.mipmap.ic_launcher_round)
+                    importantForAccessibility=View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                },lp(dp(48),dp(48)))
+                addView(label(getString(R.string.app_name),22,ink,true).apply{
+                    gravity=Gravity.CENTER;setTypeface(Typeface.DEFAULT,Typeface.BOLD)
+                },lp().apply{topMargin=dp(4)})
+                addView(label("v${BuildConfig.VERSION_NAME} · ${BuildConfig.VERSION_CODE}",14,muted).apply{
+                    gravity=Gravity.CENTER
+                },lp().apply{topMargin=dp(4)})
+            }
+            tabSection("应用设置")
+            card {
+                row(this,"设置","常规偏好与权限",icon="gear"){go("settings","设置")}
+                row(this,"主题设置","配色、壁纸与动效",icon="sun"){go("theme","主题设置")}
+            }
+            tabSection("版本")
+            card {
                 row(this,"系统版本",value="Android ${Build.VERSION.RELEASE}")
                 row(this,"模块信息",value=if(connected)status["ver"].orEmpty() else "未连接",enabled=connected){
                     fetch("读取模块信息",{callAbout()}){showText("模块信息",it)}
                 }
-                row(this,"项目仓库","Mess1on / Soc-Freqcap",icon="link"){
+            }
+            tabSection("项目与支持")
+            card {
+                row(this,"项目仓库","梦笙 Mess1on & Ktwo",icon="link"){
                     runCatching{startActivity(Intent(Intent.ACTION_VIEW,Uri.parse("https://github.com/Mess1on/Soc-Freqcap")))}.onFailure{toast("未找到浏览器")}
                 }
                 row(this,"支持作者",icon="star"){go("support","支持作者")}
@@ -171,24 +200,18 @@ internal fun MainActivity.drawSettings(){
                 section(name);card{addView(ImageView(this@drawSettings).apply{setImageResource(src);contentDescription="$name 收款码";scaleType=ImageView.ScaleType.FIT_CENTER},lp(-1,dp(244)).apply{topMargin=dp(12);bottomMargin=dp(12)})}
             }
         }
-        else->{
+        "settings"->{
+            section("外观")
             card {
-                row(this,"AI 调节","无需登录 · 整机与单应用",icon="spark"){go("ai","AI 调节")}
-                row(this,"AI 调节额度",value=guestUsage.text(),icon="chart"){go("quota","AI 调节额度")}
-            }
-            section("偏好设置")
-            card{
-                row(this,"外观",value=if(dark)"深色" else "浅色",icon="sun"){go("theme","外观")}
+                row(this,"主题设置",value=if(dark)"深色" else "浅色",icon="sun"){go("theme","主题设置")}
                 row(this,"自定义背景",if(paper.state==null)"未设置" else "已设置",icon="photo"){paper.open()}
+            }
+            section("常规与权限")
+            card {
                 row(this,"游戏识别",icon="shield"){go("access","游戏识别")}
                 row(this,"后台与休眠",icon="moon"){go("sleep","后台与休眠")}
-            }
-            section("工具")
-            card {
+                row(this,"AI 调节额度",value=guestUsage.text(),icon="chart"){go("quota","AI 调节额度")}
                 row(this,"守护与配置","运行控制、备份和恢复",icon="sliders"){go("manage","守护管理")}
-                row(this,"帧提交采样",icon="pulse"){go("fps","帧提交采样")}
-                row(this,"运行日志",icon="log"){go("logs","运行日志")}
-                row(this,"关于",value=BuildConfig.VERSION_NAME,icon="info"){go("about","关于")}
             }
         }
     }

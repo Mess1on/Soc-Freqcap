@@ -226,7 +226,7 @@ internal fun MainActivity.drawHome(){
         row(this,"策略与读回明细",icon="sliders"){go("readback","上限明细")}
     }
     card {
-        row(this,"调度策略",value=if(conf["STRATEGY"]=="smart")"智能调度" else "固定限频",icon="layers"){tab(1)}
+        row(this,"调度模式",value=if(conf["STRATEGY"]=="smart")"智能调度" else "固定限频",icon="layers"){go("policy","调度模式")}
         row(this,"能耗统计",icon="leaf"){go("energy","能耗统计")}
         row(this,"守护管理",icon="power"){go("manage","守护管理")}
     }
