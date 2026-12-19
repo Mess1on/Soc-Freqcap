@@ -18,6 +18,7 @@ def body(s,name,code):
 def fast(src,dst):
     shutil.copytree(src,dst)
     p=dst/'socfreqd.c';s=p.read_text()
+    s=change(s,'#define SF_VERSION "2.6 Beta4"','#define SF_VERSION "2.6 KTU Cap-only Rust"')
     # No node permission recovery, even for legacy 0666 entries; leave their journal intact.
     s=body(s,'perms_restore','return 0; /* no chmod, leave legacy metadata intact */')
     s=body(s,'perms_reclaim_world_writable','return;')

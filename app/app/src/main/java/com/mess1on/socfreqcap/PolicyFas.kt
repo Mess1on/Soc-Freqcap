@@ -39,6 +39,16 @@ internal fun MainActivity.fasPage() {
         s["fas_state"] == "blocked" -> "暂不调频"
         else -> "等待确认"
     }
+    if (capOnly) {
+        section("游戏帧率", policyData.hint("fas"))
+        card {
+            f.flag(this, "FAS_ENABLED", "仅观察帧率", "游戏始终交还系统。采样有额外开销，关闭不影响游戏识别。")
+            row(this, "当前状态", value = label, icon = "pulse")
+            row(this, "参与游戏", "单独排除，不改游戏名单", icon = "game") { go("cfg_games", "参与游戏") }
+        }
+        f.finish(batch = if (f.on("FAS_ENABLED")) f.patch + ("FAS_OBSERVE" to "1") else f.patch)
+        return
+    }
     section("游戏调度", policyData.hint("fas"))
     card {
         f.flag(this, "FAS_ENABLED", "帧感调频", "仅对参与的名单游戏识别帧档，出现掉帧时撤回")

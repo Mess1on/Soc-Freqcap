@@ -8,6 +8,20 @@ concurrency:
   group: soc-rust-b41d
   cancel-in-progress: false
 jobs:
+  controller:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: R8 and JVM checks without signing material
+        run: bash rust/ci/app.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: preview-unsigned
+          path: ui/
+          retention-days: 3
   parity:
     runs-on: ubuntu-24.04
     timeout-minutes: 20

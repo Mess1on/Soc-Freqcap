@@ -35,8 +35,8 @@ internal fun MainActivity.globalPage() {
         f.bar(this, "QUIET_NIGHT_START", "夜间开始", 0..23, 0, " 时")
         f.bar(this, "QUIET_NIGHT_END", "夜间结束", 0..23, 7, " 时")
     }
-    section("系统优化")
-    card {
+    if (!capOnly) section("系统优化")
+    if (!capOnly) card {
         f.flag(this, "SYS_TUNE", "WiFi / 网络 / 内存调优", "默认关闭，使用原厂设置", 0)
         f.flag(this, "BOOT_TRIM", "开机精简", "停调试与遥测服务，减少后台扫描", 0)
         f.flag(this, "BG_TRIM", "后台内存回收", "定期释放页缓存，不杀进程", 0)

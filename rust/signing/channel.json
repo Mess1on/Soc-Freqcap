@@ -1,0 +1,8 @@
+{
+  "channel": "preview",
+  "applicationId": "com.mess1on.socfreqcap.prism",
+  "cert_sha256": "af8de62ede8893ec143b0aa920085634af9eb9651bff2d6ee35a14577e0e7269",
+  "reference_apk_sha256": "8618d2244a6f0867486d08495c142c0cea9cdbd389a9fc3dcb78ce8613d2902c",
+  "certificate": "preview-cert.pem",
+  "private_key": "External signer only. Do not regenerate. This is not the production app key."
+}

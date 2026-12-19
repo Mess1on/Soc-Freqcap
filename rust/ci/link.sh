@@ -25,7 +25,7 @@ cc "${flags[@]}" rust/ci/cycle.c rust/app/target/release/libpolicy.a "${libs[@]}
 timeout 5 build/cycle | tee out/cycle.txt
 grep -Fxq 'OB|W|W|R|P|YS|CSFG|CSFG|CSFH|CSFHD|CSFD|E' out/cycle.txt
 host=(build/wired/{socfreqd,adapt,icon,appinfo}.c tools/props_fallback.c)
-cc "${flags[@]}" "${host[@]}" rust/app/target/release/libpolicy.a "${libs[@]}" -o build/cli/socfreqd
+cc "${flags[@]}" '-DSF_VERSION="2.6 KTU Cap-only Rust"' "${host[@]}" rust/app/target/release/libpolicy.a "${libs[@]}" -o build/cli/socfreqd
 rust-anything app replay build/cli --build ./socfreqd | tee out/cli-candidate.txt
 cp build/cli/rust/app-cases/replay-report.md out/replay.md
 if test -f rust/ci/parity.sh; then bash rust/ci/parity.sh; fi
@@ -38,6 +38,10 @@ if test -f rust/ci/fast.c;then
   cc "${flags[@]}" -DSF_TEST -Ibuild/cap '-DTMP_RUN="/data/local/tmp/sf-cap-test"' '-DSF_DATADIR="/data/local/tmp/sf-cap-data"' '-DSF_MODDIR="/data/local/tmp/sf-cap-mod"' rust/ci/fast.c build/cap/{adapt,icon,appinfo}.c tools/props_fallback.c build/libpolicy.a "${libs[@]}" -o build/cap-test
   timeout 20 build/cap-test | tee out/fast.txt
 fi
+mkdir -p /data/local/tmp/sf-lookup
+cp games.txt /data/local/tmp/sf-lookup/games.txt
+cc "${flags[@]}" -DSF_TEST -Ibuild/cap '-DSF_DATADIR="/data/local/tmp/sf-lookup"' rust/ci/game_bench.c build/cap/{adapt,icon,appinfo}.c tools/props_fallback.c build/libpolicy.a "${libs[@]}" -o build/game_bench
+timeout 35 build/game_bench | tee out/game-bench.txt
 # NDK 30's static libc.a embeds another Rust std (duplicate rust_eh_personality).
 # Match the existing standalone toolchain instead of accepting duplicate symbols.
 ndk="$ANDROID_HOME/ndk/27.2.12479018"

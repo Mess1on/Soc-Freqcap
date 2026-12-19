@@ -52,7 +52,7 @@ internal fun MainActivity.capPage() {
         else->f.patch
     }
     f.finish(batch=patch,after={policyData.clearCategories()})
-    card {row(this,"场景与核心控制","GPU Boost、熄屏策略和核心状态",icon="cpu"){go("cfg_limits","场景与核心控制")}}
+    card {row(this,"场景与核心控制",if(capOnly) "熄屏策略与游戏交权" else "GPU Boost、熄屏策略和核心状态",icon="cpu"){go("cfg_limits","场景与核心控制")}}
 }
 
 internal fun MainActivity.limitsPage() {
@@ -64,6 +64,11 @@ internal fun MainActivity.limitsPage() {
             f.put("SCREEN_POLICY",if(it)"cap" else "uncap","cap");render()
         }
         row(this,"名单游戏","默认撤回日常限频，保留温控",icon="game"){go("fas","FAS 帧感调频")}
+    }
+    if (capOnly) {
+        note("仅管理 CPU / GPU 上限。最低频率、Boost、核心在线状态和调速器由系统管理。")
+        f.finish()
+        return
     }
     section("核心控制")
     card {
