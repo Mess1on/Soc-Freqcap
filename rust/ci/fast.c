@@ -28,7 +28,8 @@ int main(void){
   put(MINF,"600000\n");g_cpu_reacquire_at=mono_ms()+3000;
   assert(cpu_snapshot_busy(p,2400000,mono_ms()));
   long t=mono_ms();caps_patrol_ex(1,0);long elapsed=mono_ms()-t;
-  assert(read_num(MAXF)==1600000 && p->max_owned==1600000 && p->max_before==3000000);
+  sf_cpu_system_takeover();
+  assert(read_num(MAXF)==3000000 && p->max_owned==0 && !g_cap_records_n);
   assert(!sf_walt_count && read_num(MINF)==600000 && mode(MAXF)==0666);
   char gov[32];assert(!read_file(GOVF,gov,sizeof gov) && !strcmp(gov,"schedutil"));
   g_gpu=(struct gpu){.ok=1,.max_hz=1200000000,.min_hz=160000000,.ntbl=3,.tbl={1200000000,660000000,160000000}};

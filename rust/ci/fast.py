@@ -35,6 +35,7 @@ def fast(src,dst):
   cfg.governor[0]=0; cfg.gov_walt_follow=0;
   cfg.kernel_tune=cfg.kt_cpuset=cfg.gpu_boost_off=cfg.gpu_min_lock=0;
   cfg.cpu_min_lock=cfg.min_window=cfg.big_offline=0;
+  cfg.limiter=cfg.limiter_apps=cfg.suppress=0; cfg.sup_style=0;
   cfg.sys_tune=cfg.bg_trim=cfg.boot_trim=cfg.idle_uclamp=cfg.wifi_ps=cfg.game_dnd=0;
   cfg.thread_alloc=cfg.thread_alloc_game=0;
   cfg.cap_backend=CAP_BE_SYSFS;
@@ -44,7 +45,9 @@ def fast(src,dst):
     s=s[:start]+'''  if (!strcmp(cmd,"probe_min")) { puts("min=system"); return 0; }'''+s[stop:]
     s=change(s,'static void caps_patrol_v20(',Path('rust/ci/fast.h').read_text()+'\nstatic void caps_patrol_v20(')
     s=change(s,'if (cfg.strategy != 1) { caps_patrol_v20(force, ai_groups); return; }','''if (g_stop || strcmp(g_state,"normal")) return;
-  if (cfg.strategy != 1) { caps_patrol_v20(force, ai_groups); sf_walt_sync(1); return; }''')
+  sf_cpu_system_takeover();
+  /* R2: CPU Max/Min/WALT belong to the system. GPU remains independent. */
+  if (cfg.strategy != 1) { apply_gpu_cap(force); return; }''')
     s=change(s,'  walt_follow_apply();\n  min_window_guard();','  sf_walt_sync(1);')
     s=change(s,'static void apply_gpu_cap(int force) {','''static void apply_gpu_cap(int force) {
   if (g_stop || strcmp(g_state,"normal")) return;''')
@@ -59,7 +62,7 @@ def fast(src,dst):
     s=change(s,'  big_offline_restore_boot();','  sf_walt_sync(0);\n  big_offline_restore_boot();')
     s=change(s,'  if (!g_have_lock) return;\n  ta_recover();','  if (!g_have_lock) return;\n  sf_walt_sync(0);\n  ta_recover();')
     s=change(s,'  g_screen_off = 1;\n  sleep_invalidate();','  g_screen_off = 1;\n  sf_walt_sync(0);\n  sleep_invalidate();')
-    s=change(s,'  int smart_live = cfg.strategy == 1 && !strcmp(g_state, "normal") && !g_screen_off;', '''  n=ps_append(buf,sizeof buf,n,"cap_only=1\\nwalt_cap_active=%d\\nwalt_cap_pending=%d\\ngame_cap=0\\n",sf_walt_count,sf_walt_pending);
+    s=change(s,'  int smart_live = cfg.strategy == 1 && !strcmp(g_state, "normal") && !g_screen_off;', '''  n=ps_append(buf,sizeof buf,n,"cap_only=1\\ncpu_control=system\\nmin_control=system\\nwalt_cap_active=0\\nwalt_cap_pending=0\\ngame_cap=0\\n");
   int smart_live = cfg.strategy == 1 && !strcmp(g_state, "normal") && !g_screen_off;''')
     # Polling cost is paid only when awake; never advance the FSM to make a poll faster.
     s=change(s,'p->cap_check_at = now + 5000;', 'p->cap_check_at = now + (g_screen_off?5000:250);')

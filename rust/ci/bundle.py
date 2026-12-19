@@ -28,7 +28,7 @@ def check(items):
     assert all(b for b in items.values())
     assert all(b'\r' not in b for p,b in items.items() if p.endswith(('.sh','.prop','update-binary')))
     prop=dict(s.split('=',1) for s in items['module.prop'].decode().splitlines() if s)
-    assert prop['id']=='soc_freqcap' and prop['versionCode'] in ('26016','2601217') and prop['version'] in ('V2.6 KTU Cap-only Rust','V2.6beta')
+    assert prop['id']=='soc_freqcap' and prop['versionCode'] in ('26016','2601217','2601218') and prop['version'] in ('V2.6 KTU Cap-only Rust','V2.6beta','V2.6 R2 System CPU')
     assert items['META-INF/com/google/android/updater-script'].strip()==b'#MAGISK'
     for p in BIN:elf(items[p])
     assert b'cap_only=1' in items['socfreqd'] and b'sched_high_perf_cluster_freq_cap' in items['socfreqd']

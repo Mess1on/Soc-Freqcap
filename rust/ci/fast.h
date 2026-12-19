@@ -62,6 +62,29 @@ static void sf_walt_sync(int daily) {
   if(!daily)sf_walt_retry=0;
 }
 
+/* Cap-only R1 originally kept a module-owned scaling_max_freq in normal use.
+ * That is a hard ceiling, not "system owns Max".  In system-takeover mode
+ * release only our CPU max/min records and WALT; GPU ownership is untouched.
+ * External lower values are never raised and failed restores remain journaled
+ * for a later retry. */
+static void sf_cpu_system_takeover(void) {
+  if(!g_have_lock)return;
+  sf_walt_sync(0);
+  for(int i=0;i<g_npol;i++) {
+    char path[256];
+    snprintf(path,sizeof path,"%s/scaling_max_freq",g_pol[i].dir);
+    if(cap_record_find(path)) (void)cap_restore_pending(path);
+    g_pol[i].max_owned=0;
+    g_pol[i].max_before=0;
+    g_pol[i].cap_yield_until=0;
+    g_pol[i].cap_check_at=0;
+    g_pol[i].cap_last_target=0;
+  }
+  /* Legacy/old-profile floor records are safe to release; no new min write is
+   * made by this build. GPU records are deliberately not included. */
+  cap_release_remaining(1);
+}
+
 /* A lightweight clock check, never another policy loop. A change wakes the
  * normal foreground check, so a stale app cannot write via the fast path. */
 static int sf_fast_drift(long now){
