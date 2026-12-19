@@ -199,11 +199,9 @@ impl Daemon {
         else if !self.scene.applies() || self.retry_handoff {
             self.release()?;
             if self.retry_handoff && self.scene.applies(){self.scene=Scene::Recovery;}
-        } else {
-            if let Err(err)=self.evaluate(p,input){
-                self.scene=Scene::Recovery;
-                self.release()?;return Err(err);
-            }
+        } else if let Err(err)=self.evaluate(p,input){
+            self.scene=Scene::Recovery;
+            self.release()?;return Err(err);
         }
         let text=self.status(input)?;
         self.owner.publish(&text)?;Ok(text)
@@ -236,11 +234,16 @@ impl Daemon {
         if self.scene==Scene::Normal{self.events.arm(now,goals);}else{self.events.suspend();}
         self.gpu=Report::default();self.gpu_request=0;
         if let Ok(Some(g))=self.e.gpu(){
-            let GpuPlan{requested,target}=input.frame.gpu(&self.cfg,&g);
-            self.gpu_request=requested;
-            if target>0 && self.permitted(p){
-                let r=self.e.apply_gpu(target)?;
-                self.gpu=Report{goal:target,result:observation(&r)};self.events.stats.gpu+=u64::from(r.submitted);
+            match input.frame.gpu(&self.cfg,&g) {
+                GpuPlan::Invalid=>self.gpu.result="invalid",
+                GpuPlan::Reject{requested}=>{self.gpu_request=requested;self.gpu.result="rejected";}
+                GpuPlan::Cap{requested,target}=>{
+                    self.gpu_request=requested;
+                    if !self.permitted(p){self.scene=Scene::Recovery;self.release()?;return Ok(());}
+                    let r=self.e.apply_gpu(target)?;
+                    self.gpu=Report{goal:target,result:observation(&r)};
+                    self.events.stats.gpu+=u64::from(r.submitted);
+                }
             }
         }
         Ok(())

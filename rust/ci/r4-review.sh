@@ -38,6 +38,32 @@ print('Whole-app obligations check rc='+sys.argv[2],d.keys())
 print('Whole-app gate pending; do not cut over')
 PY
 cp -r "$root/rust/app-cases" "$out/cases"
+# The C harness compiles every translation unit in its source root. Its
+# Linux setup needs the same Android properties adapter as the legacy job.
+# Keep the original files intact for obligations, including their exports.
+# The input has a conditional `main`; only rename that symbol in the
+# shared-library build. No change to either CLI used for recording/replay.
+cp tools/props_fallback.c "$root/props_fallback.c"
+mkdir -p build/r4-cc
+cat >build/r4-cc/cc <<'CC'
+#!/usr/bin/env bash
+set -euo pipefail
+# rust-anything's C harness also builds a benchmark driver with its own main.
+# Compile the project main as its own .o, leave the driver unchanged.
+args=()
+for item; do
+  case "$item" in
+    */build/whole/src/socfreqd.c) args+=("$R4_REF_OBJ");;
+    *) args+=("$item");;
+  esac
+done
+exec /usr/bin/cc "${args[@]}" -lz
+CC
+chmod +x build/r4-cc/cc
+export R4_REF_OBJ="$PWD/build/r4-cc/main.o"
+export CFLAGS="-I$PWD/tools/include -include limits.h -D_GNU_SOURCE"
+/usr/bin/cc -fPIC -O1 -w $CFLAGS -Dmain=sf_reference_entry -c "$root/src/socfreqd.c" -o "$R4_REF_OBJ"
+export PATH="$PWD/build/r4-cc:$PATH"
 python3 r4/oracle/wire.py project
 unit="$root/rust/core-load-rs"
 $ra bridge "$root" observed-load.c --end-state scaffold --name core-load-rs | tee "$out/bridge-load.txt"
