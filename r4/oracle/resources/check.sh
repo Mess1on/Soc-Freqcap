@@ -31,16 +31,25 @@ python3 "$HERE/generate.py" --root "$ROOT" --build "$BUILD"
 "$CC" -std=c11 -O0 -g -fno-strict-aliasing -DSF_TEST -I"$ROOT/src" \
   "$BUILD/c_runner.c" "$BUILD/icon.o" "$BUILD/appinfo.o" -lz -o "$BUILD/c_runner"
 
-# Compile against the real sf-resources crate, not a copied model.  Cargo's
-# target directory is redirected under build/ so this checker leaves no other
-# tree and does not require a network fetch when CI already has dependencies.
-# cargo build resolves the actual crate and writes all intermediates below the
-# disposable build directory; no test or production source is changed.
-CARGO_TARGET_DIR="$BUILD/cargo-target" cargo build --manifest-path "$ROOT/r4/resources/Cargo.toml" --offline
-RLIB=$(find "$BUILD/cargo-target" -type f -name 'libsf_resources*.rlib' | sort | head -n 1)
-[[ -n "$RLIB" ]] || { echo "sf-resources rlib not found" >&2; exit 2; }
-rustc --edition=2021 -C debuginfo=1 "$BUILD/rust_runner.rs" \
-  --extern "sf_resources=$RLIB" -L dependency="$(dirname "$RLIB")" -o "$BUILD/rust_runner"
+# Cargo resolves the actual production crate and all of its dependencies.
+# Never guess a deps directory by taking the first matching rlib.
+cat > "$BUILD/Cargo.toml" <<'TOML'
+[package]
+name = "r4-resource-diff"
+version = "0.0.0"
+edition = "2021"
+publish = false
+[workspace]
+[[bin]]
+name = "rust_runner"
+path = "rust_runner.rs"
+[dependencies]
+sf-resources = { path = "../../r4/resources" }
+TOML
+export CARGO_TARGET_DIR="$BUILD/cargo-target"
+cargo build --manifest-path "$BUILD/Cargo.toml" --offline
+cp "$CARGO_TARGET_DIR/debug/rust_runner" "$BUILD/rust_runner"
+cp "$BUILD/manifest.json" "$OUT/resources-inputs.json"
 
 "$BUILD/c_runner" < "$BUILD/cases.tsv" > "$BUILD/c.tsv"
 "$BUILD/rust_runner" < "$BUILD/cases.tsv" > "$BUILD/rust.tsv"
