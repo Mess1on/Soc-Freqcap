@@ -289,9 +289,12 @@ fn scene_fullscreen_is_daily_but_overlay_cannot_authorize_kin() -> io::Result<()
         m.put(WM, &monitor_dump(MONITOR))?;
         let mut d = Daemon::claim(&m.0)?;
         let mut sampler = crate::service::Sampler::default();
-        for _ in 0..3 {
+        for iteration in 0..3 {
+            // Follow the actual service loop. A second immediate observe() lands
+            // in the 150 ms per-policy guard following the initial write.
+            if iteration > 0 { d.idle_once(&m.0, 350)?; }
             let full = m.observe(&mut d, &mut sampler)?;
-            contains_all(&full, &["state=normal", "fg=com.omarea.vtools", "fgsrc=window", "cpu_result_6=matched", "gpu_result=matched"]);
+            contains_all(&full, &["state=normal", "fg=com.omarea.vtools", "fgsrc=window", "cpu_result_0=matched", "cpu_result_6=matched", "gpu_result=matched", "cap_cpu_writes=2", "cap_gpu_writes=1"]);
             m.check("1900800", "2112000", "600000000");
         }
         m.put(WM, &monitor_dump("dev.daily"))?;
