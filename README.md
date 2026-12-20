@@ -261,10 +261,10 @@ R3 的已验证结果：
 
 ```sh
 cd app
-./gradlew --no-daemon :app:testReleaseUnitTest :app:exportApk
+sh gradlew --no-daemon :app:testDebugUnitTest :app:exportApk
 
 # 预览渠道
-./gradlew --no-daemon -PsocPreview=true :app:testReleaseUnitTest :app:exportApk
+sh gradlew --no-daemon -PsocPreview=true :app:testDebugUnitTest :app:exportApk
 ```
 
 请使用 `apksigner verify --verbose --print-certs`、`zipalign -c 4` 和 `aapt2 dump badging` 验证 APK。私钥、密码、keystore 不提交到仓库。

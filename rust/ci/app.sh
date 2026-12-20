@@ -21,12 +21,12 @@ allprojects { p ->
     }
 }
 GRADLE
-bash gradlew --no-daemon --max-workers=2 --console=plain -PsocPreview=true -I ../ui/unsigned.gradle :app:testReleaseUnitTest :app:assembleRelease
+bash gradlew --no-daemon --max-workers=2 --console=plain -PsocPreview=true -I ../ui/unsigned.gradle :app:testDebugUnitTest :app:assembleRelease
 cp app/build/outputs/apk/release/app-release-unsigned.apk ../ui/preview.apk
 python3 - <<'PY'
 import glob,xml.etree.ElementTree as ET,zipfile
 from pathlib import Path
-s=[ET.parse(p).getroot() for p in glob.glob('app/build/test-results/testReleaseUnitTest/TEST-*.xml')]
+s=[ET.parse(p).getroot() for p in glob.glob('app/build/test-results/testDebugUnitTest/TEST-*.xml')]
 total=sum(int(x.get('tests')) for x in s)
 assert total>=150 and all(int(x.get(k,'0'))==0 for x in s for k in ['failures','skipped','errors'])
 assert {x.get('name','').split('.')[-1] for x in s} >= {'GlassDockTest','KinStudioTest','ProfileTest','TabsTest','SnapshotTest'}
