@@ -65,7 +65,7 @@ impl Thermal {
         for attempt in 0..2 {
             if self.zones.is_empty() || attempt > 0 {
                 self.zones = root.zones().into_iter().filter(|&id| {
-                    kind(root, id).is_some_and(|s| junction(&s) && !s.contains("trip"))
+                    kind(root, id).is_some_and(|s| crate::thermal_type::thermal_type_ok(Some(s.as_bytes())) != 0)
                 }).take(128).collect();
             }
             self.hottest = 0;

@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 mod adapt;
+mod thermal_type;
 mod config;
 mod cpu;
 mod energy;

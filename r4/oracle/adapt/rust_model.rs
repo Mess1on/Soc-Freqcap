@@ -156,11 +156,11 @@ fn parse_psi(s:&str)->Option<(i32,i64)> {
     let tpos=line.find("total=")?; let tr=&line[tpos+6..]; let tend=tr.find(char::is_whitespace).unwrap_or(tr.len());
     let total=tr[..tend].parse::<i64>().ok()?; Some(((whole*100+dec) as i32,total))
 }
-fn thermal_type_ok(t:&str)->i32 {
-    let low=t.bytes().take(63).map(|b|b.to_ascii_lowercase()).collect::<Vec<_>>();
-    if low.windows(4).any(|x|x==b"trip") {return 0;}
-    if low.windows(3).any(|x|x==b"cpu") || low.windows(3).any(|x|x==b"gpu") || low.windows(3).any(|x|x==b"soc") {1}else{0}
-}
+// This filter is also used by sf-sensors and checked against src/adapt.c by
+// the official thermal-type-rs unit, not a third handwritten approximation.
+#[path="../../sensors/src/thermal_type.rs"]
+mod thermal_type;
+fn thermal_type_ok(t:&str)->i32 { thermal_type::thermal_type_ok(Some(t.as_bytes())) }
 
 fn fixture_status(s:&str)->bool { s.trim_end().eq_ignore_ascii_case("charging") || s.trim_end().eq_ignore_ascii_case("full") }
 fn output_state(id:&str,api:&str,ret:i32,a:&St) { print!("{id}|{api}|{ret}|"); for (i,v) in a.v.iter().enumerate(){if i>0{print!(",");}print!("{v}");} println!(); }

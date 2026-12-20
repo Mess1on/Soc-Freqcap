@@ -81,6 +81,7 @@ $ra build "$unit"
 $ra diff "$unit" | tee "$out/diff-load.txt"
 $ra bench "$unit" | tee "$out/bench-load.txt"
 $ra gate "$unit" --json | tee "$out/gate-load.json"
+bash r4/oracle/thermal.sh
 python3 r4/oracle/wire.py wire | tee "$out/front.txt"
 $ra app replay "$root" --build "$PWD/r4/runtime/target/release/socfreqd-runtime" | tee "$out/all-host.txt"
 $ra app replay "$root" --build "qemu-aarch64 $out/socfreqd-preview" | tee "$out/all-arm.txt"
@@ -96,8 +97,12 @@ lift=0; $ra app lift "$root" --json >"$out/lift.json" 2>"$out/lift.err" || lift=
 python3 - "$out" "$check" "$lift" <<'PY'
 import json,sys,pathlib
 p=pathlib.Path(sys.argv[1]); d=json.loads((p/'wired-check.json').read_text());r=json.loads((p/'wired.json').read_text());x=json.loads((p/'lift.json').read_text())
+evidence=json.loads((p/'wired-obligations.json').read_text())
 assert not d['waived'] and not d['attested']
-assert r['passed']==r['total'] and r['total']>=21
+assert all(item['state']!='declared' for item in evidence['entries'])
+assert all(item['declared']==0 for item in evidence['families'])
+assert r['passed']==r['total']==evidence['sources']['cli_cases'] and r['total']>=28 and r['skipped']==0
+assert any(item['id']=='export:src/adapt.c#thermal_type_ok' and item['state']=='matched' and item['rule']=='unit-fn' and item['case_count']>=500 for item in evidence['entries'])
 assert r['fallback']['cases']==0 and r['fallback']['total']==r['total']
 n={k:len(v) for k,v in d['blocking'].items()};clear=not any(n.values())
 assert (int(sys.argv[2])==0)==clear

@@ -40,6 +40,15 @@ A claim is not a successful gate. Remaining obligations are recorded per verifie
   See `out/r4/{wired-check.json,lift.json}` from the specific CI run. Unknown CLI arguments
   intentionally fail closed in the standalone binary, unlike the R3 startup fallback.
 
+## R4 / thermal and resources (2026-12-20 09:42 +08)
+
+- b41d/thermal: `r4/sensors/src/thermal_type.rs`, `r4/oracle/thermal.sh` and the
+  `rust/ci/r4-review.sh` job. Claim `export:src/adapt.c#thermal_type_ok` only.
+  The stateful getters are not proven by their initial values. Other exports
+  stay open, including those whose pointers cannot cross the tool's C bridge.
+- b41d/resources: `r4/oracle/resources/` covers the five `SF_TEST`-only
+  resource functions separately. These are not production CLI cases.
+
 ## Open
 
 Android state capture & recovery (`sched_string_journal.h`, `cap_journal.h`, `msm_owned.h`, `cpu_snapshot.h`), scheduler and timers (`thread_alloc.h`, `thread_owner.h`, `thread_plan.h`, `screen_events.h`), Android I/O and sampling (`gpu_boost.h`, `scan_camera.h`, `sleep_cap.h`, `ktune_plan.h`, `ktune_runtime.h`, `fas_window.h`, `fas_probe.h`, `fas_runtime.h`), configuration and learning, foreground and lifecycle in `socfreqd.c`, APK resources (`icon.c`, `appinfo.c`), remaining energy, profile and AI functions (`daily_energy.h`, `kin_profile.h`, `ai_app_caps.h`). See the CI analysis, replay logs and native tests for actual coverage. A green unit does not certify the daemon. No claim of pure Rust until the reference fallback is removed, obligations are closed, and lift and device checks pass.
