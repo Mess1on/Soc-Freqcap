@@ -149,8 +149,29 @@ static void caps_patrol_ex(int force, unsigned ai_groups) {
         '''      !enabled[0]) return 1;
   if (!strcmp(enabled,"enabled=0")) return !sf_regular_stable(p,current,now);
   if (strcmp(enabled,"enabled=1") || read_num(SNAP_FQM "/fqm_dump_enable") != 1) return 1;''')
+    # Keep the oracle's ring parser. Only the R3 writer can supply storage
+    # for corroborating an old request across two independent observations.
+    h=change(h,'static int cpu_fqm_matches(FILE *f, long cluster, long current, long now) {',
+        'static int sf_fqm_read(FILE *f, long cluster, long current, long now, long *request, long *stamp_out) {')
+    h=change(h,'  return !ferror(f) && !conflict && latest > 0 && now - latest <= 60000 && value == current;',
+        '''  if (ferror(f) || conflict || latest <= 0 || value != current) return 0;
+  *request = req;
+  *stamp_out = latest;
+  return 1;''')
     marker='static int cpu_snapshot_busy(const struct policy *p, long current, long now) {'
-    h=change(h,marker,Path('rust/ci/regular.h').read_text()+'\n'+marker)
+    h=change(h,marker,Path('rust/ci/regular.h').read_text()+'''
+static int sf_snapshot_busy(const struct policy *p,long current,long now,struct sf_fqm_vote *vote) {''')
+    h=change(h,'''  int match = cpu_fqm_matches(f, cluster, current, mono_ms());
+  fclose(f);
+  return !match;''','''  long req, stamp;
+  int match = sf_fqm_read(f,cluster,current,now,&req,&stamp);
+  if (fclose(f) || !match) return 1;
+  if (now - stamp <= 60000) return 0;
+  return !sf_mtk_vote(p,members,cluster,req,stamp,vote);
+}
+
+static int cpu_snapshot_busy(const struct policy *p,long current,long now) {
+  return sf_snapshot_busy(p,current,now,NULL);''')
     q.write_text(h)
     assert not re.search(r'\b(?:f?chmod|chown)\s*\(',s)
     p.write_text(s)

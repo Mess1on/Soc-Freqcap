@@ -109,4 +109,48 @@
   assert(read_num(M6)==4396800 && read_num(R6 "/scaling_min_freq")==883200);
   assert(read_num(R0 "/scaling_max_freq")==3628800 && read_num(R0 "/scaling_min_freq")==787200);
   puts("PASS 6+2 R3: strict 46/55, no raise on target change, drift recapped, Min and WALT free, game handback");
+
+  /* Synthetic Oplus FQM ring. Keep the policy backend at its R3 default
+   * (AUTO). Drive the patrol clock directly, including the 60 s boundary. */
+#define FQM_DUMP SNAP_FQM "/fqm_dump"
+#define FQM_HEADER "cnt, 2\nreq, index, timestamp, cluster, pid, larget_min, smallest_max, min, max, max_cluster, comm, utc, stack\n"
+#define FQM_ROW(id,ts,cap) #id ", 0, " #ts ", 1, 42, 0, 883200, 0, " #cap ", 1, fixture, utc, freq_qos_update_request<-store_scaling_max_freq<-store\n"
+#define FQM_GOOD FQM_HEADER FQM_ROW(11,10000,3398400) FQM_ROW(11,9000,2438400)
+  strcpy(g_state,"normal");g_cpu_reacquire_at=0;
+  g_msm_ok=g_ppm_ok=0;g_gpu.mtk=1;
+  assert(cfg.cap_backend==CAP_BE_SYSFS && big->be==CAP_BE_AUTO);
+  put(SNAP_FQM "/fqm_enable","enabled=1\n");put(SNAP_FQM "/fqm_dump_enable","1\n");
+  put(M6,"3398400\n");put(FQM_DUMP,FQM_GOOD);
+  assert(!cpu_snapshot_busy(big,3398400,70000));
+  assert(cpu_snapshot_busy(big,3398400,70001)); /* no single-sample exception */
+  sf_down[1].goal=2112000;writes=sf_cpu_writes;
+  sf_enforce(1,70001);sf_enforce(1,70200);
+  assert(!cap_record_find(M6) && read_num(M6)==3398400);
+  sf_enforce(1,70201);
+  assert(sf_cpu_writes==writes+1 && read_num(M6)==2112000 && big->max_before==3398400);
+  strcpy(g_state,"game");release_owned_caps(0);
+  assert(!g_cap_records_n && read_num(M6)==3398400 && read_num(R6 "/scaling_min_freq")==883200);
+  CHECK_VECTOR(1440000,INT_MAX);
+
+  /* Changing any evidence must restart the observation window. */
+  strcpy(g_state,"normal");g_cpu_reacquire_at=0;sf_down[1].goal=2112000;
+  sf_enforce(1,71000);sf_enforce(1,77501); /* expired stability window */
+  put(FQM_DUMP,FQM_HEADER FQM_ROW(11,11000,3398400));sf_enforce(1,77801);
+  put(FQM_DUMP,FQM_HEADER FQM_ROW(12,11000,3398400));sf_enforce(1,78101);
+  put(R6 "/related_cpus","6\n");sf_enforce(1,78401);
+  assert(!rename(M6,TMP_RUN "/old-fqm-max"));put(M6,"3398400\n");sf_enforce(1,78701);
+  assert(!cap_record_find(M6) && read_num(M6)==3398400 && sf_cpu_writes==writes+1);
+  put(R6 "/related_cpus","6 7\n");
+  put(FQM_DUMP,FQM_HEADER FQM_ROW(11,10000,3398400) FQM_ROW(11,10000,2438400));
+  sf_enforce(1,79001);sf_enforce(1,80001);
+  put(FQM_DUMP,FQM_GOOD "broken store_scaling_max_freq\n");sf_enforce(1,81001);
+  put(FQM_DUMP,FQM_GOOD);g_gpu.mtk=0;sf_enforce(1,82001);sf_enforce(1,83001);
+  g_gpu.mtk=1;g_ppm_ok=1;sf_enforce(1,84001);sf_enforce(1,85001);
+  g_ppm_ok=0;put(M6,"1977600\n");sf_enforce(1,86001);sf_enforce(1,87001);
+  assert(read_num(M6)==1977600 && !g_cap_records_n && sf_cpu_writes==writes+1);
+  puts("PASS R3 MTK FQM: stable stale request, handback, identity changes, conflicts and lower QoS");
+#undef FQM_GOOD
+#undef FQM_ROW
+#undef FQM_HEADER
+#undef FQM_DUMP
 }

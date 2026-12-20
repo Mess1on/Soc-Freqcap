@@ -55,3 +55,26 @@ static int sf_regular_stable(const struct policy *p,long current,long now) {
   last->at=0;
   return 1;
 }
+
+#ifdef SF_TEST
+/* A single sample still has the original 60 s freshness requirement. */
+static int cpu_fqm_matches(FILE *f,long cluster,long current,long now) {
+  long req,stamp;
+  return sf_fqm_read(f,cluster,current,now,&req,&stamp) && now-stamp<=60000;
+}
+#endif
+
+/* Oplus FQM records writes, so an unchanged sysfs request can outlive the
+ * freshness window. Its identity supplements the live node checks in
+ * sf_enforce. The record never supplies a frequency to write or restore. */
+struct sf_fqm_vote { long req,stamp,cluster; unsigned members; };
+static int sf_mtk_vote(const struct policy *p,const unsigned char *members,long cluster,
+                       long req,long stamp,struct sf_fqm_vote *vote) {
+  if(!vote || !g_gpu.mtk || g_msm_ok || g_ppm_ok || cfg.cap_backend!=CAP_BE_SYSFS ||
+     g_screen_off || !p->dir[0] || p->pol_no<0 || p->pol_no>=MAX_CORES || !members[p->pol_no])
+    return 0;
+  unsigned mask=0;
+  for(int c=0;c<MAX_CORES;c++)if(members[c])mask|=1u<<c;
+  *vote=(struct sf_fqm_vote){req,stamp,cluster,mask};
+  return 1;
+}
