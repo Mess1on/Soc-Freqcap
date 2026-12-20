@@ -32,7 +32,9 @@ pub(crate) struct Sampler {
 impl Sampler {
     pub(crate) fn observe(&mut self,p:&Paths,d:&mut Daemon)->io::Result<i32> {
         let now=mono_ms();
-        let held=d.current_scene()==Scene::Game;
+        let gaming=d.current_scene()==Scene::Game;
+        // During the short no-write gap, bypass negative look-up caching.
+        let held=gaming || d.current_scene()==Scene::FocusGap;
         let Some((c,device,identity))=d.prepare(p) else {
             self.snapshot=None;
             d.sampled(p,&Input{now,..Input::default()},false)?;
@@ -53,7 +55,10 @@ impl Sampler {
         let off=focus.screen_on==Some(false);
         let ts=elapsed_ms();
         let boot=boot_window(p,c,ts);
-        let confirmed=focus.confirmed && (!focus.overlay || c.is_game(name));
+        // Corroborated fullscreen content behind a floating Scene panel can
+        // run its own policy, never end a game hold or authorize user edits.
+        let underlay=focus.source=="underlay" && !gaming;
+        let confirmed=focus.confirmed && (!focus.overlay || underlay || c.is_game(name));
         let game=c.is_game(name);
         let eligible=confirmed && !game && mode!=Mode::Full && !boot && focus.screen_on==Some(true);
         let cameras=c.fields.on("CAMERA_HOLD",true);
@@ -84,7 +89,7 @@ impl Sampler {
             battery_cut:sample.battery_cut,smart_gpu:sample.smart_gpu,smart_cpu:sample.smart_cpu,
             dynamic_delta:sample.delta,exact_khz:sample.smart_max_khz};
         let mut input=Input{now:mono_ms(),screen:focus.screen_on,package:focus.package,confirmed,
-            source:focus.source,boot,camera:scan,frame,sample,overlay_valid:self.overrides.verified};
+            source:focus.source,boot,camera:scan,frame,sample,overlay_valid:self.overrides.verified && !focus.overlay};
         if self.foreground.changed(&p.root){input.confirmed=false;input.screen=None;}
         d.sampled(p,&input,Config::identity(p)==identity)?;
         Ok(if off {1600} else if game {410} else {350})

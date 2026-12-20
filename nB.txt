@@ -1,0 +1,8 @@
+开启 R8 与资源压缩：APK 9.6MB → 2.5MB
+
+- release: minifyEnabled/shrinkResources = true，proguard-android-optimize + proguard-rules.pro
+- 保留 @JavascriptInterface 与 Bridge/AssetClient 类名（WebView 反射调用）
+- dex 22.5MB → 1.5MB；assets 不变（守护 950KB + 页面 165KB）
+
+真机验证（混淆后）：首页数据正常、应用页 183 个应用带图标与分类、
+导出配置与诊断日志弹层正常、root 桥可用

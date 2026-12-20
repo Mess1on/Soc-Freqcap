@@ -3,7 +3,7 @@
 # Build only a preview. Whole-app reports are immutable inputs, not approvals.
 set -euo pipefail
 [[ ${GITHUB_ACTIONS:-} = true && ${RUNNER_OS:-} = Linux && $EUID != 0 ]]
-version='socfreqd 2.6 R4 Preview 2'
+version='socfreqd 2.6 R4 Preview 3'
 ndkbin="$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin"
 M=r4/runtime/Cargo.toml
 out=out/r4/flash
@@ -27,7 +27,7 @@ sha256sum "$out/socfreqd" >"$out/preview.sha256"
 [[ $(timeout 15 qemu-aarch64 "$out/socfreqd" probe_min) == 'min=system' ]]
 [[ $(timeout 15 qemu-aarch64 "$out/socfreqd" ai-context-version) == 2 ]]
 timeout 15 qemu-aarch64 "$out/socfreqd" export >"$out/export.txt"
-grep -Fxq 'ver=2.6 R4 Preview 2' "$out/export.txt"
+grep -Fxq 'ver=2.6 R4 Preview 3' "$out/export.txt"
 grep -Fxq 'cpu_downonly=1' "$out/export.txt"
 grep -Fxq 'cpu_min_lock=0' "$out/export.txt"
 printf '%s\n' "$version" >"$out/version.txt"

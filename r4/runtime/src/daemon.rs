@@ -71,14 +71,15 @@ fn metrics(out:&mut String, s:&sf_sensors::Sample) {
 }
 
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub enum Scene { Normal, ScreenCap, Game, Full, Boot, Camera, Off, Unknown, Recovery }
+pub enum Scene { Normal, ScreenCap, Game, Full, Boot, Camera, Off, Unknown, FocusGap, Recovery }
 impl Scene {
     fn applies(self)->bool {matches!(self,Self::Normal|Self::ScreenCap)}
     fn state(self)->&'static str {
-        match self {Self::Normal|Self::ScreenCap=>"normal",Self::Recovery=>"recovery",_=>"game"}
+        match self {Self::Normal|Self::ScreenCap=>"normal",Self::Recovery=>"recovery",
+            Self::FocusGap|Self::Unknown=>"unknown",_=>"game"}
     }
     fn reason(self)->&'static str {
-        match self {Self::Normal|Self::ScreenCap=>"-",Self::Game=>"game",Self::Full=>"app_full",Self::Boot=>"boot",Self::Camera=>"camera",Self::Off=>"screen",Self::Unknown=>"unknown",Self::Recovery=>"config"}
+        match self {Self::Normal|Self::ScreenCap=>"-",Self::Game=>"game",Self::Full=>"app_full",Self::Boot=>"boot",Self::Camera=>"camera",Self::Off=>"screen",Self::Unknown=>"unknown",Self::FocusGap=>"focus_wait",Self::Recovery=>"config"}
     }
 }
 #[derive(Debug,Clone,Default)]
@@ -210,6 +211,7 @@ pub struct Daemon {
     cpu_after:[i64;16],
     errors:[u8;16],
     last_epoch:i64,
+    last_daily:Option<i64>,
 }
 impl Daemon {
     pub fn claim(paths:&Paths)->io::Result<Self>{
@@ -222,7 +224,7 @@ impl Daemon {
         Ok(Self {owner,selector:Selector::default(),scene:Scene::Recovery,e:engine,
             events:Watch::new(paths.root==std::path::Path::new("/")),fas:sf_fas::Observer::default(),stamp:None,cfg,started,tick:0,
             retry_handoff:!pending.is_empty(),gpu:Report::default(),gpu_request:0,cpu:[Report::default();16],
-            failures:0,cpu_after:[0;16],errors:[0;16],last_epoch:0})
+            failures:0,cpu_after:[0;16],errors:[0;16],last_epoch:0,last_daily:None})
     }
     /// A partial read cannot unlock the previous scene or reset pending state.
     fn reload(&mut self,p:&Paths)->bool {
@@ -231,7 +233,7 @@ impl Daemon {
         if before[0]!=0 && self.stamp==Some(before) {self.failures=0;return true;}
         if let Ok(cfg)=Config::load(p) {
             if stamps()==before && before[0]!=0 && cfg.valid_strategy() {
-                self.cfg=cfg;self.stamp=Some(before);self.failures=0;
+                self.cfg=cfg;self.stamp=Some(before);self.failures=0;self.last_daily=None;
                 self.cpu_after=[0;16];self.errors=[0;16];return true;
             }
         }
@@ -277,12 +279,21 @@ impl Daemon {
     }
     fn commit_step(&mut self,p:&Paths,input:&Input,loaded:bool,next:Scene)->io::Result<String>{
         self.tick+=1;
-        if self.scene!=next && self.scene!=Scene::Recovery && !self.scene.applies() && next.applies(){
+        // A torn foreground sample is not a game exit. Hold *only* a
+        // journaled cap for at most 1.5 s from the last confirmed daily
+        // sample. No stale target, submit, restoration or AI capability.
+        // A real handoff still runs the entire post-exit settling delay.
+        let gap=next==Scene::Unknown && matches!(self.scene,Scene::Normal|Scene::FocusGap)
+            && !self.retry_handoff && input.screen!=Some(false) && !input.boot && !input.camera
+            && self.last_daily.is_some_and(|t| (0..=1500).contains(&input.now.saturating_sub(t)))
+            && self.e.pending().records>0;
+        let next=if gap {Scene::FocusGap} else {next};
+        if !matches!(self.scene,Scene::Recovery|Scene::FocusGap) && !self.scene.applies() && next.applies(){
             self.e.defer_cpu(Duration::from_secs(3));
         }
         self.scene=next;
         self.e.set_screen_off(input.screen!=Some(true));
-        if !loaded && self.failures<3 { self.events.suspend(); }
+        if next==Scene::FocusGap || (!loaded && self.failures<3) { self.events.suspend(); }
         else if !self.scene.applies() || self.retry_handoff {
             self.release()?;
             if self.retry_handoff && self.scene.applies(){self.scene=Scene::Recovery;}
@@ -290,6 +301,11 @@ impl Daemon {
             self.scene=Scene::Recovery;
             self.release()?;return Err(err);
         }
+        self.last_daily=match self.scene {
+            Scene::Normal if loaded && input.confirmed && input.screen==Some(true) => Some(input.now),
+            Scene::FocusGap => self.last_daily,
+            _ => None,
+        };
         let game=if loaded && input.screen==Some(true) && self.scene==Scene::Game && input.confirmed && self.e.pending().is_empty() {
             input.package.as_deref().filter(|s|self.cfg.is_game(s) && self.cfg.mode(s)!=Mode::Full)
         }else{None};
@@ -412,12 +428,13 @@ impl Daemon {
     fn status(&self,paths:&Paths,input:&Input)->io::Result<String>{
         let mut out=String::new();
         let pending=self.e.pending();
-        let restoring=self.retry_handoff || (!self.scene.applies() && !pending.is_empty());
+        let holding=self.scene==Scene::FocusGap;
+        let restoring=self.retry_handoff || (!holding && !self.scene.applies() && !pending.is_empty());
         let pkg=input.package.as_deref().filter(|v|crate::config::valid_package(v)).unwrap_or("-");
         let src=if input.source.len()<32 && input.source.bytes().all(|b|b.is_ascii_alphabetic() || b==b'_') {&input.source}else{"sys"};
         let category=input.frame.category.and_then(|i|crate::config::GROUPS.get(i)).copied().unwrap_or("-");
         let active=self.scene.applies() && !restoring && self.failures==0;
-        let _=writeln!(out,"cap_only=1\ncpu_downonly=1\nstrat={}\nfg={pkg}\nfgsrc={src}\ncat={category}\ngame_cap=0\nhandoff_pending={}\nwalt_cap_pending={}\ncpu_control={}\ncap_pending={}\nboot_full={}\ninterval={}",u8::from(self.cfg.smart),u8::from(restoring),u8::from(pending.walt),if restoring{"pending"}else{"downonly"},pending.settling,self.cfg.boot,self.cfg.interval);
+        let _=writeln!(out,"cap_only=1\ncpu_downonly=1\nstrat={}\nfg={pkg}\nfgsrc={src}\ncat={category}\ngame_cap=0\nhandoff_pending={}\nwalt_cap_pending={}\ncpu_control={}\ncap_pending={}\nboot_full={}\ninterval={}",u8::from(self.cfg.smart),u8::from(restoring),u8::from(pending.walt),if restoring || holding {"pending"}else{"downonly"},pending.settling,self.cfg.boot,self.cfg.interval);
         metrics(&mut out,&input.sample);
         let fgtype=if self.cfg.is_game(pkg) {0} else {match category {
             "video"=>2,"social"=>4,"reading"|"news"=>5,"audio"=>1,_=>-1,
@@ -434,7 +451,7 @@ impl Daemon {
         let fsm=if self.cfg.smart && (input.sample.measured_ms.is_some() || input.sample.fsm==5) {input.sample.fsm} else {-1};
         let _=writeln!(out,"fgtype={fgtype}\nsrc={cpu_src}\ngsrc={gpu_src}\ncatcpu={}\ncatgpu={}\nsmart={fsm}\nfsm={fsm}\nkin_protocol=3\nprofile={}\nconfig_failures={}",
             cat.0[0],cat.1,if self.cfg.profile_id.is_empty(){"-"}else{&self.cfg.profile_id},self.failures);
-        let _=writeln!(out,"ver={VERSION}\nstate={}\nreason={}\npid={}\ntick={}\nscreen={}\nmin_control=system\ncap_events={}\ncap_event_count={}\ncap_event_lost={}\ncap_event_errno={}\ncap_event_wakes={}\ncap_cpu_writes={}\ncap_gpu_writes={}\ncap_event_checks={}\nwalt_cap_active=0\ncminw=0\nkt_active=0\nkt_writes=0\n",self.scene.state(),self.scene.reason(),std::process::id(),self.tick,if input.screen==Some(true){"on"}else{"off"},self.events.backend(),self.events.stats.count+self.events.stream_seen(),self.events.stats.lost+self.events.stream_lost(),self.events.stats.errno,self.events.stats.wakes,self.events.stats.cpu,self.events.stats.gpu,self.events.stats.checks);
+        let _=writeln!(out,"ver={VERSION}\nstate={}\nreason={}\npid={}\ntick={}\nscreen={}\nmin_control=system\ncap_events={}\ncap_event_count={}\ncap_event_lost={}\ncap_event_errno={}\ncap_event_wakes={}\ncap_cpu_writes={}\ncap_gpu_writes={}\ncap_event_checks={}\nwalt_cap_active=0\ncminw=0\nkt_active=0\nkt_writes=0\n",self.scene.state(),self.scene.reason(),std::process::id(),self.tick,match input.screen {Some(true)=>"on",Some(false)=>"off",None=>"unknown"},self.events.backend(),self.events.stats.count+self.events.stream_seen(),self.events.stats.lost+self.events.stream_lost(),self.events.stats.errno,self.events.stats.wakes,self.events.stats.cpu,self.events.stats.gpu,self.events.stats.checks);
         let policies=self.e.topology()?;
         let mut rows=Vec::with_capacity(policies.len());
         for p in &policies {

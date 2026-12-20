@@ -271,3 +271,91 @@ fn kin_smart_uses_real_curves_and_protections()->io::Result<()> {
     contains_all(&game,&["reason=game","kin_fresh=0","fgtype=0"]);no_kin_write(&game);
     assert!(d.finish()?.is_empty());Ok(())
 }
+
+const MONITOR: &str = "com.omarea.vtools";
+const WM: &str = "dev/soc_freqcap/dumpsys_window";
+fn monitor_dump(target: &str) -> String {
+    let float = if target == MONITOR { String::new() } else {
+        format!("* Task{{a A=10399:{MONITOR} visible=true visibleRequested=true mode=freeform}}\n")
+    };
+    format!("Display: mDisplayId=0\nmCurrentFocus=Window{{a u0 {MONITOR}/.Panel}}\nmFocusedApp=ActivityRecord{{b u0 {target}/.Main}}\n{float}* Task{{c A=10399:{target} visible=true visibleRequested=true mode=fullscreen}}\nmTopFullscreenOpaqueWindowState=Window{{d u0 {target}/.Main}}\n")
+}
+
+#[test]
+fn scene_fullscreen_is_daily_but_overlay_cannot_authorize_kin() -> io::Result<()> {
+    for (other, reason) in [("dev.game", "game"), ("dev.full", "app_full")] {
+        let m = Mirror::kin()?;
+        m.put("proc/33/cmdline", "com.omarea.vtools\0")?;
+        m.put(WM, &monitor_dump(MONITOR))?;
+        let mut d = Daemon::claim(&m.0)?;
+        let mut sampler = crate::service::Sampler::default();
+        for iteration in 0..3 {
+            // Follow the actual service loop. A second immediate observe() lands
+            // in the 150 ms per-policy guard following the initial write.
+            if iteration > 0 { d.idle_once(&m.0, 350)?; }
+            let full = m.observe(&mut d, &mut sampler)?;
+            contains_all(&full, &["state=normal", "fg=com.omarea.vtools", "fgsrc=window", "cpu_result_0=matched", "cpu_result_6=matched", "gpu_result=matched", "cap_cpu_writes=2", "cap_gpu_writes=1"]);
+            m.check("1900800", "2112000", "600000000");
+        }
+        m.put(WM, &monitor_dump("dev.daily"))?;
+        let under = m.observe(&mut d, &mut sampler)?;
+        contains_all(&under, &["state=normal", "fg=dev.daily", "fgsrc=underlay", "kin_fresh=0", "cap_cpu_writes=2", "cap_gpu_writes=1"]);
+        no_kin_write(&under);
+        m.check("1900800", "2112000", "600000000");
+        m.put(WM, &monitor_dump(other))?;
+        let handoff = m.observe(&mut d, &mut sampler)?;
+        contains_all(&handoff, &[&format!("reason={reason}"), "handoff_pending=0"]);
+        m.check("3628800", "4608000", "900000000");
+        if other == "dev.game" {
+            m.put(WM, &monitor_dump("dev.daily"))?;
+            contains_all(&m.observe(&mut d, &mut sampler)?, &["reason=game"]);
+            m.check("3628800", "4608000", "900000000");
+        }
+        assert!(d.finish()?.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn focus_gap_neither_restores_nor_writes_and_is_bounded() -> io::Result<()> {
+    let m = Mirror::new()?;
+    let mut d = Daemon::claim(&m.0)?;
+    m.tick(&mut d, "dev.daily", 0)?;
+    let at = mono_ms();
+    for dt in [1, 440, 880] {
+        let text = d.sampled(&m.0, &Input { now: at + dt, ..Input::default() }, true)?;
+        contains_all(&text, &["state=unknown", "screen=unknown", "reason=focus_wait", "cpu_control=pending", "kin_fresh=0", "cap_cpu_writes=2", "cap_gpu_writes=1"]);
+        no_kin_write(&text);
+        m.check("1900800", "2112000", "600000000");
+    }
+    let resumed = m.tick(&mut d, "dev.chat", 1050)?;
+    contains_all(&resumed, &["state=normal", "cpu_result_6=matched", "cap_cpu_writes=2", "cap_gpu_writes=1"]);
+    let at = mono_ms()+1050;
+    let miss = |dt| Input { now: at + dt, screen: Some(true), ..Input::default() };
+    contains_all(&d.sampled(&m.0, &miss(300), true)?, &["reason=focus_wait"]);
+    m.put(&format!("{C}/policy6/scaling_max_freq"), "1632000")?;
+    contains_all(&d.sampled(&m.0, &miss(1100), true)?, &["reason=focus_wait"]);
+    m.check("1900800", "1632000", "600000000");
+    contains_all(&d.sampled(&m.0, &miss(1700), true)?, &["reason=unknown"]);
+    m.check("3628800", "1632000", "900000000");
+    m.put(&format!("{C}/policy6/scaling_max_freq"), "2112000")?;
+    assert!(d.finish()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn real_handoff_preempts_transient_hold() -> io::Result<()> {
+    for (name, reason) in [("dev.game", "game"), ("dev.full", "app_full"), ("dev.camera", "camera"), ("dev.dark", "screen")] {
+        let m = Mirror::new()?;
+        let mut d = Daemon::claim(&m.0)?;
+        m.tick(&mut d, "dev.daily", 0)?;
+        let miss = Input { now:mono_ms()+200, ..Input::default() };
+        contains_all(&d.sampled(&m.0, &miss, true)?, &["reason=focus_wait"]);
+        let input = Input { now:mono_ms()+400, screen:Some(reason!="screen"), package:(reason!="screen").then(||name.to_owned()),
+            confirmed:true, camera:reason=="camera", source:"window".into(), ..Input::default() };
+        contains_all(&d.sampled(&m.0, &input, true)?, &[&format!("reason={reason}")]);
+        m.check("3628800", "4608000", "900000000");
+        assert!(d.finish()?.is_empty());
+    }
+    Ok(())
+}

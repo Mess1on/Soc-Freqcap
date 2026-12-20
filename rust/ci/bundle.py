@@ -4,7 +4,7 @@ from pathlib import Path
 import hashlib, io, stat, struct
 
 TOP='''module.prop service.sh post-fs-data.sh action.sh api.sh uninstall.sh customize.sh socfreq.conf app_modes.conf app_categories.conf games.txt vendors.txt LICENSE NOTICE.md META-INF/com/google/android/update-binary META-INF/com/google/android/updater-script tools/collect_crash.sh tools/safemode.sh tools/fix_metamodule.sh'''.split()
-VERSION='socfreqd 2.6 R4 Preview 2'
+VERSION='socfreqd 2.6 R4 Preview 3'
 APP='soc_freqcap.apk'
 BIN=['socfreqd']
 
@@ -30,7 +30,7 @@ def check(items):
     assert all(b for b in items.values())
     assert all(b'\r' not in b for p,b in items.items() if p.endswith(('.sh','.prop','update-binary')))
     prop=dict(s.split('=',1) for s in items['module.prop'].decode().splitlines() if s)
-    assert prop['id']=='soc_freqcap' and (prop['versionCode'],prop['version'])==('2601221','V2.6 R4 Preview 2')
+    assert prop['id']=='soc_freqcap' and (prop['versionCode'],prop['version'])==('2601222','V2.6 R4 Preview 3')
     assert all(v in items['socfreqd'] for v in (b'cpu_downonly=1',b'cpu_control=',b'min_control=system',b'cpu_min_khz_',b'cpu_max_khz_',b'cpu_cur_khz_',b'cpu_goal_',b'cap_events=',b'cpu_frequency_limits'))
     assert b'cpu_system=1' not in items['socfreqd'] and b'cap_event_count' in items['api.sh']
     assert b'cpu_control' in items['api.sh'] and b'min_control' in items['api.sh']
