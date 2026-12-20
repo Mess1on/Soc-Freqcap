@@ -58,7 +58,7 @@ for program in (ref,new):
         match=re.fullmatch(rb'requested=poll backend=poll errno=0 ms=(\d+) seen=0 lost=0 mask=0 event_wakes=0 checks=\d+ poll_changes=\d+ task_us=(\d+) vcsw=(\d+)\n',raw)
         assert match and 0.95<=seconds<=5 and 999<=int(match[1])<=int(seconds*1000)+3,raw
         print('PASS',program.name,raw.decode().strip())
-# Keep protocol mismatches visible even before they join the strict corpus.
+# Compare read-only commands in fresh directories, preserving exact status and output.
 for cmd in ('export','probe','gpu_boost_info','ktune_info','cores'):
     def observe(prog):
         with tempfile.TemporaryDirectory() as cwd:
@@ -67,3 +67,4 @@ for cmd in ('export','probe','gpu_boost_info','ktune_info','cores'):
     print('protocol',cmd,'same' if (a.returncode,a.stdout,a.stderr)==(b.returncode,b.stdout,b.stderr) else 'different')
     if a.stdout!=b.stdout:
         print('\n'.join(difflib.unified_diff(a.stdout.decode().splitlines(),b.stdout.decode().splitlines(),n=0))[:2400])
+    assert (a.returncode,a.stdout,a.stderr)==(b.returncode,b.stdout,b.stderr),cmd

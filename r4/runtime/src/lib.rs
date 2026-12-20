@@ -177,6 +177,9 @@ mod tests {
         fs::write(p.status(),"pid=999\nstrat=0\nscreen=on\n").unwrap();
         assert!(active(&p,false).is_none());
         fs::hard_link(temp.join("proc/999/exe"),temp.join("proc/self/exe")).unwrap();
+        fs::write(temp.join("proc/999/comm"),"exe\n").unwrap();
+        assert!(active(&p,false).is_none());
+        fs::write(temp.join("proc/999/comm"),"socfreqd\n").unwrap();
         assert_eq!(active(&p,false).as_deref(),Some("cap\n"));
         assert!(active(&p,true).is_none());fs::write(p.config(),"PERF_STRENGTH=20\n").unwrap();
         assert_eq!(active(&p,true).unwrap(),format!("cap 999 {:x}:0:0:0:0\n",stamp(&p.config())));

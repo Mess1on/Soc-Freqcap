@@ -3,3 +3,5 @@
 {"name":"r4-cores","args":["cores"]}
 {"name":"r4-probe","args":["probe"]}
 {"name":"r4-export","args":["export"]}
+{"name":"r4-ktune-disabled","args":["ktune_info"]}
+{"name":"r4-gpu-boost-read","args":["gpu_boost_info"]}

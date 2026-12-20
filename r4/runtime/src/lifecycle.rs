@@ -80,7 +80,16 @@ impl Owner {
             .is_some_and(|(a,b)|a.nlink()==1 && super::same_object(&a,&b))
     }
     pub fn should_stop(&self)->bool {stopping() || !self.alive() || blocked(&self.paths) || paused(&self.paths)}
-    pub fn register(&self)->io::Result<()>{handlers()}
+    pub fn register(&self)->io::Result<()>{
+        // exec via /proc/self/exe can reset task comm to "exe". argv[0]
+        // alone is not comm. Set the worker's canonical name only after
+        // flock; current_owner still requires the PID and executable inode.
+        // SAFETY: PR_SET_NAME copies this static, short NUL-terminated string.
+        if unsafe {libc::prctl(libc::PR_SET_NAME,c"socfreqd".as_ptr(),0,0,0)} != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        handlers()
+    }
     pub fn heartbeat(&mut self,now:i64)->io::Result<()> {
         if self.last_beat.is_none_or(|n|now<n || now-n>=60_000) {
             write_atomic(&self.paths.runtime,"heartbeat",format!("{}\n",now/1000).as_bytes())?;
