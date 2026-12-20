@@ -106,3 +106,6 @@ summary=dict(checked=n,cmd_replay=r['total'],fallback_count=r['fallback']['cases
 print(summary);(p/'whole-summary.json').write_text(json.dumps(summary,indent=2))
 if not summary['deliverable']:print('::warning::Whole-app delivery blocked; see out/r4/wired-check.json and lift.json. No production cutover.')
 PY
+# This is a supplementary state-machine check, not a closure of the official
+# registry or proof that production sf-sensors implements every legacy API.
+CC=/usr/bin/cc bash r4/oracle/adapt/check.sh

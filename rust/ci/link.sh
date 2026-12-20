@@ -67,4 +67,4 @@ export PATH="$ndkbin:$PATH"
 pwsh -File tools/check_loadable.ps1 candidate/socfreqd static | tee out/loader.txt
 sha256sum candidate/socfreqd | tee out/arm64.sha256
 if test -f rust/ci/arm.sh; then bash rust/ci/arm.sh; fi
-bash rust/ci/r4-review.sh
+bash r4/oracle/isolated.sh
