@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""Seal only a Preview 2. Run at the checkout root; the private signing key is not needed."""
+"""Seal only a Preview 3. Run at the checkout root; the private signing key is not needed."""
 from pathlib import Path as P
 import json, sys, zlib
 sys.path[:0]=[str(P('rust/ci').resolve()),str(P('rust/signing').resolve())]

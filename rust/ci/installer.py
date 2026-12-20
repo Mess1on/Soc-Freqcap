@@ -5,7 +5,7 @@ import os, tempfile, subprocess, zipfile, shutil, hashlib
 from bundle import digest, elf
 import sys, json
 
-# This fixture is only for the explicitly identified Preview 2 build.
+# This fixture is only for the explicitly identified Preview 3 build.
 assert sys.argv[1:] == ['--preview']
 assert os.environ.get('GITHUB_ACTIONS') == 'true' and os.geteuid() != 0 and __debug__
 lab = Path('out/r4/flash')
@@ -45,8 +45,8 @@ with tempfile.TemporaryDirectory() as tmp:
             z.extractall(mod)
         # Only the disposable copy is rewritten. No device or production path is run.
         assert (mod/'socfreqd').read_bytes()==tested
-        assert 'versionCode=2601221' in (mod/'module.prop').read_text().splitlines()
-        assert 'socfreqd 2.6 R4 Preview 2' in (mod/'customize.sh').read_text()
+        assert 'versionCode=2601222' in (mod/'module.prop').read_text().splitlines()
+        assert 'socfreqd 2.6 R4 Preview 3' in (mod/'customize.sh').read_text()
         (mod/'socfreqd').rename(mod/'arm.elf');(mod/'arm.elf').chmod(0o755)
         assert (mod/'arm.elf').read_bytes() == tested
         (mod/'socfreqd').write_text('#!/bin/sh\n[ "$1" = version ] || exit 80\nexec qemu-aarch64 "${0%/*}/arm.elf" version\n')

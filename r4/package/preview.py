@@ -8,9 +8,9 @@ import json, os, subprocess, sys
 sys.path.insert(0,str(P('rust/ci').resolve()))
 from bundle import check, elf, archive, digest, source_items
 
-VERSION='socfreqd 2.6 R4 Preview 2'
-NAME='V2.6 R4 Preview 2'
-CODE='2601221'
+VERSION='socfreqd 2.6 R4 Preview 3'
+NAME='V2.6 R4 Preview 3'
+CODE='2601222'
 DESC='Rust 守护测试版：CPU/GPU 超限下压，Min、WALT 由系统管理；AI 调节对齐 Kin，已移除独立帧探针。'
 
 def update(data,before,after):
@@ -27,10 +27,10 @@ def preview_prop(b):
 def preview_installer(b):
     s=update(b.decode(),'socfreqd 2.6 R3 Down Only',VERSION)
     s=update(s,'# Validate the payload before touching configuration or installing the APK.', '''# R4: no production cutover. Verify the exact version before any data migration.
-ui_print '  V2.6 R4 Preview 2 / 2601221 · Rust 守护测试版，仅供测试。'
+ui_print '  V2.6 R4 Preview 3 / 2601222 · Rust 守护测试版，仅供测试。'
 ui_print '  整应用迁移验收尚未完成；安装后请重启，请勿热替换。'
-grep -Fqx 'versionCode=2601221' "$MODPATH/module.prop" &&
-  grep -Fqx 'version=V2.6 R4 Preview 2' "$MODPATH/module.prop" &&
+grep -Fqx 'versionCode=2601222' "$MODPATH/module.prop" &&
+  grep -Fqx 'version=V2.6 R4 Preview 3' "$MODPATH/module.prop" &&
   grep -Fqx 'id=soc_freqcap' "$MODPATH/module.prop" || abort '预览版模块标识不匹配'
 for _legacy in gpu_mtk.saved threads.saved ktune.saved gpu_boost.saved msm.owned.saved soc-walt.saved msm.last uclamp.saved cpuset.saved bigoffline.saved govs.saved nodes.saved; do
   for _old_dir in /data/adb/soc_freqcap/run /dev/soc_freqcap; do

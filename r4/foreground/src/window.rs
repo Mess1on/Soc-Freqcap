@@ -60,6 +60,7 @@ struct Windows {
     full: Option<String>,
     floats: Vec<String>,
     unknown_float: bool,
+    conflict: bool,
     shade: bool,
 }
 
@@ -79,7 +80,9 @@ impl Windows {
             if floating {
                 if self.floats.len() < 8 { self.floats.push(name.to_owned()); }
                 else { self.unknown_float = true; }
-            } else if self.full.is_none() {
+            } else if let Some(first) = &self.full {
+                self.conflict |= first != name;
+            } else {
                 self.full = Some(name.into());
             }
             return;
@@ -98,7 +101,12 @@ impl Windows {
         } else {
             return;
         };
-        if slot.is_none() { *slot = component(s).map(str::to_owned); }
+        let candidate = component(s);
+        if let Some(first) = slot.as_deref() {
+            self.conflict |= candidate != Some(first);
+        } else {
+            *slot = candidate.map(str::to_owned);
+        }
     }
 
     fn floating(&self, p: &str) -> bool {
@@ -109,8 +117,44 @@ impl Windows {
         self.shade || self.focus.as_deref().is_some_and(|p| auxiliary(p) || self.floating(p))
     }
 
+    // Scene is an auxiliary process in the cpuset. Only a complete WM snapshot
+    // can prove that it owns a fullscreen task rather than a monitor overlay.
+    fn monitor_window(&self, game: &impl Fn(&str) -> bool) -> Option<Pick> {
+        const SCENE: &str = "com.omarea.vtools";
+        let app = self.app.as_deref();
+        let top = self.top.as_deref();
+        let full = self.full.as_deref();
+        let scene = Some(SCENE);
+        if let Some(p) = full.or(top).filter(|p| !auxiliary(p) && game(p)) {
+            return Some(Pick::new(p, "visible", true));
+        }
+        // A secondary-display game previously took precedence over the monitor.
+        if app == scene && top == scene {
+            if let Some(p) = self.other.as_deref().filter(|p| !auxiliary(p) && game(p)) {
+                return Some(Pick::new(p, "visible", true));
+            }
+        }
+        if self.shade || self.unknown_float || self.conflict { return None; }
+        if full == scene && app == scene && top == scene && !self.floating(SCENE)
+            && self.resumed.as_deref().is_none_or(|p| p == SCENE)
+        {
+            return Some(Pick::new(SCENE, "window", false));
+        }
+        // Under a floating monitor, existing fullscreen evidence belongs to
+        // the app underneath. This is not direct focus for AI or game exit.
+        if let Some(p) = full.filter(|p| !auxiliary(p) && !self.floating(p)) {
+            if top == full && (app == full || self.resumed.as_deref() == full
+                || (self.floating(SCENE) && app == scene))
+            {
+                return Some(Pick::new(p, "underlay", true));
+            }
+        }
+        None
+    }
+
     fn pick(&self, game: &impl Fn(&str) -> bool) -> Option<Pick> {
         let focus = self.focus.as_deref();
+        if focus == Some("com.omarea.vtools") { return self.monitor_window(game); }
         let app = self.app.as_deref();
         let overlay = self.overlay();
         let top = self.top.as_deref().filter(|p| !auxiliary(p));
@@ -136,11 +180,6 @@ impl Windows {
             return Some(Pick::new(p, "resumed", overlay));
         }
         if let Some(p) = visible { return Some(Pick::new(p, "visible", overlay)); }
-        if focus == Some("com.omarea.vtools") && app == focus && self.top.as_deref() == focus {
-            if let Some(p) = self.other.as_deref().filter(|p| !auxiliary(p) && game(p)) {
-                return Some(Pick::new(p, "visible", true));
-            }
-        }
         None
     }
 }
@@ -176,7 +215,10 @@ impl Input {
 pub(crate) fn probe(root: &Root, game: &impl Fn(&str) -> bool) -> (Option<Pick>, bool) {
     let mut windows = Windows::default();
     if Query::Window.run(root, |line| windows.line(line)) {
-        if let Some(pick) = windows.pick(game) { return (Some(pick), windows.overlay()); }
+        if let Some(pick) = windows.pick(game) {
+            let overlay = pick.overlay;
+            return (Some(pick), overlay);
+        }
         // Do not convert a floating window into a confirmed exit via input.
         if windows.overlay() { return (None, true); }
     }
@@ -218,6 +260,33 @@ mod tests {
         let shade = format!("mCurrentFocus=Window{{u0 NotificationShade}}\nmFocusedApp=ActivityRecord{{u0 com.android.launcher/.Home}}\n{task}");
         assert_eq!(parse(&shade).unwrap().package, "com.test.game");
         assert_eq!(parse(&shade.replace("visible=true", "visible=false")).unwrap().package, "com.android.launcher");
+    }
+    #[test]
+    fn scene_requires_visible_fullscreen_agreement() {
+        let s = "Display: mDisplayId=0\nmCurrentFocus=Window{a u0 com.omarea.vtools/.Main}\nmFocusedApp=ActivityRecord{b u0 com.omarea.vtools/.Main t42}\n* Task{c #42 A=10399:com.omarea.vtools visible=true visibleRequested=true mode=fullscreen}\nmTopFullscreenOpaqueWindowState=Window{a u0 com.omarea.vtools/.Main}";
+        assert_eq!(parse(s), Some(Pick::new("com.omarea.vtools", "window", false)));
+        for bad in [
+            s.replace("visibleRequested=true", "visibleRequested=false"),
+            s.replace("visible=true", "visible=false"),
+            s.replace("mode=fullscreen", "mode=pinned"),
+            s.replace("mode=fullscreen", "mode=freeform"),
+            s.replace("mFocusedApp=", "mPriorApp="),
+            s.replace("mTopFullscreenOpaqueWindowState=", "mOldWindow="),
+            s.replace("mDisplayId=0", "mDisplayId=2"),
+            format!("{s}\nmCurrentFocus=Window{{a u0 NotificationShade}}"),
+            format!("{s}\n* Task{{d A=20:com.chat.other visible=true visibleRequested=true mode=fullscreen}}"),
+        ] {
+            assert!(parse(&bad).is_none(), "unexpected foreground: {bad}");
+        }
+        let secondary = format!("{s}\nDisplay #2:\nmCurrentFocus=Window{{u0 com.test.game/.Game}}");
+        assert_eq!(parse(&secondary), Some(Pick::new("com.test.game", "visible", true)));
+    }
+    #[test]
+    fn scene_does_not_take_focus_from_content_under_monitor() {
+        let d = "mCurrentFocus=Window{x u0 com.omarea.vtools/.Float}\nmFocusedApp=ActivityRecord{u0 com.real.chat/.Main}\n* Task{x A=42:com.omarea.vtools visible=true visibleRequested=true mode=freeform}\n* Task{y A=123:com.real.chat visible=true visibleRequested=true mode=fullscreen}\nmTopFullscreenOpaqueWindowState=Window{u0 com.real.chat/.Main}";
+        assert_eq!(parse(d), Some(Pick::new("com.real.chat", "underlay", true)));
+        assert!(parse(&d.replace("mTopFullscreenOpaqueWindowState=", "mOldTop=")).is_none());
+        assert_eq!(parse(&d.replace("com.real.chat", "com.test.game")), Some(Pick::new("com.test.game", "visible", true)));
     }
     #[test]
     fn no_input_history() {
