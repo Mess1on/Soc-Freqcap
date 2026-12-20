@@ -286,21 +286,29 @@ struct Info {
     icon: Vec<u8>,
 }
 
-fn scrub(text: &mut Vec<u8>) {
-    let mut started = false;
-    text.retain_mut(|byte| {
-        if matches!(*byte, b'\r' | b'\n' | b'\t') {
-            *byte = b' ';
-        }
-        started |= *byte > b' ';
-        started && *byte >= b' '
-    });
-    while text.last() == Some(&b' ') {
-        text.pop();
+// R3's caller owns the entire output buffer. Copy, clean and trim in
+// that order: truncation and the bytes after the first NUL are observable.
+fn scrub(out: &mut [u8], len: usize) {
+    let mut end = 0;
+    for i in 0..len {
+        let b = match out[i] {
+            b'\r' | b'\n' | b'\t' => b' ',
+            0..=31 => continue,
+            b => b,
+        };
+        out[end] = b;
+        end += 1;
     }
+    out[end] = 0;
+    while end > 0 && out[end - 1] == b' ' {
+        end -= 1;
+        out[end] = 0;
+    }
+    let first = out[..end].iter().take_while(|&&v| v == b' ').count();
+    if first > 0 { out.copy_within(first..=end, 0); }
 }
 
-fn scan(xml: &Xml<'_>, table: Option<&Table<'_>>) -> Info {
+fn scan(xml: &Xml<'_>, table: Option<&Table<'_>>, label_cap: usize) -> Info {
     let mut app = Attributes::default();
     let mut chosen = Attributes::default();
     let mut stack: Vec<Frame> = Vec::with_capacity(DEPTH);
@@ -369,21 +377,20 @@ fn scan(xml: &Xml<'_>, table: Option<&Table<'_>>) -> Info {
             .or_else(|| fallback.and_then(|v| v.resolve(table, cap)))
             .unwrap_or_default()
     };
-    let mut label = pick(chosen.label, app.label, LABEL);
+    let label = pick(chosen.label, app.label, label_cap);
     let mut icon = pick(chosen.icon, app.icon, PATH);
-    scrub(&mut label);
     if icon.iter().any(|&b| matches!(b, b'\r' | b'\n' | b'\t' | b' ')) {
         icon.clear();
     }
     Info { label, icon }
 }
 
-fn load(apk: &Archive, follow: bool) -> Option<Info> {
+fn load(apk: &Archive, follow: bool, label_cap: usize) -> Option<Info> {
     let manifest = apk.resource(b"AndroidManifest.xml")?;
     let xml = Xml::open(&manifest)?;
     let resources = apk.resource(b"resources.arsc");
     let table = resources.as_deref().and_then(Table::open);
-    let mut info = scan(&xml, table.as_ref());
+    let mut info = scan(&xml, table.as_ref(), label_cap);
     drop(manifest);
     if follow && info.icon.len() > 4 && info.icon.ends_with(b".xml") {
         let inner = apk.resource(&info.icon)
@@ -432,17 +439,44 @@ fn find_bitmap(apk: &Archive, path: &[u8]) -> Option<Vec<u8>> {
         .map(|e| e.name.to_vec())
 }
 
+/// The original API rejects a buffer under 128 bytes without touching it.
+/// A valid declared icon also counts as success when the label itself is empty.
+pub fn appinfo_label_into(path: &Path, out: &mut [u8]) -> i32 {
+    if out.len() < LABEL { return 0; }
+    out[0] = 0;
+    let Some(info) = Archive::open(path, false).ok()
+        .and_then(|apk| load(&apk, false, out.len())) else { return 0; };
+    let n = info.label.len().min(out.len() - 1);
+    out[..n].copy_from_slice(&info.label[..n]);
+    out[n] = 0;
+    scrub(out, n);
+    i32::from(out[0] != 0 || !info.icon.is_empty())
+}
+
+/// No unchecked zero-length out pointer. A valid small buffer receives a
+/// byte prefix and a terminator, matching snprintf in the bitmap selector.
+pub fn appinfo_iconpath_into(path: &Path, out: &mut [u8]) -> i32 {
+    if out.is_empty() { return 0; }
+    out[0] = 0;
+    let Some(bitmap) = Archive::open(path, false).ok()
+        .and_then(|apk| find_bitmap(&apk, &load(&apk, true, LABEL)?.icon))
+        else { return 0; };
+    let n = bitmap.len().min(out.len() - 1);
+    out[..n].copy_from_slice(&bitmap[..n]);
+    out[n] = 0;
+    i32::from(n != 0)
+}
+
 /// Returns the CLI label bytes before the newline, or empty on failure.
 pub fn appinfo_label(path: &Path) -> Vec<u8> {
-    Archive::open(path, false).ok()
-        .and_then(|apk| load(&apk, false))
-        .map(|info| info.label)
-        .unwrap_or_default()
+    let mut out = [0; LABEL];
+    appinfo_label_into(path, &mut out);
+    cstr(&out).to_vec()
 }
 
 /// Returns the declared bitmap if resolvable, not the heuristic icon fallback.
 pub fn appinfo_iconpath(path: &Path) -> Vec<u8> {
-    Archive::open(path, false).ok()
-        .and_then(|apk| find_bitmap(&apk, &load(&apk, true)?.icon))
-        .unwrap_or_default()
+    let mut out = [0; PATH];
+    appinfo_iconpath_into(path, &mut out);
+    cstr(&out).to_vec()
 }

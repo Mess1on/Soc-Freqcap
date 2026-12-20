@@ -31,15 +31,21 @@ if sys.argv[1]=='wire':
     cli('app','front-door',root,'--command',','.join(all_cmds))
     # The normal build/replay is mandatory after installing the function body;
     # `--no-check` on scaffold generation avoids running generated TODO code.
-    cli('app','wire',root,'core-load-rs',*[v for cmd in cmds for v in ('--command',cmd)],'--no-check')
+    metadata=['label','iconpath']
+    cli('app','wire',root,'core-load-rs',*[v for cmd in cmds if cmd not in metadata for v in ('--command',cmd)],'--no-check')
+    cli('app','wire',root,'app-metadata-rs',*[v for cmd in metadata for v in ('--command',cmd)],'--no-check')
     d=root/'rust/app';u=d/'src/units/core_load.rs';assert 'unimplemented!' in u.read_text()
-    for name in ('runtime','core-crate','resources','events','device','diagnostics','foreground','sensors','fas'):
+    m=d/'src/units/app_metadata.rs';assert 'unimplemented!' in m.read_text()
+    shutil.copyfile('r4/oracle/metadata/glue.rs',m)
+    for name in ('runtime','core-crate','events','device','diagnostics','foreground','sensors','fas'):
         shutil.copytree(P('r4')/name,root/'rust'/name,ignore=shutil.ignore_patterns('target','.git'))
     cargo=d/'Cargo.toml';s=cargo.read_text();assert s.count('[dependencies]')==1
     cargo.write_text(s.replace('[dependencies]','[dependencies]\nsocfreqd-runtime = {path="../runtime"}'))
     shutil.copyfile('r4/oracle/glue.rs',u)
-    subprocess.run(['rustfmt','--edition','2024',u],check=True)
+    subprocess.run(['rustfmt','--edition','2024',u,m],check=True)
     cli('app','wire',root,'core-load-rs')
+    cli('app','wire',root,'app-metadata-rs')
+    shutil.copyfile(m,out/'metadata-glue.rs')
     shutil.copyfile(d/'rust-anything.json',out/'wiring.json')
     shutil.copyfile(d/'src/units/mod.rs',out/'routes.rs')
     shutil.copyfile(d/'src/units/core_load.rs',out/'glue.rs')

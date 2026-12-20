@@ -530,3 +530,21 @@ fn corrupt_or_missing_references_revert_to_app() {
     w16(&mut zip.cd, 10, 99);
     Apk::write(&zip.finish(false)).info("", "");
 }
+
+#[test]
+fn metadata_output_capacity_and_success_contract() {
+    use sf_resources::{appinfo_iconpath_into, appinfo_label_into};
+    let mut z = Zip::default();
+    let app = element(3, &[(1, 3, 11)], &[]);
+    z.add("AndroidManifest.xml", &xml(&app, true), true);
+    z.add("res/mdpi/app.png", &[1], false);
+    let apk = Apk::write(&z.finish(false));
+    let mut out = [0xa5; 200];
+    assert_eq!(appinfo_label_into(&apk.0, &mut out[..127]), 0);
+    assert_eq!(out, [0xa5; 200]);
+    assert_eq!(appinfo_label_into(&apk.0, &mut out), 1);
+    assert_eq!(&out[..2], &[0, 0xa5]);
+    assert_eq!(appinfo_iconpath_into(&apk.0, &mut out[..1]), 0);
+    assert_eq!(appinfo_iconpath_into(&apk.0, &mut out[..4]), 1);
+    assert_eq!(&out[..5], b"res\0\xa5");
+}

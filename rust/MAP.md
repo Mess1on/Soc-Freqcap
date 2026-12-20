@@ -49,6 +49,16 @@ A claim is not a successful gate. Remaining obligations are recorded per verifie
 - b41d/resources: `r4/oracle/resources/` covers the five `SF_TEST`-only
   resource functions separately. These are not production CLI cases.
 
+## R4 / original appinfo API
+
+- b41d/metadata: `src/appinfo.c` remains frozen. Compare `appinfo_label` and
+  `appinfo_iconpath` through their real typed C signatures, with a controlled
+  set of input paths, a real output buffer, and both successful and missing
+  resources. Compare the return and the entire resulting buffer, not just
+  the printable string. Production and the Rust bridge share `sf-resources`.
+- No automatic conclusion for stdin loops, test-only wrappers or the six
+  human-reviewed completeness families. Keep the CLI and SF_TEST suites.
+
 ## Open
 
 Android state capture & recovery (`sched_string_journal.h`, `cap_journal.h`, `msm_owned.h`, `cpu_snapshot.h`), scheduler and timers (`thread_alloc.h`, `thread_owner.h`, `thread_plan.h`, `screen_events.h`), Android I/O and sampling (`gpu_boost.h`, `scan_camera.h`, `sleep_cap.h`, `ktune_plan.h`, `ktune_runtime.h`, `fas_window.h`, `fas_probe.h`, `fas_runtime.h`), configuration and learning, foreground and lifecycle in `socfreqd.c`, APK resources (`icon.c`, `appinfo.c`), remaining energy, profile and AI functions (`daily_energy.h`, `kin_profile.h`, `ai_app_caps.h`). See the CI analysis, replay logs and native tests for actual coverage. A green unit does not certify the daemon. No claim of pure Rust until the reference fallback is removed, obligations are closed, and lift and device checks pass.

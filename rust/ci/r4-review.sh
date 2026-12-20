@@ -27,6 +27,7 @@ $ra app lift --help >"$out/lift-help.txt"
 $ra rules "$root" >"$out/rules.txt"
 $ra analyze "$root" --lang c --whole-app --json >"$out/plan.json"
 cat r4/appcases.jsonl >>"$out/inputs.jsonl"
+python3 -B r4/oracle/metadata/fixtures.py
 # The only varying values here are elapsed seconds and process accounting.
 # Check actual times separately in cli_diff.py; do not normalize goals or event counts.
 $ra app record "$root" --name socfreqd --inputs "$out/inputs.jsonl" --no-traps --timeout 8 \
@@ -82,6 +83,7 @@ $ra diff "$unit" | tee "$out/diff-load.txt"
 $ra bench "$unit" | tee "$out/bench-load.txt"
 $ra gate "$unit" --json | tee "$out/gate-load.json"
 bash r4/oracle/thermal.sh
+bash r4/oracle/metadata/check.sh
 python3 r4/oracle/wire.py wire | tee "$out/front.txt"
 $ra app replay "$root" --build "$PWD/r4/runtime/target/release/socfreqd-runtime" | tee "$out/all-host.txt"
 $ra app replay "$root" --build "qemu-aarch64 $out/socfreqd-preview" | tee "$out/all-arm.txt"
@@ -101,7 +103,9 @@ evidence=json.loads((p/'wired-obligations.json').read_text())
 assert not d['waived'] and not d['attested']
 assert all(item['state']!='declared' for item in evidence['entries'])
 assert all(item['declared']==0 for item in evidence['families'])
-assert r['passed']==r['total']==evidence['sources']['cli_cases'] and r['total']>=28 and r['skipped']==0
+assert r['passed']==r['total']==evidence['sources']['cli_cases'] and r['total']>=54 and r['skipped']==0
+for key,n in [('appinfo_label',390),('appinfo_iconpath',468)]:
+    assert any(item['id']=='export:src/appinfo.c#'+key and item['state']=='matched' and item['rule']=='unit-fn' and item['case_count']==n for item in evidence['entries'])
 assert any(item['id']=='export:src/adapt.c#thermal_type_ok' and item['state']=='matched' and item['rule']=='unit-fn' and item['case_count']>=500 for item in evidence['entries'])
 assert r['fallback']['cases']==0 and r['fallback']['total']==r['total']
 n={k:len(v) for k,v in d['blocking'].items()};clear=not any(n.values())
