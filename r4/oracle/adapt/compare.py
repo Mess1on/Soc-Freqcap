@@ -64,6 +64,17 @@ def main() -> int:
     malformed = [i + 1 for i, row in enumerate(c) if len(row.split("|")) < 4]
     rust_malformed = [i + 1 for i, row in enumerate(rust) if len(row.split("|")) < 4]
     mismatches: list[str] = []
+    keys = []
+    for row in cases:
+        parts = row.split('|')
+        if len(parts)<3 or parts[2] not in source_exports:
+            raise ValueError('invalid or undeclared API in case')
+        keys.append(parts[1:3])
+    if len(set(k[0] for k in keys)) != len(keys) or not keys:
+        raise ValueError('empty or repeated sample id')
+    for name, rows in [('C', c), ('Rust', rust)]:
+        if [line.split('|', 2)[:2] for line in rows] != keys:
+            mismatches.append(name + ' sample ID, order or API differs from the input')
     if len(c) != len(rust):
         mismatches.append(f"line-count: C={len(c)} Rust={len(rust)}")
     if len(c) != len(cases):

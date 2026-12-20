@@ -81,7 +81,8 @@ static void fixture(const char *r,long total,int avg,int t0,int t1,const char *s
   snprintf(p,sizeof p,"%s/thermal/thermal_zone3/temp",r); put(p,"4091\n");
 }
 static void emit_state(const char *id,const char *api,int ret,const struct adapt *a) {
-  const int *v=(const int *)a; printf("%s|%s|%d|",id,api,ret);
+  int v[21]; _Static_assert(sizeof(v)==sizeof(*a),"state layout");
+  memcpy(v,a,sizeof v); printf("%s|%s|%d|",id,api,ret);
   for(int i=0;i<21;i++) printf("%s%d",i?",":"",v[i]); putchar('\n');
 }
 static void emit_num(const char *id,const char *api,int ret,int v) { printf("%s|%s|%d|%d\n",id,api,ret,v); }

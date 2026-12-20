@@ -133,17 +133,17 @@ impl Sensors {
     }
     fn hottest(&mut self)->i32 {
         // The generated fixture has four zones; mirror the C cache/type filter.
-        self.scanned=true; let mut best=0; let mut failed=false;
+        self.scanned=true; let mut best=0;
         for id in 0..4 {
             let typ=self.read(&format!("thermal/thermal_zone{id}/type"));
             let Some(typ)=typ else {continue};
-            if !thermal_type_ok(typ.trim_end()) {continue;}
-            let Some(raw)=self.read(&format!("thermal/thermal_zone{id}/temp")) else {failed=true;continue};
+            if thermal_type_ok(typ.trim_end()) == 0 {continue;}
+            let Some(raw)=self.read(&format!("thermal/thermal_zone{id}/temp")) else {continue};
             let t=num(raw.trim()); if t<=0 || t>200000 {continue;} if t>best{best=t;}
         }
-        let _ = failed; best
+        best
     }
-    fn sensor_tick(&mut self,c:&Cfg,now:i32,interval:i32)->(i32,i32) {
+    fn sensor_tick(&mut self,now:i32,interval:i32)->(i32,i32) {
         if self.th_at<0 || i64::from(now)<self.th_at || i64::from(now)-self.th_at>=i64::from(interval) { self.th_at=i64::from(now); (self.hottest(),1) } else {(0,0)}
     }
 }
@@ -194,7 +194,7 @@ fn main() {
                 // The fixture is described by the row; the model reads the same paths.
                 let root=std::env::var("ADAPT_FIXTURE_ROOT").expect("explicit test directory required");
                 write_fixture(&root,total,avg,t0,t1,status,cap,missing,mode); sensors.root=PathBuf::from(root);
-                let stall=sensors.psi(&c,now,&mut g); let (temp,read)=sensors.sensor_tick(&c,now,interval); if read!=0{g.set(9,temp);}
+                let stall=sensors.psi(&c,now,&mut g); let (temp,read)=sensors.sensor_tick(now,interval); if read!=0{g.set(9,temp);}
                 g.set(0,now); let charging=if fixture_status(status){1}else{0}; g.set(10,charging); g.set(16,cap);
                 let old_delta=g.get(15); let old_chg=g.get(13); let old_pct=g.get(14);
                 if advance==0 {g.set(1,stall.max(0));g.set(11,0);g.set(12,0);g.set(18,0);g.set(19,0);g.set(20,0);g.set(15,0);g.set(13,0);g.set(14,0);g.set(17,0);}
