@@ -2318,6 +2318,50 @@ cmd_stop() {
   printf 'OK paused\n'
 }
 cmd_restart() { cmd_start; }
+
+# Only the active module can request an upgrade handoff. A soft reboot may
+# leave the old process alive with a fresh heartbeat and an unlinked ELF.
+# Never signal by name, clear someone else's pause, or replace a busy lock.
+cmd_reconcile_owner() {
+  local old disk proc prev current after stamp
+  [ "$#" -eq 1 ] && [ "$_API_LOCK_HELD" = 1 ] || die BAD_ARGS
+  old=$1
+  case "$old" in ''|0*|1|*[!0-9]*) die BAD_ARGS ;; esac
+  [ "$ROOT" = /data/adb/modules/soc_freqcap ] && [ "$DATA" = /data/adb/soc_freqcap ] &&
+    [ -z "$AI_ROOT" ] && [ -f "$CONF" ] && [ ! -L "$DATA" ] && [ ! -L "$BIN" ] || die MODDIR 8
+  require_startable
+  [ ! -e "$PAUSE" ] && [ ! -L "$PAUSE" ] || die PAUSED 8
+  proc=/proc/$old/exe
+  [ "$(cat "$DATA/socfreqd.lock" 2>/dev/null)" = "$old" ] &&
+    [ "$(cat "/proc/$old/comm" 2>/dev/null)" = socfreqd ] || die OWNER_CHANGED 8
+  disk=$(stat -Lc '%d:%i' "$BIN") || die NO_BIN 3
+  prev=$(stat -Lc '%d:%i' "$proc") || die OWNER_CHANGED 8
+  [ -n "$prev" ] && [ -n "$disk" ] || die OWNER_CHANGED 8
+  if [ "$prev" = "$disk" ]; then printf 'OK current\n'; return 0; fi
+  [ "$(readlink "$proc")" = "$BIN (deleted)" ] &&
+    [ "$(pidof socfreqd)" = "$old" ] && ! pidof powerd >/dev/null 2>&1 &&
+    grep -Fxq "pid=$old" /dev/soc_freqcap/status &&
+    grep -q '^ver=2[.]6 R4 ' /dev/soc_freqcap/status && daemon_is 0 || die OWNER_CHANGED 8
+  stamp=$("$BIN" version) || die NO_BIN 3
+  case "$stamp" in 'socfreqd 2.6 R4 '*) ;; *) die NO_BIN 3 ;; esac
+  [ "$(stat -Lc '%d:%i' "$BIN")" = "$disk" ] &&
+    [ "$(stat -Lc '%d:%i' "$proc")" = "$prev" ] &&
+    [ "$(cat "$DATA/socfreqd.lock")" = "$old" ] || die OWNER_CHANGED 8
+  require_startable
+  [ ! -e "$PAUSE" ] && [ ! -L "$PAUSE" ] || die PAUSED 8
+  # restart uses the cooperative pause + flock path for another inode.
+  # A failed handoff stays paused for inspection; never force a second writer.
+  start_daemon || die START 7
+  current=$(cat "$DATA/socfreqd.lock") || die OWNER_CHANGED 8
+  case "$current" in ''|0*|1|*[!0-9]*) die OWNER_CHANGED 8 ;; esac
+  after=$(stat -Lc '%d:%i' "/proc/$current/exe") || die OWNER_CHANGED 8
+  [ "$old" != "$current" ] && [ "$after" = "$disk" ] &&
+    [ "$(stat -Lc '%d:%i' "$BIN")" = "$disk" ] &&
+    [ "$(pidof socfreqd)" = "$current" ] && [ ! -e "$PAUSE" ] &&
+    grep -Fxq "pid=$current" /dev/soc_freqcap/status &&
+    grep -Fxq "ver=${stamp#socfreqd }" /dev/soc_freqcap/status && daemon_is 1 || die OWNER_CHANGED 8
+  printf 'OK owner %s -> %s\n' "$old" "$current"
+}
 cmd_pause() { cmd_stop; }
 cmd_resume() {
   require_startable
@@ -2977,7 +3021,7 @@ esac
 case "${1:-}" in
   conf_sync|conf_set|conf_set_many|conf_import_many|ai_apply|ai_app_apply|ai_cap_apply|kin_apply|preset_apply|games_add|games_del|fas_game|\
   modes_set|modes_del|cat_set|cat_set_many|cat_move|app_scene_set|reset_all|pkg|ovr_clear|ds_set|\
-  ds_white_add|ds_white_del|ds_seed_builtin|start|stop|restart|pause|resume|safemode_off)
+  ds_white_add|ds_white_del|ds_seed_builtin|start|stop|restart|pause|resume|safemode_off|reconcile_owner)
     api_write_lock ;;
 esac
 
@@ -3048,6 +3092,7 @@ case "${1:-}" in
   ds_white_del) cmd_ds_white_del "${2:-}" ;;
   start)      cmd_start ;;
   stop)       cmd_stop ;;
+  reconcile_owner) cmd_reconcile_owner "${2:-}" ;;
   restart)    cmd_restart ;;
   pause)      cmd_pause ;;
   resume)     cmd_resume ;;

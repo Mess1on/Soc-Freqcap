@@ -52,6 +52,7 @@ fi
 # 同一个 boot 里管理器重跑 service.sh（热安装/重启用户空间）不算重启，
 # 不会因为后台清理任务被杀而误累计；两次正常重启间隔超过 2 分钟也重置。
 BOOT_GUARD="$DATA/boot_guard"
+_same_boot=0
 _bid=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
 _now=$(date +%s 2>/dev/null)
 if [ -n "$_bid" ] && [ -n "$_now" ]; then
@@ -112,6 +113,28 @@ alive() {
   [ -d "/proc/$PID" ] || return 1
   # pid 可能已被系统回收给别的进程，再确认一下进程名
   [ -r "/proc/$PID/comm" ] && grep -q socfreqd "/proc/$PID/comm" 2>/dev/null
+}
+
+# KernelSU hot-install can replace the inode while the old worker keeps its
+# flock and a healthy heartbeat. Treat that as a stale owner, not as alive.
+# Handoff is cooperative and verified by api.sh; no kill-by-name fallback.
+reconcile_stale_owner() {
+  [ -x "$DAEMON" ] || return 0
+  [ -f "$LOCK" ] || return 0
+  _p=$(cat "$LOCK" 2>/dev/null)
+  case "$_p" in ''|*[!0-9]*) return 0 ;; esac
+  [ -d "/proc/$_p" ] || return 0
+  [ "$(cat "/proc/$_p/comm" 2>/dev/null)" = socfreqd ] || return 0
+  _disk=$(stat -Lc '%d:%i' "$DAEMON" 2>/dev/null) || return 0
+  _proc=$(stat -Lc '%d:%i' "/proc/$_p/exe" 2>/dev/null) || _proc=
+  _link=$(readlink "/proc/$_p/exe" 2>/dev/null)
+  [ "$_link" = "$DAEMON" ] && [ "$_proc" = "$_disk" ] && return 0
+  [ "$_link" = "$DAEMON (deleted)" ] || [ "$_proc" != "$_disk" ] || return 0
+  echo "stale executable owner $_p; requesting verified handoff"
+  "$MODDIR/api.sh" reconcile_owner "$_p" || {
+    echo "stale owner handoff failed; leaving the existing owner intact"
+    return 1
+  }
 }
 
 # 心跳过期：没有文件 / 读不到 mtime / 超过 90 秒。
@@ -268,6 +291,7 @@ ds_start() {
   # socfreqd 用 flock 保证单实例，但 flock 只在同一把锁文件上有效。
   # 深度睡眠守护独立成进程，没有心跳文件，只按 pid/cmdline 看护。
   ds_start
+  reconcile_stale_owner || exit 0
   while true; do
     # 入口那次 remove 判断只挡"已经标记卸载后又被调起"这一种情况。
     # 真正会漏的是另一种：开机时正常装好了，用户在跑着的时候去卸载，
