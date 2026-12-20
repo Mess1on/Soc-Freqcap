@@ -16,7 +16,8 @@ struct Ring {
 fn fields(s: &str, header: bool) -> Option<i64> {
     let mut columns = s.split([' ', '\t', '\r']).filter(|v| !v.is_empty());
     let mut selected = 0;
-    for i in 0..if header { 1 } else { 3 } {
+    let width = if header { 1 } else { 3 };
+    for i in 0..width {
         let field = columns.next()?;
         if !field.bytes().all(|b| b.is_ascii_digit()) { return None; }
         let value = field.parse::<i64>().ok()?;
@@ -259,5 +260,76 @@ impl Frames {
             self.epoch = Epoch::default();
         } else if self.epoch.span > 30_000 * MS { return Err("sequence"); }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strict_present_times_and_anchor() {
+        let mut r = Ring::default();
+        let now = 2000 * MS;
+        let seed = "8333333\n0 0 0\n0 1950000000 2\n1 1966666667 2\n";
+        assert_eq!(r.decode(seed, now), Ok(vec![]));
+        for raw in [
+            "8333333\n0 1966666667 2\n0 0 0\n0 1990000000 2",
+            "8333333\n0 1966666667 2\n0 1969666667 2",
+            "8333333\n0 1966666667 2\n0 1900000000 2",
+            "16666667\n0 1966666667 0",
+            "8333333\n0 2000000001 2",
+            "8333333\n0 9999999999999999999999999 0",
+            "8333333\n0 +1966666667 0",
+            "8333333\n1 1966666667 0 1",
+            "8333333\n0 1966666667",
+            "8333333\n1 1990000000 2",
+        ] {
+            assert_eq!(r.decode(raw, now), Err("sequence"), "{raw}");
+            assert_eq!(r.anchor, 1_966_666_667);
+        }
+        let oversized = format!("8333333\n{}", "1 1966666667 2\n".repeat(129));
+        assert_eq!(r.decode(&oversized, now), Err("sequence"));
+        for raw in [seed, "8333333\n0 1000000000 2", "8333333\n0 9223372036854775807 2"] {
+            assert_eq!(r.decode(raw, now), Err("no_frames"));
+        }
+        let next = "8333333\r\n0 1966666667 0\n0 1966666667 2\n0\t1983333334 2\n0 2000000000 0\n";
+        assert_eq!(r.decode(next, now), Ok(vec![16_666_667, 16_666_666]));
+        assert_eq!(r.anchor, now);
+    }
+
+    #[test]
+    fn fractional_votes_require_time_and_phase() {
+        let period = 8_333_333;
+        let mut c = Cadence::default();
+        let mut batch = [period; 36];
+        batch[24..].fill(2 * period);
+        assert!(c.learn(&batch, period));
+        assert_eq!(c.votes, 0);
+        for triple in batch.chunks_exact_mut(3) {
+            triple.copy_from_slice(&[period, period, period * 2]);
+        }
+        for _ in 0..6 { assert!(c.learn(&batch, period)); }
+        assert_eq!(c.fps, 0);
+        assert!(c.learn(&batch, period));
+        assert_eq!(c.fps, 90);
+        let e = Epoch { span: batch.iter().sum(), dt: batch.to_vec() };
+        let stats = e.measure(c.fps, period);
+        assert_eq!((stats.jank, stats.lost), (0, 0));
+        assert!(c.learn(&[period; 48], period));
+        assert!(!c.learn(&[period; 48], period));
+    }
+
+    #[test]
+    fn slow_tail_includes_every_spike() {
+        let mut dt = vec![10 * MS; 101];
+        dt[3] = 50 * MS;
+        let mut epoch = Epoch { span: dt.iter().sum(), dt };
+        let s = epoch.measure(100, 10 * MS);
+        assert_eq!((s.count, s.jank, s.lost), (101, 1, 4));
+        assert_eq!(format!("{:.2} {:.2}", s.avg, s.low), "96.19 33.33");
+        epoch.dt.truncate(99);
+        epoch.span = epoch.dt.iter().sum();
+        assert_eq!(epoch.measure(0, 10 * MS).low, 0.0);
     }
 }

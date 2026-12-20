@@ -54,14 +54,16 @@ impl Source {
         // Do not canonicalize a mirror into the live backend. Even // and /.
         // are not valid selections of Android.
         let live = root.as_os_str() == "/";
-        if live {
-            if !cfg!(all(target_os = "android", not(test))) { return None; }
-        } else if root == Path::new("/") || root.canonicalize().ok()? != root {
-            return None;
-        }
-        let dir = OpenOptions::new().read(true)
+        if (live && !cfg!(all(target_os = "android", not(test))))
+            || (!live && root == Path::new("/")) { return None; }
+        let mut dir = OpenOptions::new().read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_NONBLOCK)
-            .open(root).ok()?;
+            .open("/").ok()?;
+        for component in root.components() {
+            if let Component::Normal(name) = component {
+                dir = open(&dir, name.to_str()?, true).ok()?;
+            }
+        }
         Some(Self {
             dir, live,
             #[cfg(all(target_os = "android", not(test)))]
@@ -82,7 +84,9 @@ impl Source {
     fn bytes(&self, path: &str, max: usize, private: bool) -> io::Result<(Vec<u8>, Stamp)> {
         let mut file = self.file(path)?;
         let meta = file.metadata()?;
-        if !meta.is_file() || meta.len() > max as u64 { return Err(invalid()); }
+        // procfs/cgroupfs may advertise zero or one page regardless of the
+        // amount of text. Bound the actual read unconditionally below.
+        if !meta.is_file() || (private && meta.len() > max as u64) { return Err(invalid()); }
         if private {
             // SAFETY: geteuid has no arguments or memory effects.
             let uid = unsafe { libc::geteuid() };
@@ -90,7 +94,7 @@ impl Source {
                 return Err(invalid());
             }
         }
-        let mut buf = Vec::with_capacity(meta.len() as usize);
+        let mut buf = Vec::with_capacity(meta.len().min(max as u64) as usize);
         (&mut file).take(max as u64 + 1).read_to_end(&mut buf)?;
         if buf.len() > max || stamp(&file.metadata()?) != stamp(&meta)
             || (private && meta.len() != buf.len() as u64) { return Err(invalid()); }
@@ -140,6 +144,7 @@ impl Source {
     pub fn identity(&self, pkg: &str) -> Option<Option<(Owner, u64)>> {
         let mut group = self.optional("dev/cpuset/top-app/cgroup.procs", 2046, false).ok()?;
         if group.is_none() {
+            if self.live { self.file("sys/fs/cgroup/top-app/cpuset.cpus.effective").ok()?; }
             group = self.optional("sys/fs/cgroup/top-app/cgroup.procs", 2046, false).ok()?;
         }
         let Some((ids, _)) = group else { return (!self.live).then_some(None) };

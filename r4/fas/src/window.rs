@@ -60,9 +60,10 @@ fn hex(s: &str) -> bool {
 
 fn class<'a>(name: &'a str, pkg: &str) -> Option<&'a str> {
     let cls = name.strip_prefix(pkg)?.strip_prefix('/')?;
+    let prefix = if cls.starts_with('.') { pkg.len() } else { 0 };
     if cls.is_empty() || cls.ends_with('.') || cls.contains("..")
         || !cls.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.$".contains(&b))
-        || cls.len() + if cls.starts_with('.') { pkg.len() } else { 0 } >= 512
+        || cls.len() + prefix >= 512
     {
         return None;
     }
@@ -315,4 +316,42 @@ pub(crate) fn layer<'a>(list: &'a str, f: &Focus) -> Option<&'a str> {
         blast.map(|(_, s)| s).or(container)?
     };
     (name.len() < 1024 && !name.bytes().any(|c| c.is_ascii_control())).then_some(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TREE: &str = "RequestedLayerState{cc SurfaceView[dev.arc/.Draw]#41 parentId=31 relativeParentId=21 z=-2}
+RequestedLayerState{VRI-dev.arc/.Draw#21 parentId=11}
+RequestedLayerState{Bounds for - dev.arc/.Draw#31 parentId=21}
+RequestedLayerState{a3 dev.arc/dev.arc.Draw#11 parentId=9}
+RequestedLayerState{ActivityRecord{b2 u0 dev.arc/.Draw t71}#9 parentId=3}
+";
+    const LEAF: &str = "RequestedLayerState{cc SurfaceView[dev.arc/dev.arc.Draw](BLAST)#44 parentId=41}";
+
+    #[test]
+    fn exact_surface_and_parent_chain() {
+        let f = Focus {
+            pkg: "dev.arc".into(), class: "dev.arc.Draw".into(), window: "a3".into(),
+            activity: "b2".into(), task: "71".into(), fullscreen: true,
+        };
+        assert_eq!(layer("SurfaceView - dev.arc/.Draw#0\r\n", &f), Some("SurfaceView - dev.arc/.Draw#0"));
+        let pair = "SurfaceView[dev.arc/.Draw]#5\nSurfaceView[dev.arc/dev.arc.Draw](BLAST)#6";
+        assert_eq!(layer(pair, &f), Some("SurfaceView[dev.arc/dev.arc.Draw](BLAST)#6"));
+        let list = format!("{TREE}{LEAF}");
+        assert_eq!(layer(&list, &f), Some(LEAF));
+        assert_eq!(layer(LEAF, &f), None);
+        for bad in [
+            list.replace("relativeParentId=21", "relativeParentId=20"),
+            list.replace("parentId=9", "parentId=11"),
+            list.replace("t71", "t72"),
+            list.replace("#44", "#044"),
+            format!("{list}\nRequestedLayerState{{x#21 parentId=11}}"),
+            pair.replace("#6", "#999999999999"),
+            pair.replace("(BLAST)", ""),
+            pair.replace("#6", "#6;echo"),
+            "SurfaceView[dev.arc.plus/.Draw]#1\nSurfaceView[dev.arc/.Drawing]#2\n--SurfaceView[dev.arc/.Draw]".into(),
+        ] { assert_eq!(layer(&bad, &f), None, "{bad}"); }
+    }
 }
