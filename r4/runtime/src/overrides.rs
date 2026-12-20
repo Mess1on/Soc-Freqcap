@@ -7,7 +7,7 @@
 //! hardware-aware input for that arbitration.
 
 use crate::config::Config;
-use sf_device::{GpuSnapshot, Policy};
+use sf_device::{Engine, GpuSnapshot, Policy};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Read};
@@ -42,7 +42,7 @@ impl Overrides {
     pub fn load(
         p: &crate::Paths,
         c: &crate::config::Config,
-        engine: &sf_device::Engine,
+        engine: &Engine,
     ) -> io::Result<Self> {
         let caps = selected_caps_file(c)
             .map(|name| read_caps(&p.data.join(name)))
