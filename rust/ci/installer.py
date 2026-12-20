@@ -2,7 +2,28 @@
 """Run the actual installer with isolated data, fake PM, and the Android ELF under qemu."""
 from pathlib import Path
 import os, tempfile, subprocess, zipfile, shutil, hashlib
-from bundle import digest
+from bundle import digest, elf
+import sys, json
+
+# The R4 variant lives only in a disposable installation, never in the
+# release payload. Test the exact ELF passed to the independent loader gate.
+assert sys.argv[1:] in ([], ['--r4'])
+r4 = bool(sys.argv[1:])
+assert os.environ.get('GITHUB_ACTIONS') == 'true' and os.geteuid() != 0
+lab = Path('out/r4')
+def verified(path, want):
+    b = path.read_bytes()
+    assert digest(b) == want, path
+    elf(b)
+    return b
+if r4:
+    tested = verified(lab/'socfreqd-preview', (lab/'preview.sha256').read_text().split()[0])
+    assert b'sched_high_perf_cluster_freq_cap' not in tested
+    assert all(key in tested for key in (b'cpu_downonly=1',b'min_control=system',b'cpu_frequency_limits',b'cap_events=',b'soc-walt.saved'))
+    assert tested != Path('candidate/socfreqd').read_bytes()
+    print('Rust-only daemon in disposable installer; sha256='+digest(tested))
+else:
+    tested = verified(Path('candidate/socfreqd'), json.loads(Path('out/payload.json').read_text())['socfreqd'])
 
 with tempfile.TemporaryDirectory() as tmp:
     root=Path(tmp); data=root/'data/adb/soc_freqcap'; mod=root/'data/adb/modules_update/soc_freqcap'
@@ -25,7 +46,10 @@ with tempfile.TemporaryDirectory() as tmp:
         if mod.exists():shutil.rmtree(mod)
         with zipfile.ZipFile('candidate/payload.bin') as z:z.extractall(mod)
         # Only the disposable copy is rewritten. No device or production path is run.
+        assert (mod/'socfreqd').read_bytes() == Path('candidate/socfreqd').read_bytes()
+        if r4: (mod/'socfreqd').write_bytes(tested)
         (mod/'socfreqd').rename(mod/'arm.elf');(mod/'arm.elf').chmod(0o755)
+        assert (mod/'arm.elf').read_bytes() == tested
         (mod/'socfreqd').write_text('#!/bin/sh\n[ "$1" = version ] || exit 80\nexec qemu-aarch64 "${0%/*}/arm.elf" version\n')
         for name in ['customize.sh','scripts/install_app.sh']:
             p=mod/name;s=p.read_text().replace('/data/',tmp+'/data/').replace('/sys/devices/',tmp+'/sys/devices/');p.write_text(s)
@@ -36,7 +60,9 @@ with tempfile.TemporaryDirectory() as tmp:
         init='''ui_print(){ echo "$@"; }; abort(){ echo "ABORT $*";exit 9; }; set_perm_recursive(){ :; }; set_perm(){ chmod "$4" "$1"; }; . "$MODPATH/customize.sh"'''
         cmd=init if entry=='customize' else 'sh "$MODPATH/scripts/install_app.sh" "$MODPATH"'
         proc=subprocess.run(['bash','-c',cmd],cwd=root,env=env,capture_output=True,text=True,timeout=30)
-        assert proc.returncode==rc,(entry,proc.returncode,proc.stdout[-600:],proc.stderr[-300:]);return proc.stdout
+        assert proc.returncode==rc,(entry,proc.returncode,proc.stdout[-600:],proc.stderr[-300:])
+        assert (mod/'arm.elf').read_bytes()==tested, 'ELF identity changed in installer'
+        return proc.stdout
     prepare();(mod/'soc_freqcap.apk').write_bytes(apk+b'bad');run(1,rc=9);assert not data.exists()
     prepare();other=root/'data/adb/modules/powerd_freqcap';other.mkdir(parents=True);run(1,rc=9);assert not data.exists()
     (other/'disable').touch();run(0);assert (mod/'.apk_pending').is_file() and (data/'socfreq.conf').is_file()

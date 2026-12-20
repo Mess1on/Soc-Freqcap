@@ -16,3 +16,5 @@ tail -3 out/watchdog.txt
 python3 rust/ci/bundle.py stage | tee out/stage.txt
 python3 rust/ci/installer.py | tee out/installer.txt
 sha256sum candidate/* | tee out/stage-sha256.txt
+python3 rust/ci/installer.py --r4 | tee out/r4/installer.txt
+sha256sum -c out/stage-sha256.txt | tee out/r4/unchanged-payload.txt

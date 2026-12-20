@@ -36,9 +36,13 @@ SF_RESOURCES_ORACLE="$PWD/build/whole/original" SF_RESOURCES_CANDIDATE="$PWD/$bi
 ndkbin="$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin"
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$ndkbin/aarch64-linux-android29-clang"
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS='-C target-feature=+crt-static -C relocation-model=static -C link-arg=-static -C link-arg=-Wl,-z,max-page-size=16384'
-cargo build --manifest-path r4/runtime/Cargo.toml --target aarch64-linux-android --release
+cargo tree --manifest-path r4/runtime/Cargo.toml --target aarch64-linux-android --locked -e normal,build | tee out/r4/dependencies.txt
+cp r4/runtime/Cargo.lock out/r4/runtime-Cargo.lock
+# A fresh preview target cannot reuse the mixed R3 object files.
+cargo rustc --manifest-path r4/runtime/Cargo.toml --target aarch64-linux-android --locked --release --bin socfreqd-runtime -- -C "link-arg=-Wl,-Map=$PWD/build/r4-link.map"
 arm=r4/runtime/target/aarch64-linux-android/release/socfreqd-runtime
 "$ndkbin/llvm-nm" "$arm" >build/r4-symbols.txt
+python3 r4/oracle/link_audit.py
 if grep -E ' [TtU] (sf_(boot|begin|daily|cli|finish|screen|sample|game)|appinfo_label|icon_from_apk)$' build/r4-symbols.txt;then exit 1;fi
 "$ndkbin/llvm-strip" "$arm" -o out/r4/socfreqd-preview
 node tools/fix_tls_align.js out/r4/socfreqd-preview

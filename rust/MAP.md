@@ -20,6 +20,26 @@ Current behavior oracle: the R3 final `build/cap` of 05157a21d8be567338cff12d5e0
 
 A claim is not a successful gate. Remaining obligations are recorded per verified run; no hand-written attestation or waiver.
 
+## R4 / integration (2026-12-20 09:34 +08)
+
+- b41d: `r4/runtime`, `r4/{foreground,sensors,fas,diagnostics}`, `r4/oracle` and `rust/ci`.
+  [Checkpoint 22](https://github.com/Mess1on/Soc-Freqcap/actions/runs/50564434601) built
+  the independent Rust ELF (`out/r4/socfreqd-preview`). Its host and ARM64 replays match
+  28/28. The measured front door has zero fallback **on those cases**. The separate
+  offline model matched 266 rows across the 16 `adapt.h` APIs; that is not a proof
+  that all exports are bridged to `sf-sensors`.
+- Isolated ARM64 guest, preview SHA-256 `12cd892892a0a85b14b36e7b199aff0da3ad9c9abf677944c3292c542760c2a8`:
+  reloading looser limits, game handback, SIGKILL recovery, pause, restart and uninstall passed.
+  No real device installation. A guest script exercises real ELF control flow, not real QoS.
+- b41d/install: claim `rust/ci/installer.py`, `rust/ci/module.sh`, `r4/oracle/validate.sh`;
+  cover install/upgrade and prove the identity of the selected independent binary without
+  changing the signing path or the default R3 payload. `candidate/socfreqd` remains hybrid.
+- b41d/CLI: claim `r4/appcases.jsonl` and lab input isolation; add lifecycle replay only
+  when the same case is safe for both commands. Preserve the original case files.
+- Rollout blocked: 27 exports, 5 commands, 6 families, no attestations or waivers.
+  See `out/r4/{wired-check.json,lift.json}` from the specific CI run. Unknown CLI arguments
+  intentionally fail closed in the standalone binary, unlike the R3 startup fallback.
+
 ## Open
 
 Android state capture & recovery (`sched_string_journal.h`, `cap_journal.h`, `msm_owned.h`, `cpu_snapshot.h`), scheduler and timers (`thread_alloc.h`, `thread_owner.h`, `thread_plan.h`, `screen_events.h`), Android I/O and sampling (`gpu_boost.h`, `scan_camera.h`, `sleep_cap.h`, `ktune_plan.h`, `ktune_runtime.h`, `fas_window.h`, `fas_probe.h`, `fas_runtime.h`), configuration and learning, foreground and lifecycle in `socfreqd.c`, APK resources (`icon.c`, `appinfo.c`), remaining energy, profile and AI functions (`daily_energy.h`, `kin_profile.h`, `ai_app_caps.h`). See the CI analysis, replay logs and native tests for actual coverage. A green unit does not certify the daemon. No claim of pure Rust until the reference fallback is removed, obligations are closed, and lift and device checks pass.
