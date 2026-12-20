@@ -79,7 +79,7 @@ if [ "$_fas_cmd" = 0 ] && { [ ! -d "$DATA" ] || [ ! -f "$CONF" ]; }; then
 fi
 # run/ 由守护写（journal、status），list_installed 也要在此放临时文件，
 case "${1:-}" in
-  ai_snapshot|ai_context|ai_mode|ai_app_apply|ai_cap_apply|fas_*|kin_*) ;;
+  ai_snapshot|ai_apply|ai_context|ai_mode|ai_app_apply|ai_cap_apply|fas_*|kin_*) ;;
   *)
     mkdir -p "$RUN" 2>/dev/null
     chmod 0700 "$RUN" 2>/dev/null ;;
@@ -375,7 +375,7 @@ st_status() {
     # export 已由核心查过锁与真实进程，旧 status 文件不能证明 daemon 仍在。
     if printf '%s\n' "$_hw" | grep -Fxq 'alive=0'; then break; fi
     [ -f "$_f" ] || continue
-    _st=$(grep -E '^(cap_only|cpu_downonly|cpu_control|min_control|cpu_goal_[0-9]+|cpu_result_[0-9]+|cap_events|cap_event_count|cap_event_lost|cap_event_errno|cap_event_wakes|cap_event_checks|cap_cpu_writes|cap_gpu_writes|walt_cap_active|walt_cap_pending|game_cap|state|screen|soff|soff_keep|soff_game|game_pkg|reason|fg|fgsrc|fgtype|alpha|acnf|abkt|app_mode|app_big|app_little|app_gpu|pid|capbe|dlt|batt|bcut|stall|psib|avg10|psiv|temp|skin|adpf|cur|pw|chg|psi|th|psifrz|strat|ntier|smart|fsm|prime|still|sup|cat|src|gsrc|fsmrs|fsmw|hr|hrv|hrs|hrh|catcpu|catgpu|lrn|lim|lmsrc|lmwhy|limt0|liml0|limt1|liml1|limt2|liml2|supup|supfall|supbusy|suprel|supstuck0|supstuck1|supstuck2|supstuck3|tick|fgprobe|gminw|cminw|cminf|cminpaused|cming|kt_active|kt_writes|lmwant|ta_(tune_api|state|why|scene|active|pending|maint|io|render|work|candidates)|gbo|gbo_src|gbo_detail|handoff_pending|learn_gen|learn_note|energy_mj|energy_seconds|stat_(power|meter|on_ms|off_ms|off_uah|idle_ms|idle_uah|trials|releases|sleep_caps|gpu_yields|cpu_ms)|telemetry_ms|relief|smart_cpu|smart_gpu|smart_temp|cpu_cap[0-9]+|gpu_cap|gpu_result|kin_protocol|kin_profile|fas_(api|tune_api|mode|state|reason|fps|frames|avg|low|policy|base|target|actual|effective|pending|exclusive|last_pkg|last_fps|last_avg|last_low|last_frames|last_reason|last_applied|at))=' "$_f" 2>/dev/null | tr '\000' '?')
+    _st=$(grep -E '^(cap_only|cpu_downonly|cpu_control|min_control|cpu_goal_[0-9]+|cpu_result_[0-9]+|cap_events|cap_event_count|cap_event_lost|cap_event_errno|cap_event_wakes|cap_event_checks|cap_cpu_writes|cap_gpu_writes|walt_cap_active|walt_cap_pending|game_cap|state|screen|soff|soff_keep|soff_game|game_pkg|reason|fg|fgsrc|fgtype|alpha|acnf|abkt|app_mode|app_big|app_little|app_gpu|pid|capbe|dlt|batt|bcut|stall|psib|avg10|psiv|temp|skin|adpf|cur|pw|chg|psi|th|psifrz|strat|ntier|smart|fsm|prime|still|sup|cat|src|gsrc|fsmrs|fsmw|hr|hrv|hrs|hrh|catcpu|catgpu|lrn|lim|lmsrc|lmwhy|limt0|liml0|limt1|liml1|limt2|liml2|supup|supfall|supbusy|suprel|supstuck0|supstuck1|supstuck2|supstuck3|tick|fgprobe|gminw|cminw|cminf|cminpaused|cming|kt_active|kt_writes|lmwant|ta_(tune_api|state|why|scene|active|pending|maint|io|render|work|candidates)|gbo|gbo_src|gbo_detail|handoff_pending|learn_gen|learn_note|energy_mj|energy_seconds|stat_(power|meter|on_ms|off_ms|off_uah|idle_ms|idle_uah|trials|releases|sleep_caps|gpu_yields|cpu_ms)|telemetry_ms|relief|smart_cpu|smart_gpu|smart_temp|cpu_cap[0-9]+|gpu_cap|gpu_result|kin_protocol|kin_profile|kin_tune_axes|kin_fresh|kin_loaded|kin_overlay|smart_tuning_protocol|battery_bias|learn_progress|learn_rate|learning_weight|fsm_bounds|fsm_learn|fas_(api|tune_api|mode|state|reason|fps|frames|avg|low|policy|base|target|actual|effective|pending|exclusive|last_pkg|last_fps|last_avg|last_low|last_frames|last_reason|last_applied|at))=' "$_f" 2>/dev/null | tr '\000' '?')
     [ -n "$_st" ] && break
   done
   if [ -n "$_st" ]; then
@@ -2448,7 +2448,29 @@ ai_smart_status() (
     }' "$STATUS"
 )
 
-# 与手动设置共用写锁，先核对整个预览基线，再一次性提交实际有变化的键。
+# Legacy wire formats do not grant write permission. Pin an authorized Kin
+# snapshot before staging, then revalidate it under the same lock before mv.
+ai_authorize() {
+  [ "$_API_LOCK_HELD" = 1 ] || die BUSY 8
+  kin_capture
+  [ "$kmode" = "$ai_active" ] || die AI_MODE 8
+  [ "$(kin_get write_capable)" = 1 ] || die AI_INACTIVE 8
+  if [ "$1" = learning ]; then
+    [ "$kmode" = smart ] && [ "$(ai_smart_token)" = "$_token" ] || die AI_STALE 8
+    for _entry in battery_bias:FSM_BATTERY_BIAS learn_progress:FSM_LEARN_PROGRESS learn_rate:FSM_LEARN_RATE; do
+      _saved=$(conf_read "${_entry#*:}") || die AI_STALE 8
+      case "$_entry:$_saved" in learn_progress:*:-1) ;; *)
+        case "$_saved" in ''|*[!0-9]*|0[0-9]*) die AI_STALE 8 ;; esac
+        [ "${#_saved}" -le 4 ] && [ "$_saved" -le 1000 ] || die AI_STALE 8 ;;
+      esac
+      printf '%s\n' "$kframe" | grep -Fxq "${_entry%%:*}=$_saved" || die AI_STALE 8
+    done
+  else
+    [ "$(kin_get gpu_readback_fresh)" = 1 ] || die AI_GPU 8
+  fi
+  [ "$#" -eq 1 ] || [ "$kstamp" = "$2" ] || die AI_STALE 8
+}
+
 cmd_ai_apply() {
   [ "$#" -ge 2 ] && [ "$#" -le 4 ] || die "BAD_ARGS"
   ai_active=$(ai_live_strategy) || return $?
@@ -2456,12 +2478,6 @@ cmd_ai_apply() {
   _token=$(ai_smart_token) || die AI_STALE 8
   [ "${#_token}" -eq 64 ] && [ "$1" = "$_token" ] || die AI_STALE 8
   shift
-  _live=$(ai_smart_status) || die AI_INACTIVE 8
-  for _entry in fsm_learn:FSM_LEARN fsm_bounds:FSM_BOUNDS battery_bias:FSM_BATTERY_BIAS learn_progress:FSM_LEARN_PROGRESS learn_rate:FSM_LEARN_RATE; do
-    _saved=$(conf_read "${_entry#*:}")
-    case "$_entry" in fsm_*) [ "$_saved" = 1 ] || die AI_MODE 8 ;; esac
-    printf '%s\n' "$_live" | grep -Fxq "${_entry%%:*}=$_saved" || die AI_STALE 8
-  done
   _pairs= _seen=' '
   for _item in "$@"; do
     case "$_item" in *=*:*) ;; *) die "BAD_ARGS" ;; esac
@@ -2473,8 +2489,8 @@ cmd_ai_apply() {
     esac
     case "$_seen" in *" $_key "*) die "BAD_ARGS" ;; esac
     _seen="$_seen$_key "
-    case "$_new" in 0[0-9]*) die "RANGE" ;; esac
     for _num in "$_expected" "$_new"; do
+      case "$_num" in 0[0-9]*) die RANGE ;; esac
       if [ "$_num" != -1 ]; then is_uint "$_num" || die RANGE; fi
       [ "$_num" -ge "$_lo" ] && [ "$_num" -le "$_hi" ] || die RANGE
     done
@@ -2484,12 +2500,14 @@ cmd_ai_apply() {
     fi
     _pairs="$_pairs $_key=$_new"
   done
+  ai_authorize learning
   # Word splitting here is restricted to fixed identifiers and validated decimal integers.
   # shellcheck disable=SC2086
-  cmd_conf_set_many $_pairs || return $?
+  ai_commit_fixed learning $_pairs || return $?
   for _item in $_pairs; do
     [ "$(conf_read "${_item%%=*}")" = "${_item#*=}" ] || die "VERIFY" 6
   done
+  printf 'OK %s\n' "$#"
 }
 
 # AI context is a bounded allowlist, not the adaptation/device dump. The root
@@ -2566,13 +2584,6 @@ ai_cpu_context() (
     ai_n=$((ai_n+1)); [ "$ai_n" -lt 8 ] || break
   done
   return 0
-)
-
-# Same hardware-max ladder used by the daemon to assign BIG/MID2/MID/LITTLE.
-ai_cpu_tiers() (
-  for ai_id in $(ai_policy_paths); do
-    ai_read_node "$AI_ROOT/sys/devices/system/cpu/cpufreq/policy$ai_id/cpuinfo_max_freq" | ai_num 20000000
-  done | LC_ALL=C sort -nu | LC_ALL=C awk 'END { print NR+0 }'
 )
 
 ai_gpu_mtk_rows() {
@@ -2770,11 +2781,19 @@ ai_app_state() {
   ai_token_valid "$ai_token" || ai_token=
 }
 
+# A fixture must never vouch for the installed data, even through a path alias.
+ai_fixture_ok() (
+  [ -n "$AI_ROOT" ] && [ -d "$AI_ROOT" ] && [ -d "$DATA" ] || exit 1
+  real=$(readlink -f "$DATA") || exit 1
+  case "$real" in ''|/data/adb/soc_freqcap|/data/adb/soc_freqcap/*) exit 1 ;; esac
+  [ ! "$DATA" -ef /data/adb/soc_freqcap ]
+)
+
 # Check the actual running executable and status, not just the file shown in the UI.
-# Fixture roots use their own binary and lock/status supplied by host tests.
 ai_live_strategy() {
   ai_live_conf=$(ai_strategy) || die AI_MODE 8
   if [ -n "$AI_ROOT" ]; then
+    ai_fixture_ok || die AI_INACTIVE 8
     ai_live_mode=${SOCFREQ_CONTEXT_FIXTURE_MODE:-$ai_live_conf}
   else
     [ ! -e "$PAUSE" ] && [ ! -e "$SAFEMODE" ] && ! module_disabled || die AI_INACTIVE 8
@@ -2849,7 +2868,7 @@ cmd_ai_context() (
 # Retain blank lines, CRLF and an unterminated unrelated final line where possible.
 ai_caps_commit() (
   ai_dst=$1; ai_key=$2; ai_new=$3
-  [ ! -L "$DATA" ] && ai_plain_path "$ai_dst" || return 1
+  [ ! -L "$DATA" ] && ai_plain_path "$ai_dst" || die WRITE 5
   ai_src=/dev/null; ai_lf=1
   if [ -f "$ai_dst" ]; then
     ai_src=$ai_dst
@@ -2859,7 +2878,7 @@ ai_caps_commit() (
     return 0
   fi
   umask 077
-  ai_tmp=$(mktemp "$DATA/.ai-app-caps.XXXXXX") || return 1
+  ai_tmp=$(mktemp "$DATA/.ai-app-caps.XXXXXX") || die WRITE 5
   trap 'rm -f -- "$ai_tmp"' EXIT
   trap 'exit 1' HUP INT TERM
   LC_ALL=C awk -v prefix="$ai_key=" -v cap="$ai_new" -v lf="$ai_lf" '
@@ -2870,9 +2889,11 @@ ai_caps_commit() (
       append=(!found && cap != "0:0:0")
       if (kept) printf "%s%s",prev,(pos < NR || lf || append ? "\n" : "")
       if (append) print prefix cap
-    }' "$ai_src" > "$ai_tmp" || return 1
+    }' "$ai_src" > "$ai_tmp" || die WRITE 5
   if [ "$ai_src" = "$ai_dst" ] && cmp -s "$ai_src" "$ai_tmp"; then return 0; fi
-  ai_plain_path "$ai_dst" && mv -fT -- "$ai_tmp" "$ai_dst"
+  [ "$(wc -c < "$ai_tmp")" -le 262144 ] || die WRITE 5
+  ai_authorize gpu "$kstamp"
+  ai_plain_path "$ai_dst" && mv -fT -- "$ai_tmp" "$ai_dst" || die WRITE 5
 )
 
 cmd_ai_app_apply() {
@@ -2886,17 +2907,12 @@ cmd_ai_app_apply() {
   ai_app_state "$1" "$2"
   [ "$ai_token" = "$3" ] || die AI_STALE 8
   case "$ai_category:$ai_mode" in game:*|*:full|*:keep|*:soff) die AI_POLICY 8 ;; esac
-  ai_big=${4%%:*}; ai_tail=${4#*:}; ai_other=${ai_tail%%:*}
-  if [ "$ai_big:$ai_other" != 0:0 ]; then
-    ai_tiers=$(ai_cpu_tiers)
-    [ "$ai_tiers" -ge 1 ] || die AI_CPU 8
-    [ "$ai_other" = 0 ] || [ "$ai_tiers" -ge 2 ] || die AI_CPU 8
-  fi
-  if [ "${ai_tail#*:}" != 0 ]; then
-    ai_gpu_probe
-    [ "$ai_gpu_control" -eq 1 ] || die AI_GPU 8
-  fi
-  ai_caps_commit "$ai_file" "$ai_pkg" "$4" || die WRITE 5
+  # The legacy triple carries the two CPU fields only as CAS witnesses.
+  [ "${4%:*}" = "${ai_caps%:*}" ] || die AI_CPU 8
+  ai_authorize gpu
+  ai_app_state "$1" "$2"
+  [ "$ai_token" = "$3" ] || die AI_STALE 8
+  ai_caps_commit "$ai_file" "$ai_pkg" "$4" || return $?
   [ "$(ai_caps_read "$ai_file" "$ai_pkg")" = "$4" ] || die VERIFY 6
   printf 'OK %s=%s\n' "$ai_pkg" "$4"
 }
@@ -2904,6 +2920,7 @@ cmd_ai_app_apply() {
 # Internal keys are deliberately absent from the general conf_set allowlist.
 # Write the mode-scoped plan in one same-directory rename; cfg stamp observes it.
 ai_commit_fixed() (
+  operation=$1; shift
   umask 077
   tmp=$(mktemp "$DATA/.ai-fixed.XXXXXX") || die WRITE 5
   trap 'rm -f -- "$tmp"' EXIT
@@ -2913,6 +2930,8 @@ ai_commit_fixed() (
     {line=$0; sub(/^[ \t]+/,"",line); j=index(line,"="); field=substr(line,1,j-1)
       if(j && field in val){if(!seen[field]++) print val[field]; next} print }
     END {for(i=1;i<=n;i++) if((k[i] in val)&&!seen[k[i]]) print val[k[i]]}' "$CONF" > "$tmp" || die WRITE 5
+  [ "$(wc -c < "$tmp")" -le 262144 ] || die WRITE 5
+  ai_authorize "$operation" "$kstamp"
   ai_plain_path "$CONF" && mv -fT -- "$tmp" "$CONF" || die WRITE 5
 )
 
@@ -2921,50 +2940,34 @@ cmd_ai_cap_apply() {
   ai_active=$(ai_live_strategy) || return $?
   [ "$ai_active" = cap ] || die AI_MODE 8
   [ ! -L "$DATA" ] && ai_plain_path "$CONF" || die WRITE 5
-  ai_pairs= ai_seen=' ' ai_tiers=$(ai_cpu_tiers)
   for ai_item in "$@"; do
-    case "$ai_item" in *=*:*) ;; *) die BAD_ARGS ;; esac
-    ai_key=${ai_item%%=*}; ai_pair=${ai_item#*=}
-    ai_expected=${ai_pair%%:*}; ai_new=${ai_pair#*:}; ai_lo=35; ai_min_tiers=1
-    case "$ai_key" in
-      CPU_PCT_BIG) ;;
-      CPU_PCT_LITTLE) ai_min_tiers=2 ;;
-      CPU_PCT_MID) ai_min_tiers=3 ;;
-      CPU_PCT_MID2) ai_min_tiers=4 ;;
-      GPU_PCT) ai_lo=30; ai_min_tiers=0 ;;
-      *) die BAD_KEY ;;
+    case "$ai_item" in
+      GPU_PCT=*:*) ;;
+      CPU_PCT_BIG=*|CPU_PCT_MID2=*|CPU_PCT_MID=*|CPU_PCT_LITTLE=*) die AI_CPU 8 ;;
+      *=*:*) die BAD_KEY ;;
+      *) die BAD_ARGS ;;
     esac
-    case "$ai_seen" in *" $ai_key "*) die BAD_ARGS ;; esac
-    ai_seen="$ai_seen$ai_key "
-    ai_pct "$ai_new" "$ai_lo" || die RANGE
-    ai_pct "$ai_expected" 1 || die RANGE
-    ai_old=$(ai_cap_values "$ai_key" "$ai_lo") || die AI_STALE 8
-    [ "${ai_old#*:}" = "$ai_expected" ] || die AI_STALE 8
-    if [ "$ai_min_tiers" -eq 0 ]; then
-      ai_gpu_probe; [ "$ai_gpu_control" -eq 1 ] || die AI_GPU 8
-    else
-      [ "$ai_tiers" -ge "$ai_min_tiers" ] || die AI_CPU 8
-    fi
-    ai_pairs="$ai_pairs AI_CAP_$ai_key=${ai_old%%:*}:$ai_new"
   done
-  # Only validated fixed identifiers and canonical integers are split here.
-  # shellcheck disable=SC2086
-  ai_commit_fixed $ai_pairs || return $?
-  for ai_item in $ai_pairs; do
-    [ "$(conf_read "${ai_item%%=*}")" = "${ai_item#*=}" ] || die VERIFY 6
-  done
+  [ "$#" -eq 1 ] || die BAD_ARGS
+  ai_pair=${1#*=}; ai_expected=${ai_pair%%:*}; ai_new=${ai_pair#*:}
+  ai_pct "$ai_new" 30 && ai_pct "$ai_expected" 1 || die RANGE
+  ai_authorize gpu
+  ai_old=$(ai_cap_values GPU_PCT 30) || die AI_STALE 8
+  [ "${ai_old#*:}" = "$ai_expected" ] || die AI_STALE 8
+  ai_value=${ai_old%%:*}:$ai_new
+  ai_commit_fixed gpu "AI_CAP_GPU_PCT=$ai_value" || return $?
+  [ "$(conf_read AI_CAP_GPU_PCT)" = "$ai_value" ] || die VERIFY 6
   printf 'OK %s\n' "$#"
 }
 
-# 分发。Kin 只在明确请求时加载；只读和失败路径都不能迁移/补建配置。
+# Kin and all AI mutations share the same authorization and lock checks.
 case "${1:-}" in
-  kin_context|kin_prepare|kin_apply)
+  kin_context|kin_prepare|kin_apply|ai_apply|ai_app_apply|ai_cap_apply)
     [ -f "$CONF" ] || die NO_CONF 4
     [ ! -L "$DATA" ] && ai_plain_path "$CONF" && [ ! -L "$WRITE_LOCK" ] &&
       [ ! -L "$WRITE_LOCK/pid" ] || die WRITE 5
+    [ -z "$AI_ROOT" ] || ai_fixture_ok || die AI_INACTIVE 8
     . "$ROOT/scripts/kin_strategy.sh" || die KIN_UNAVAILABLE 4 ;;
-  ai_apply|ai_app_apply|ai_cap_apply)
-    [ ! -L "$DATA" ] && [ ! -L "$WRITE_LOCK" ] && ai_plain_path "$CONF" || die WRITE 5 ;;
   fas_games) [ ! -L "$DATA" ] || die BAD_EXCLUDED ;;
   fas_game)
     [ -d "$DATA" ] && [ ! -L "$DATA" ] && [ ! -L "$WRITE_LOCK" ] &&

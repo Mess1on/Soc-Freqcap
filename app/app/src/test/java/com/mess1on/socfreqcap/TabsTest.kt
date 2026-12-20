@@ -31,7 +31,7 @@ class TabsTest {
         assertEquals(RefreshAction.BOOK,refreshAction("apps",false,true,false))
     }
     @Test fun fullAndLimitedFeaturesStayReachableWithoutNewRootTabs(){
-        val core=setOf("policy","apps","smart","cfg_freq","monitor","energy","readback","fps",
+        val core=setOf("policy","apps","smart","cfg_freq","monitor","energy","readback",
             "cap","ai_profiles","categories","global","fas","sleep")
         for(mode in listOf(null,"smart","cap")) for(cap in listOf(true,false)) for(restricted in listOf(true,false)){
             val groups=featureGroups(mode,cap,restricted,false,"CPU / GPU 上限","")
@@ -39,6 +39,8 @@ class TabsTest {
             assertEquals(listOf("policy","apps"),groups.first().items.take(2).map{it.route})
             val links=groups.flatMap{it.items}.map{it.route}
             assertEquals(if(cap || restricted)core else core+setOf("threads","tuning"),links.toSet())
+            assertFalse("fps" in links)
+            assertTrue("fas" in links)
             assertEquals(links.size,links.distinct().size)
             assertTrue(links.filter { it!="apps" }.none { route->mainTabs.any{it.route==route} })
         }

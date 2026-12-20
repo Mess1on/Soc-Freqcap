@@ -32,6 +32,7 @@ internal fun MainActivity.smartPage() {
     }
     section("智能设置")
     card {
+        if (downOnlyCpu) row(this, "学习参数", "读取本机参数并预览建议",icon="spark",link=true){go("ai","AI 调节")}
         if (!restrictedCpu) row(this, "曲线与学习", "省电偏向、学习速度", data.hint("cfg_learn"), "spark", link = true) { go("cfg_learn", "曲线与学习") }
         row(this, "智能温控", "压频与恢复温度", data.hint("cfg_temp"), "temp", link = true) { go("cfg_temp", "温度与负载") }
         row(this, "分类上限", icon = "app", link = true) { go("categories", "分类上限") }
@@ -51,13 +52,13 @@ internal fun MainActivity.statePage() {
     val gpu = "FSM_GPU_$id"
     val target = kinTargets.firstOrNull { it.suffix == id }
     if (target != null) card {
-        row(this, "调节${target.name}", if(restrictedCpu) "仅调整 GPU 上限，预览后提交" else "按真实频点核对 CPU 和 GPU 上限，预览后提交", icon = "spark", enabled = !busy && !f.pending, link = true) {
+        row(this, "调节${target.name}", if(status.systemCpu()) "仅调整 GPU 上限，预览后提交" else "按真实频点核对 CPU 和 GPU 上限，预览后提交", icon = "spark", enabled = !busy && !f.pending, link = true) {
             go("ai_kin", "智能目标", target.key)
         }
         if (f.pending) bodyText(this, "请先保存或撤销本页更改。")
     }
     if (restrictedCpu) {
-        section("图形", if (downOnlyCpu) "CPU 仅设全局 Max" else "CPU 只读")
+        section("图形", if (target != null && status.learningMatches(conf)) "CPU 通过智能目标预览" else "CPU 只读")
         card { f.bar(this, gpu, "GPU 上限", 0..100, 0, "%", "0 跟随内置档") }
         f.finish()
         return

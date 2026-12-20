@@ -3,39 +3,41 @@
 //! starting point for positive boosts. Only the handback path may relax it.
 use std::ffi::{c_char, CStr};
 
+use policy_core::{cpu_goal, down_action, CpuInput, DownAction};
+
+#[cfg(test)]
 fn ceiling(opps: &[u8], hw: i64, pct: i32, dynamic: i64, category: i64) -> i64 {
-    if !(1..=100).contains(&pct) || !(1..=10_000_000).contains(&hw) || opps.len() >= 4095 {
-        return 0;
-    }
-    let mut limit = hw * i64::from(pct) / 100;
-    for value in [dynamic,category] {
-        if value > 0 {limit = limit.min(value);}
-    }
-    let mut best = 0;
-    for token in opps.split(u8::is_ascii_whitespace).filter(|v|!v.is_empty()) {
-        if token.len()>8 || !token.iter().all(u8::is_ascii_digit) {return 0;}
-        let freq = token.iter().fold(0_i64, |n, b| n * 10 + i64::from(b - b'0'));
-        if !(1..=10_000_000).contains(&freq) {return 0;}
-        if freq<=limit {best=best.max(freq);}
-    }
-    best
+    policy_core::down_ceiling(opps, hw, 0, pct, dynamic, category)
 }
 
+#[repr(C)]
+struct Goal {
+    hw: i64, dynamic: i64, raw: i64, cat_cap: i64, cat_raw: i64,
+    pct: i32, tier: i32, app_big: i32, app_little: i32, app_pct: i32,
+    screen_off: i32, strategy: i32, ai_fixed: i32,
+}
+const _: () = assert!(std::mem::size_of::<Goal>()==72 && std::mem::offset_of!(Goal,pct)==40);
+
 #[no_mangle]
-unsafe extern "C" fn rs_down_goal(opps:*const c_char, hw:i64, pct:i32, dynamic:i64, category:i64)->i64 {
-    if opps.is_null(){return 0;}
-    // SAFETY: the synchronous C caller owns this terminated, bounded table.
-    ceiling(unsafe{CStr::from_ptr(opps)}.to_bytes(),hw,pct,dynamic,category)
+unsafe extern "C" fn rs_down_goal(opps: *const c_char, g: Goal) -> i64 {
+    if opps.is_null() { return 0; }
+    // SAFETY: sf_peak_read terminates this bounded buffer before calling us.
+    let table = unsafe { CStr::from_ptr(opps) }.to_bytes();
+    cpu_goal(table, CpuInput {
+        hw:g.hw, dynamic:g.dynamic, raw:g.raw, cat_cap:g.cat_cap, cat_raw:g.cat_raw,
+        pct:g.pct, tier:g.tier, app_big:g.app_big, app_little:g.app_little,
+        app_pct:g.app_pct, screen_off:g.screen_off!=0, strategy:g.strategy, ai_fixed:g.ai_fixed,
+    })
 }
 
 /// 1=acquire only downwards; 0=already at/below target; -1=unsafe floor or invalid.
 #[no_mangle]
 extern "C" fn rs_down_action(current:i64, floor:i64, target:i64, low:i64, high:i64)->i32 {
-    if low<=0 || high<=low || high>10_000_000 || current<low || current>high ||
-        floor<low || floor>current || target<=low || target>high {return -1;}
-    if current<=target {return 0;}
-    if floor>=target {return -1;}
-    1
+    match down_action(current,floor,target,low,high) {
+        DownAction::Lower => 1,
+        DownAction::KeepLower | DownAction::KeepEqual => 0,
+        DownAction::Invalid | DownAction::BlockedByFloor => -1,
+    }
 }
 
 #[cfg(test)]

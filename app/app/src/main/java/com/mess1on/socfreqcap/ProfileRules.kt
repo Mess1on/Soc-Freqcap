@@ -49,7 +49,7 @@ internal fun profileInput(id: String, mode: String?, f: Fields, st: Fields): Pro
     val preserved = linkedMapOf<String, String>()
     for ((axis, domain) in hw.domains) {
         val now = f["current_$axis"]
-        if (st.restrictedCpu() && axis != "gpu") {
+        if (st.restrictedCpu() && axis != "gpu" && !(st.hasKinAxes() && f["kin_tune_axes"]=="1")) {
             // v3 echoes all stored axes; compare unchanged CPU fields without offering them as edits.
             preserved[axis] = now.orEmpty()
             continue
@@ -70,6 +70,11 @@ internal fun profileInput(id: String, mode: String?, f: Fields, st: Fields): Pro
         listOf("lowbat", "hard_clamp", "soft_clamp", "vendor_clamp").all { f[it] == "0" }
     val loaded = f["loaded_profile"]?.takeIf { it.isNotEmpty() }
     check(loaded == null || loaded == "off" || loaded in profileNames) { "守护报告了未知的画像。" }
+    if (f["kin_tune_axes"] == "1") {
+        check(loaded == active) { "日用画像尚未加载，请等待守护刷新。" }
+        if (id in setOf("video", "social", "reading", "music"))
+            check(f["app_profile"] == "1" || id == active) { "请先开启应用画像自动匹配。" }
+    }
     return ProfileInput(id, hw, active, current, minimum, raise, stamp, gen, fsm, f["category"].orEmpty(), loaded, preserved)
 }
 

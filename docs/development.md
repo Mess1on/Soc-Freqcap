@@ -2,31 +2,15 @@
 
 （返回 [README](../README.md)）
 
-## 文件清单
+## R4 Preview 2
 
-模块目录（`/data/adb/modules/soc_freqcap`，升级时整目录被删掉重解包）：
+独立候选：`bash rust/ci/module.sh`（Linux Actions），只接受 9 个 Rust crate、锁文件和固定资源；`r4/package/cleanroom.py --check` 仅列验输入。`preview-evidence` 存放 `preview-inputs.json` 及 `r4/flash/` 的依赖、链接图、ELF 指纹与载荷清单。`candidate/r4-preview.bin` 仅为 60 项暂存包，非可刷 ZIP。配套签名主机从项目根执行：
 
+```sh
+python3 r4/package/seal.py candidate/r4-preview.bin preview-evidence/r4/flash signed.apk "$ANDROID_HOME/build-tools/35.0.0" Soc-2601221-Preview.zip
 ```
-module.prop            模块信息
-socfreqd               守护程序（aarch64 静态编译）
-socfreq.conf           配置默认值（装机时被搬走，不留在原地）
-games.txt              游戏包名名单（同上）
-app_modes.conf         分应用档位的空模板（同上）
-vendors.txt            发行商词典（同上）
-service.sh             开机启动 + 看门狗 + 写开机满血窗口
-scripts/deep_sleep.sh  深度睡眠守护（独立 shell 进程，由 service.sh 拉起）
-scripts/builtin_modes.txt  内置满血清单（相机类；装机时只给已安装的包追加）
-scripts/builtin_white.txt  内置深睡豁免清单（通讯/音乐/健康/系统关键应用；只给已安装的包写 white=）
-scripts/hotinstall.sh      KernelSU 热安装后脚本（停旧守护 → 起新版 → 重启深睡）
-post-fs-data.sh        空实现（早期不动 sysfs）
-customize.sh           安装脚本（环境自检 + 冲突提示 + 搬家）
-uninstall.sh           卸载还原
-action.sh              管理器里的操作按钮
-adapt/                 机型适配表（作者随版本发布的 override.conf 来源，见「芯片适配包」）
-webroot/index.html     WebUI 界面
-webroot/api.sh         WebUI 后端（带输入校验）
-src/                   源码与自检脚本
-```
+
+检查原预览包名和证书，核验签名，合并为 24 项、19 条校验记录。默认数据和适配文件合为 36 段。独立帧探针已移除，FAS 只作观测。旧版安装器与热安装说明不能用于此包。只允许管理器刷包并重启。本分支 CI 不发布生产包。下面的数据目录、旧台架与历史编译命令仅用于维护、对照；历史文件名与新版不必相同。
 
 数据目录（`/data/adb/soc_freqcap`，0700，升级不动它）：
 
@@ -256,7 +240,13 @@ adb shell su -c /data/local/tmp/test_real
 刻意不把逻辑抄一份到测试里：两份实现会各自漂移，
 抄的那份全绿而线上那份早已失效的情况很难被发现。
 
-## 从源码编译
+## Rust 迁移构建与边界
+
+`rust/socfreqd-b41d` 的 R4 预览守护从 `r4/runtime/Cargo.toml` 直接构建 Rust-only ARM64 ELF；`r4/oracle/` 和 `src/` 仍是冻结行为对照，不能把对照 C 当成已完成的生产迁移。只有同一次 CI 同时证明 `obligations --check` 清零、`app lift` 通过、CLI/安装/恢复/真机 A/B 验收通过后，才可以切换默认生产入口；此前默认 R3 不变。
+
+R4 App 的 AI 调节使用 Kin v3：先读 `kin_context`/`kin_prepare`，核对 `kin_tune_axes=1`、`kin_fresh=1`、双 CPU 簇、GPU 读回、温电和学习参数，再提交 `kin_apply`。CPU Min、Governor、WALT CAP 仍由系统管理。独立 `ktufps`/FPS probe 已移除；FAS 观察不是该探针，仍按原协议保留。
+
+## 历史 C 构建（仅供对照，不用于 R4）
 
 用随包分发的构建脚本，它比手敲编译命令多做了加载期的检查：
 

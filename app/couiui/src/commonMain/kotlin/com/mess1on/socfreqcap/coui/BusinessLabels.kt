@@ -17,6 +17,31 @@ internal fun localized(text: String): String {
     if (text.isEmpty() || text.length > 76) return text
     // Bounded dispatch keeps the exact-match functions small. Buckets are not identifiers.
     val upstream = when (text) {
+        "学习参数、智能策略、应用分类和性能配置" -> Res.string.kin_merge_summary
+        "当前配置参数" -> Res.string.kin_merge_params
+        "性能配置" -> Res.string.kin_merge_profile
+        "运行模式" -> Res.string.kin_merge_mode
+        "已保存，未确认生效" -> Res.string.kin_merge_stored
+        "每次一个目标" -> Res.string.kin_merge_one
+        "本地预览" -> Res.string.kin_merge_offline
+        "不联网" -> Res.string.kin_merge_local
+        "单应用调节" -> Res.string.kin_merge_oneapp
+        "调节单个应用" -> Res.string.kin_merge_entry
+        "AI 调节此应用" -> Res.string.kin_merge_app
+        "调节此分类" -> Res.string.kin_merge_category
+        "选择应用" -> Res.string.kin_merge_choose
+        "读取本机配置" -> Res.string.kin_merge_loading
+        "读取调节基线" -> Res.string.kin_merge_read
+        "刷新调节基线" -> Res.string.kin_merge_refresh
+        "读取本机参数并预览建议" -> Res.string.kin_merge_policy
+        "开始问答" -> Res.string.kin_merge_start
+        "继续问答" -> Res.string.kin_merge_next
+        "刷新配置与授权" -> Res.string.kin_merge_auth
+        "固定模式 · 整机调节" -> Res.string.kin_merge_charge
+        "本地流畅方案" -> Res.string.kin_merge_relax
+        "本地省电方案" -> Res.string.kin_merge_save
+        "按已核实的 CPU / GPU 频域预览" -> Res.string.kin_merge_fields
+        "只读取你选择的应用，不发送应用列表" -> Res.string.kin_merge_privacy
         "首页" -> Res.string.r3_home
         "功能" -> Res.string.r3_features
         "应用策略" -> Res.string.r3_app_rules
@@ -47,7 +72,6 @@ internal fun localized(text: String): String {
         "频率、负载与温度" -> Res.string.r3_hint_track
         "亮屏与待机耗电" -> Res.string.r3_hint_energy
         "核对目标与实际读回" -> Res.string.r3_hint_read
-        "采集应用提交帧率" -> Res.string.r3_hint_frame
         "频率上限、熄屏与交权" -> Res.string.r3_hint_cap
         "额外限制 GPU 上限" -> Res.string.r3_hint_profile
         "按应用类别设置" -> Res.string.r3_hint_category
@@ -341,7 +365,6 @@ private fun label04(text: String): StringResource? = when (text) {
     "建议与可调频率域不符" -> Res.string.biz_studio_data_suggested_changes_do_not_match_adjustable_frequency
     "建议与本机参数不匹配" -> Res.string.biz_studio_data_suggestion_does_not_match_local_settings
     "开始压频" -> Res.string.biz_policy_smart_throttling_temperature
-    "开始采样" -> Res.string.biz_account_panel_start_sampling
     "开机精简" -> Res.string.biz_policy_global_streamline_startup
     "当前场景未开启分配，线程由系统调度" -> Res.string.biz_policy_game_status_allocation_is_off_for_this_scenario_the
     "恢复" -> Res.string.biz_policy_rule_pages_restore
@@ -798,7 +821,6 @@ private fun label11(text: String): StringResource? = when (text) {
     "负载或压力不满足分配条件" -> Res.string.biz_policy_game_status_load_or_pressure_unsuitable_for_allocation
     "超大核最低频" -> Res.string.biz_policy_cap_prime_cores_at_minimum_frequency
     "辅助前台识别" -> Res.string.biz_preferences_assist_foreground_detection
-    "采样应用" -> Res.string.biz_account_panel_app_to_sample
     "采样方式" -> Res.string.biz_policy_global_sampling_method
     "采样超时" -> Res.string.biz_policy_game_status_sampling_timed_out
     "需要配套的 AI 模块" -> Res.string.biz_studio_data_companion_ai_module_required
@@ -824,8 +846,6 @@ private fun label12(text: String): StringResource? = when (text) {
     "图片太大，请换一张较小的图片" -> Res.string.biz_background_editor_image_too_large_choose_a_smaller_one
     "守护回读" -> Res.string.biz_policy_cap_daemon_readback
     "守护管理" -> Res.string.biz_dashboard_daemon_management
-    "帧提交速率" -> Res.string.biz_account_panel_frame_submission_rate
-    "帧提交采样" -> Res.string.biz_monitor_frame_submission_sampling
     "帧档待确认" -> Res.string.biz_policy_game_status_frame_rate_tier_unconfirmed
     "帧率不稳定" -> Res.string.biz_policy_game_status_unstable_frame_rate
     "当前保存值或频表与上次提交不一致，请核对后再操作。" -> Res.string.biz_profile_page_saved_values_or_frequency_table_differ_from
@@ -881,7 +901,6 @@ private fun label13(text: String): StringResource? = when (text) {
     "安全模式" -> Res.string.biz_snapshot_safe_mode
     "实际可用上限，不是瞬时运行频率" -> Res.string.biz_frequency_page_effective_ceiling_not_the_instantaneous_clock_speed
     "对已选应用一次写入，最多分批 300 个" -> Res.string.biz_apps_book_apply_to_the_selected_apps_in_batches
-    "帧样本数无效" -> Res.string.biz_studio_data_invalid_frame_sample_count
     "当前模块未提供完整的按应用偏好接口，请更新配套模块。" -> Res.string.biz_policy_rule_pages_incomplete_per_app_preference_support_update_the
     "必须低于低电阈值" -> Res.string.biz_policy_global_must_be_lower_than_the_low_battery
     "快速" -> Res.string.biz_profile_rules_fast
@@ -936,7 +955,6 @@ private fun label13(text: String): StringResource? = when (text) {
     "选择画像" -> Res.string.biz_profile_page_select_profile
     "选择频点" -> Res.string.biz_frequency_page_select_frequency
     "采样整机负载" -> Res.string.biz_studio_sample_device_load
-    "采样来源未知" -> Res.string.biz_studio_data_unknown_sample_source
     "采样目标应用" -> Res.string.biz_studio_sample_target_app
     "采集整机负载" -> Res.string.biz_kin_advice_sample_device_load
     else -> null
@@ -948,7 +966,6 @@ private fun label14(text: String): StringResource? = when (text) {
     "FAS 帧感调频" -> Res.string.biz_monitor_fas_frame_aware_tuning
     "FAS 等待恢复" -> Res.string.biz_snapshot_fas_restore_pending
     "上次游戏" -> Res.string.biz_policy_fas_last_game
-    "上次采样" -> Res.string.biz_account_panel_last_sample
     "上限回读" -> Res.string.biz_policy_cap_cap_readback
     "上限明细" -> Res.string.biz_dashboard_cap_details
     "下一页" -> Res.string.biz_apps_book_next_page
@@ -965,7 +982,6 @@ private fun label14(text: String): StringResource? = when (text) {
     "均衡 · 上限" -> Res.string.biz_composite_balanced_caps
     "均衡 · 日用" -> Res.string.biz_composite_balanced_daily
     "完成" -> Res.string.biz_studio_prompts_done
-    "帧提交速率无效" -> Res.string.biz_studio_data_invalid_frame_submission_rate
     "当前模块没有完整的 FAS 4 接口，请更新配套模块。" -> Res.string.biz_policy_rule_pages_incomplete_fas_4_support_update_the_companion
     "性能 · 上限" -> Res.string.biz_composite_performance_caps
     "性能 · 日用" -> Res.string.biz_composite_performance_daily
@@ -1041,7 +1057,6 @@ private fun label15(text: String): StringResource? = when (text) {
     "选择应用分类" -> Res.string.biz_kin_studio_select_an_app_category
     "选择本机图片" -> Res.string.biz_wallpaper_page_choose_an_image_on_this_device
     "选择编辑对象" -> Res.string.biz_profile_page_select_a_profile_to_edit
-    "选择采样应用" -> Res.string.biz_account_panel_select_an_app_to_sample
     "配置" -> Res.string.biz_preferences_configuration
     "重启" -> Res.string.biz_preferences_restart
     "预览无效，请重新采样。" -> Res.string.biz_studio_advice_invalid_preview_sample_again
@@ -1096,7 +1111,6 @@ private fun label16(text: String): StringResource? = when (text) {
     "模式已变化，请返回策略页刷新。" -> Res.string.biz_kin_advice_mode_changed_return_to_policies_and_refresh
     "正在提交，请等待核对结果。" -> Res.string.biz_profile_page_submitting_wait_for_verification
     "没有符合频表和安全条件的更改。" -> Res.string.biz_profile_rules_no_changes_meet_frequency_table_and_safety
-    "没有足够帧事件，请保持画面运动" -> Res.string.biz_studio_data_not_enough_frame_events_keep_the_screen
     "清除应用内的背景副本？" -> Res.string.biz_wallpaper_page_clear_the_background_copy_in_this_app
     "界面动效" -> Res.string.biz_preferences_interface_animations
     "界面风格" -> Res.string.biz_preferences_interface_style
@@ -1324,7 +1338,6 @@ private fun label20(text: String): StringResource? = when (text) {
     "提前撤回" -> Res.string.biz_monitor_early_rollbacks
     "提高一档" -> Res.string.biz_kin_studio_raise_one_step
     "新闻分类" -> Res.string.biz_composite_news_category
-    "未得到有效帧提交数据" -> Res.string.biz_studio_data_no_valid_frame_submission_data
     "未找到可配置的应用。" -> Res.string.biz_composite_no_configurable_apps_found
     "未找到可配置的游戏。" -> Res.string.biz_composite_no_configurable_games_found
     "未读到可调的硬件上限" -> Res.string.biz_studio_data_no_adjustable_hardware_caps_found
@@ -1382,8 +1395,6 @@ private fun label21(text: String): StringResource? = when (text) {
     "已读取" -> Res.string.biz_policy_cap_loaded
     "已连接" -> Res.string.biz_preferences_connected
     "已锁定" -> Res.string.biz_frequency_locked
-    "开始后请在 5 秒内切换到目标应用，保持画面运动。这里测量的是进程的缓冲区提交速率，并非屏幕实际呈现帧率。" ->
-        Res.string.biz_account_panel_switch_to_the_target_app_within_5
     "当前" -> Res.string.biz_policy_smart_current
     "按本机簇结构生成任务掩码" -> Res.string.biz_policy_cap_generate_task_masks_from_the_cluster_layout
     "普通提醒保护中" -> Res.string.biz_apps_book_protecting_regular_reminders
@@ -1401,7 +1412,6 @@ private fun label21(text: String): StringResource? = when (text) {
     "深睡降频" -> Res.string.biz_monitor_deep_sleep_frequency_reductions
     "目标应用未确认" -> Res.string.biz_studio_data_target_app_unconfirmed
     "目标算力区繁忙" -> Res.string.biz_policy_game_status_target_core_tier_busy
-    "目标进程已退出" -> Res.string.biz_studio_data_target_process_exited
     "稳健" -> Res.string.biz_studio_prompts_conservative
     "等待主窗口和系统焦点确认" -> Res.string.biz_policy_game_status_waiting_to_confirm_the_main_window_and
     "等待应用场景和进程组稳定" -> Res.string.biz_policy_game_status_waiting_for_the_app_scenario_and_process
@@ -1544,7 +1554,6 @@ private fun label24(text: String): StringResource? = when (text) {
     "状态" -> Res.string.biz_studio_data_state
     "电量计" -> Res.string.biz_monitor_battery_gauge
     "策略" -> Res.string.biz_liquid_dock_policies
-    "该样本已过期，不会附带到 AI 请求。" -> Res.string.biz_account_panel_this_sample_has_expired_and_will_not
     "配置已变化，请刷新再试" -> Res.string.biz_main_activity_configuration_changed_refresh_and_try_again
     "非动态模式下短窗掉帧提前撤回，关闭仍保留严重掉帧保护" -> Res.string.biz_policy_fas_outside_dynamic_mode_roll_back_early_for
     "频率回读未确认" -> Res.string.biz_policy_game_status_frequency_readback_unconfirmed
@@ -1742,7 +1751,6 @@ private fun label29(text: String): StringResource? = when (text) {
     "刷新分类上限" -> Res.string.biz_policy_apps_refresh_category_caps
     "刷新应用列表" -> Res.string.biz_account_panel_refresh_app_list
     "刷新模块能力" -> Res.string.biz_kin_studio_refresh_module_capabilities
-    "可选 · 与屏幕显示帧率不同" -> Res.string.biz_studio_optional_not_the_displayed_frame_rate
     "守护读数已过期或未加载，请保持亮屏并刷新。" -> Res.string.biz_kin_hardware_daemon_readings_are_stale_or_missing_keep
     "小核 / 超大核 / GPU" -> Res.string.biz_policy_apps_little_prime_gpu
     "常态限频中" -> Res.string.biz_snapshot_everyday_caps_active

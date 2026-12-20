@@ -1,6 +1,6 @@
 #!/system/bin/sh
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-# Sourced by api.sh for kin_* ONLY. No eval, file paths or raw config keys on the wire.
+# Shared by kin_* and AI mutations. No eval or wire-controlled file paths.
 LC_ALL=C; export LC_ALL
 KIN_DEF=$DATA/defaults/app_categories.conf
 . "$ROOT/scripts/kin_profiles.sh" || die KIN_UNAVAILABLE 4
@@ -38,7 +38,8 @@ kin_sha() {
 }
 kin_files() (
   [ ! -L "$DATA/defaults" ] || exit 1
-  for kfile in "$CONF" "$CAT" "$KIN_DEF" "$DATA/defaults/app_categories_bal.conf" "$LIST" "$MODES" "$AI_CAPS_FILE"; do
+  case "$kmode" in cap) kcaps=$DATA/ai_app_caps_cap.conf ;; smart) kcaps=$AI_CAPS_FILE ;; *) exit 1 ;; esac
+  for kfile in "$CONF" "$CAT" "$KIN_DEF" "$DATA/defaults/app_categories_bal.conf" "$LIST" "$MODES" "$kcaps"; do
     ai_plain_path "$kfile" || exit 1
     if [ -f "$kfile" ]; then kin_sha "$kfile" || exit 1; else echo -; fi
   done
@@ -46,12 +47,10 @@ kin_files() (
 kin_probe() (
   [ ! -e "$PAUSE" ] && [ ! -e "$SAFEMODE" ] && ! module_disabled || exit 1
   if [ -n "$AI_ROOT" ]; then
-    # Never let a fixture stand in for the production data directory.
-    [ -d "$AI_ROOT" ] && [ "$(readlink -f "$DATA")" != /data/adb/soc_freqcap ] || exit 1
-    printf '%s fixture %s\n' "${SOCFREQ_CONTEXT_FIXTURE_MODE:-$kmode}" "${SOCFREQ_CONTEXT_FIXTURE_STAMP:-}"
+    ai_fixture_ok || exit 1
+    printf '%s %s %s\n' "${SOCFREQ_CONTEXT_FIXTURE_MODE:-$kmode}" "${SOCFREQ_CONTEXT_FIXTURE_PID:-12}" "${SOCFREQ_CONTEXT_FIXTURE_STAMP:-}"
   else
-    [ -x "$BIN" ] && [ "$DATA" = /data/adb/soc_freqcap ] &&
-      [ -f "$STATUS" ] && grep -Fxq 'kin_protocol=3' "$STATUS" || exit 1
+    [ -x "$BIN" ] && [ "$DATA" = /data/adb/soc_freqcap ] || exit 1
     "$BIN" ai-active-mode kin-stamp 2>/dev/null
   fi
 )
@@ -81,13 +80,33 @@ kin_capture() {
     n=$(ai_read_node "$ai_kgsl/min_clock_mhz" | ai_num 4000)
     [ "${n:-0}" -le "$kfloor" ] || kfloor=$n
   fi
-  kstat=$(stat -Lc '%i:%s:%Y' "$STATUS" 2>/dev/null) || kstat=
-  kframe=
-  if [ -f "$STATUS" ]; then kframe=$(head -c 8193 "$STATUS" 2>/dev/null); fi
-  kprobe=$(kin_probe) || kprobe=
-  [ "$kstat" = "$(stat -Lc '%i:%s:%Y' "$STATUS" 2>/dev/null)" ] || kprobe=
+  # A tick may replace status while the native verifier reads it. Retry only
+  # whole snapshots, never combine a grant from one tick with another frame.
+  kprobe= kframe= kstat=
+  # Owner::acquire publishes a compatibility link in DATA/run. Pin the
+  # canonical target directly; fixtures can only read their private files.
+  local STATUS="$RUN/status"
+  if [ -z "$AI_ROOT" ]; then
+    [ "$DATA" = /data/adb/soc_freqcap ] && [ ! -L "$RUN" ] &&
+      [ "$(readlink "$STATUS" 2>/dev/null)" = /dev/soc_freqcap/status ] &&
+      [ ! -L /dev/soc_freqcap ] || die KIN_INACTIVE 8
+    STATUS=/dev/soc_freqcap/status
+  fi
+  for attempt in 1 2 3; do
+    [ ! -L "$RUN" ] && [ ! -L "$STATUS" ] && [ -f "$STATUS" ] || break
+    kstat=$(stat -Lc '%i:%s:%Y' "$STATUS" 2>/dev/null) || continue
+    bytes=${kstat#*:}; bytes=${bytes%%:*}
+    [ "$bytes" -gt 0 ] && [ "$bytes" -le 8192 ] || continue
+    raw=$(head -c 8193 "$STATUS" 2>/dev/null && printf .) || continue
+    [ "${#raw}" -eq "$((bytes+1))" ] || continue
+    kframe=${raw%.}
+    probe=$(kin_probe) || continue
+    [ "$kstat" = "$(stat -Lc '%i:%s:%Y' "$STATUS" 2>/dev/null)" ] || continue
+    [ "$raw" = "$(head -c 8193 "$STATUS" 2>/dev/null && printf .)" ] || continue
+    kprobe=$probe; break
+  done
   [ "$kfiles" = "$(kin_files)" ] || die KIN_STALE 8
-  kctx=$(printf '%s\n' "$kframe" | awk -F= -v cpu="$kcpu" -v mode="$kmode" -v probe="$kprobe" \
+  kctx=$(printf '%s' "$kframe" | KIN_CPU_ROWS="$kcpu" KIN_PROBE="$kprobe" awk -F= -v mode="$kmode" \
     -v now="$(date +%s)" -v meta="$kstat" -v conf="$CONF" -v gkind="$ai_gpu_kind" \
     -v gfloor="$kfloor" -v locked="$klock" -v gctrl="$ai_gpu_control" -v gmax="${ai_gpu_max:-0}" -v gcap="${ai_gpu_cap:-0}" -v gtable="$ai_gpu_opps" '
     function num(x){return x ~ /^(0|[1-9][0-9]*)$/ && length(x)<=10}
@@ -109,26 +128,27 @@ kin_capture() {
       emit(k "opps",dual?a[6]:""); emit(k "cap",cap); emit(k "effective",dual?eff:0); emit(k "readback_fresh",live?1:0)
       return ok && live && a[5]+0>=a[2]+0 && a[5]+0<eff+0
     }
-    { if ($1 ~ /^(kin_[a-z0-9_]+|pid|strat|screen|state|reason|cat|src|gsrc|fgtype|fg|handoff_pending|fsm|fsmw|fsm_bounds|fsm_learn|learn_gen|alpha|gpu_cap|gpu_result|telemetry_ms|temp|batt|chg|bcut|th|hrs|hrh)$/) {
+    { if ($1 ~ /^(kin_[a-z0-9_]+|smart_tuning_protocol|battery_bias|learn_progress|learn_rate|learning_weight|pid|strat|screen|state|reason|cat|src|gsrc|fgtype|fg|handoff_pending|fsm|fsmw|fsm_bounds|fsm_learn|learn_gen|alpha|gpu_cap|gpu_result|telemetry_ms|temp|batt|chg|bcut|th|hrs|hrh)$/) {
         if (NF!=2 || seen[$1]++) bad=1
         s[$1]=$2
     }}
     END {
       while ((rc=getline l < conf)>0) {
         sub(/^[ \t]*/,"",l); j=index(l,"="); if (!j) continue
-        k=substr(l,1,j-1); if (k !~ /^(STRATEGY|FSM_BOUNDS|FSM_LEARN|APP_PROFILE)$/) continue
+        k=substr(l,1,j-1); if (k !~ /^(STRATEGY|FSM_BOUNDS|FSM_LEARN|FSM_BATTERY_BIAS|FSM_LEARN_PROGRESS|FSM_LEARN_RATE|APP_PROFILE)$/) continue
         if (key[k]++) bad=1
         cfg[k]=substr(l,j+1);sub(/[ 	]*#.*/,"",cfg[k]);gsub(/^[ 	]+|[ 	\r]+$/,"",cfg[k])
       }
       close(conf); if (rc<0 || cfg["STRATEGY"]!=mode) bad=1
-      split(probe,p," "); split(meta,m,":")
-      fresh=!bad && s["kin_protocol"]=="3" && s["pid"]~/^[1-9][0-9]*$/ &&
-        p[1]==mode && (p[2]=="fixture" || p[2]==s["pid"]) && s["strat"]==(mode=="smart"?"1":"0") &&
+      np=split(ENVIRON["KIN_PROBE"],p," "); split(meta,m,":")
+      fresh=!bad && s["kin_protocol"]~/^3$/ && s["kin_fresh"]~/^1$/ && s["pid"]~/^[1-9][0-9]*$/ &&
+        s["kin_overlay"]~/^[0-9a-f]+$/ && length(s["kin_overlay"])<=16 &&
+        np==3 && p[1]==mode && ("x" p[2])==("x" s["pid"]) && s["strat"]==(mode=="smart"?"1":"0") &&
         p[3]~/^[0-9a-f]+:[0-9a-f]+:[0-9a-f]+:[0-9a-f]+:[0-9a-f]+$/ && ("x" p[3])==("x" s["kin_loaded"]) &&
         m[2]>0 && m[2]<=8192 && num(m[3]) && now>=m[3] && now-m[3]<=15 &&
         num(s["telemetry_ms"]) && s["telemetry_ms"]+(now-m[3])*1000<=15000
       emit("protocol",3); emit("mode",mode); emit("fresh",fresh?1:0)
-      dual=(split(cpu,rows,"\n")==2)
+      dual=(split(ENVIRON["KIN_CPU_ROWS"],rows,"\n")==2)
       split(rows[1],x,","); split(rows[2],y,",")
       dual=dual && x[1]+0<y[1]+0 && y[1]+0<=254 && x[3]+0<y[3]+0
       ext=bit(s["kin_external"]) || bit(s["handoff_pending"]) || s["reason"]!="-" ||
@@ -164,13 +184,15 @@ kin_capture() {
       stable=fresh && c0 && c1 && s["screen"]=="on" && s["state"]=="normal" && s["handoff_pending"]=="0" &&
         flag(s["kin_external"]) && s["fgtype"]~/^(-1|[0-9]+)$/ && s["fg"]!="" && s["fg"]!="-" &&
         s["cat"]~/^(video|social|reading|tool|news|audio|-)$/ && (mode=="cap" || (fsm!="" && s["fsmw"]=="0"))
-      safe=stable && !protect && !ext && !game
+      granted=s["kin_tune_axes"]~/^1$/ && (mode=="cap" || s["smart_tuning_protocol"]~/^2$/)
+      safe=granted && stable && !protect && !ext && !game
       strategy=safe && mode=="smart" && length(gen) && length(alpha) && cfg["FSM_BOUNDS"]=="1" &&
         cfg["FSM_LEARN"]=="1" && s["fsm_bounds"]=="1" && s["fsm_learn"]=="1"
       category=strategy && cfg["APP_PROFILE"]=="1" && s["kin_app_profile"]=="1"
       fixed=safe && mode=="cap"
       emit("stable",stable?1:0); emit("safe",safe?1:0); emit("strategy_ready",strategy?1:0)
       emit("category_ready",category?1:0); emit("fixed_cap_ready",fixed?1:0); emit("write_capable",(fixed||strategy)?1:0)
+      emit("kin_fresh",fresh?1:0); emit("kin_tune_axes",(fixed||strategy)?1:0)
       emit("protected",protect?1:0); emit("game",game?1:0); emit("external",ext?1:0)
       emit("temp",t); emit("batt",b); emit("charging",bit(s["chg"])); emit("lowbat",low?1:0)
       emit("thermal_state",!known?"unknown":hot?"hot":"normal")
@@ -179,7 +201,7 @@ kin_capture() {
     }') || die READ 4
   # Bind a preview to one target and to stable safety inputs, not tick counters
   # or continuously changing raw temperature within the same safe band.
-  kscope=$(printf '%s\n' "$kframe" | awk -F= '$1~/^(kin_curve[0-4]|kin_loaded|pid|src|gsrc|fg|prime)$/ {print}')
+  kscope=$(printf '%s\n' "$kframe" | awk -F= '$1~/^(kin_curve[0-4]|kin_loaded|kin_overlay|battery_bias|learn_progress|learn_rate|pid|src|gsrc|fg|prime)$/ {print}')
   kstamp=$({ printf '%s\n' "$kfiles" "$kcpu" "$kprobe" "$kscope" "${kkind:-}:${ktarget:-}";
     printf '%s\n' "$kctx" | sed '/^temp=/d; /^batt=/d'; } | kin_sha) || die READ 4
   kctx="$kctx

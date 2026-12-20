@@ -37,7 +37,7 @@ SMART_V2 = {"FSM_ALPHA": (0, 1000), "FSM_LEARN_RATE": (10, 500)}
 SMART_TUNING = {"FSM_BATTERY_BIAS": (0, 1000), "FSM_LEARN_PROGRESS": (-1, 1000),
                 "FSM_LEARN_RATE": (0, 1000)}
 TELEMETRY = {"cpuLoadPct": (0, 100), "gpuLoadPct": (0, 100), "temperatureC": (-10, 125),
-             "batteryPct": (0, 100), "frameSubmitHz": (0, 480)}
+             "batteryPct": (0, 100)}
 # Kin v3 is a single-target, direction-only contract, separate from v2 absolute changes.
 STRATEGY_TARGETS = {
     "state": ("deep_idle", "light_idle", "moderate", "heavy", "sustained"),

@@ -69,7 +69,7 @@ D=/data/adb/modules/soc_freqcap
 ## 开发
 
 - [Android 控制端](app/)：Kotlin 实现，支持 COUI 和液态玻璃两种界面，通过 [api.sh](api.sh) 与模块通信。
-- [Rust 策略层](rust/) 与 [C 平台层](src/)：共同构成 R3 守护进程 `socfreqd`，负责策略计算、设备接口访问和状态回读。
+- [Rust R4 预览守护](r4/)：由 9 个 Rust crate 直接构建 ARM64 独立 ELF；[src/](src/) C 代码继续作为冻结行为 oracle 和 parity 测试输入，不代表预览生产链接依赖。
 - [构建与测试](rust/ci/)：包含差分测试、ARM64 构建和安装验证。合包使用重新编译的守护进程，不直接打包仓库根目录的 `socfreqd`。
 
 <details>
@@ -87,6 +87,17 @@ sh gradlew --no-daemon \
 
 </details>
 
+## Rust R4 Preview 2 / 2601221
+
+`rust/socfreqd-b41d` 的 R4 Preview 2 已合并到本分支，预览守护和控制端可以独立验证，但**默认 `module.prop` 仍是 R3 / 2601219，未进行生产切换**。预览构建使用 JDK 21、Android SDK 37、Gradle 9.6.1、AGP 9.3.1、Kotlin 2.4.10 和 Compose Multiplatform 1.11.1；控制端保留 COUI 17 与液态玻璃两种渲染器，共用同一套配置和 Kin 授权逻辑。
+
+- R4 守护从白名单 Rust 源码直接构建，不链接项目自有 C；C oracle 仅用于 parity 和 whole-app gate。
+- 独立 `ktufps` / FPS probe 已移除；FAS 仍是观察接口，不负责独立帧提交探针或游戏调频接管。
+- AI 调节先核对 `kin_context`、`kin_prepare`、`kin_fresh`、`kin_tune_axes`、配置加载戳、双 CPU 簇、GPU 回读和温电保护，再允许预览和写入。
+- 本次 CI 的 Rust、JVM、安装迁移、QEMU ARM64、Kin、资源和电量差分均已通过；官方 `obligations --check` 仍有 29 项未覆盖，`app lift` 仍未通过，因此不能把本节当成正式发布声明。
+
+模块、APK、签名和 OTA 不因合并自动发布；刷机包仍需从受控构建和原签名流程生成。
+
 ## 问题反馈
 
 请在 [Issues](https://github.com/Mess1on/Soc-Freqcap/issues) 中提供设备型号、SoC、Android 与内核版本、Root 管理器、模块和 App 版本，以及复现步骤、预期和实际结果。涉及限频时，请附「上限明细」截图或 `/data/adb/soc_freqcap/socfreqd.log` 的相关片段，提交前请隐去个人信息。
@@ -95,4 +106,4 @@ sh gradlew --no-daemon \
 
 Copyright © 2026 梦笙Mess1on & Ktwo
 
-本项目采用 [PolyForm Noncommercial License 1.0.0](LICENSE)，仅限非商业用途。商业使用须事先取得版权人的书面授权。第三方组件保留各自许可，其中 [ktufps](native/ktufps/) 适用 GPL-3.0-or-later。来源、版权及再分发要求见 [NOTICE.md](NOTICE.md)。
+本项目采用 [PolyForm Noncommercial License 1.0.0](LICENSE)，仅限非商业用途。商业使用须事先取得版权人的书面授权。第三方组件保留各自许可，当前树已移除独立 `ktufps` 探针；历史发布包中的第三方组件仍按其发布时的许可证处理。来源、版权及再分发要求见 [NOTICE.md](NOTICE.md)。

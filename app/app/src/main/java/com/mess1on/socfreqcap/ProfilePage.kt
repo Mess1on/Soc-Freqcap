@@ -14,8 +14,6 @@ private class ProfileSession {
     var at = 0L
     var manual: Map<String, Int> = emptyMap()
     var message = ""
-    var preference = 0
-    var goal = ""
     var request: String? = null
     var retry = false
     var advice: KinAdvice? = null
@@ -26,7 +24,7 @@ private class ProfileSession {
         base = null; manual = emptyMap(); request = null; retry = false; advice = null; message = text
     }
     fun select(target: String) {
-        clear(); id = target; goal = ""
+        clear(); id = target
     }
     fun ready(b: ProfileInput, text: String = "") {
         clear(text); base = b; at = SystemClock.elapsedRealtime()
@@ -35,7 +33,10 @@ private class ProfileSession {
 
 private val sessions = WeakHashMap<StudioState, ProfileSession>()
 private val MainActivity.profiles get() = sessions.getOrPut(studio) { ProfileSession() }
-private val MainActivity.profileReady get() = studioReady && route == "ai_profiles"
+private val MainActivity.profileRoute get() = route=="ai_profiles" || (route in listOf("ai","ai_kin") && !studio.extra && studio.scope==TuneScope.PROFILE)
+private val MainActivity.profileReady get() = studioReady && profileRoute
+internal fun MainActivity.invalidateProfile() { profiles.clear() }
+internal fun MainActivity.profileInFlight() = profiles.request!=null || profiles.retry
 private fun MainActivity.current(s: ProfileSession, b: ProfileInput) =
     started && profileReady && profiles === s && s.base === b && s.id == b.target
 private fun profileFresh(at: Long) {
@@ -46,7 +47,11 @@ private fun ProfileInput.caps() = current.entries.joinToString("\n") { (k, n) ->
 
 private fun MainActivity.readProfile(id: String): ProfileInput {
     val st = fields(api("status"))
-    return profileInput(id, conf["STRATEGY"], studioFields(api(*profilePrepare(id))), st)
+    val mode = conf["STRATEGY"]
+    check(st.cpuMode() == status.cpuMode() && st.kinEnabled(mode)) { "当前为只读状态，请核对模式与授权。" }
+    if (mode == "smart") check(st.learningMatches(conf)) { "学习参数尚未同步，请刷新。" }
+    val f = requireKinFrame(st, studioFields(api(*profilePrepare(id))), mode)
+    return profileInput(id, mode, f, st)
 }
 
 private fun <T> MainActivity.profileFetch(s: ProfileSession, title: String, work: () -> T, done: (T) -> Unit) {
@@ -54,11 +59,15 @@ private fun <T> MainActivity.profileFetch(s: ProfileSession, title: String, work
     val target = s.id
     var result: Result<T>? = null
     fetch(title, { result = runCatching { work() }; "" }) {
-        if (route != "ai_profiles" || profiles !== s || s.id != target) return@fetch
+        if (!profileRoute || profiles !== s || s.id != target) return@fetch
         result?.fold(onSuccess = done, onFailure = {
             s.clear(kinError(it.message ?: "操作失败，请重新读取。")); render(false)
         })
     }
+}
+
+internal fun MainActivity.readSelectedProfile() {
+    if (profileReady && !profileInFlight()) loadProfile(profiles)
 }
 
 private fun MainActivity.loadProfile(s: ProfileSession) {
@@ -85,6 +94,7 @@ internal fun MainActivity.profilePage() {
     val s = profiles
     if (s.entry !== history.last()) {
         s.entry = history.last()
+        if (route == "ai_profiles") studio.selectScope(TuneScope.PROFILE)
         s.select(args.removePrefix("profile:").takeIf { it in profileNames } ?: s.id)
     }
     val b = s.base
@@ -92,7 +102,8 @@ internal fun MainActivity.profilePage() {
     if (b != null && request != null) return profileReview(s, b, request)
     val name = profileLabel(s.id)
     val mode = when (conf["STRATEGY"]) { "cap" -> "固定限频"; "smart" -> "智能调度"; else -> "模式未知" }
-    if (downOnlyCpu) note("画像仅编辑 GPU 额外上限。CPU Max 可在全局上限按簇设置。")
+    if (status.hasKinAxes()) note("画像只设置额外上限。每次建议最多移动一个真实频点，保存不会自动切换日用配置。")
+    else if (downOnlyCpu) note("当前快照未授权 CPU 画像。CPU Max 可在全局上限按簇设置。")
     else if (restrictedCpu) note("只编辑 GPU 额外上限。旧 CPU 画像保留但不生效；若模块未授权画像，可直接设置 GPU 上限。")
     section("编辑画像", mode)
     card {
@@ -101,6 +112,7 @@ internal fun MainActivity.profilePage() {
             choose("选择编辑对象", ids.map { profileLabel(it) + if (it == b?.active) " · 日用" else "" }, ids.indexOf(s.id)) { i ->
                 if (s !== profiles || busy || ids[i] == s.id) return@choose
                 s.select(ids[i]); render(false)
+                if (status.kinEnabled(conf["STRATEGY"])) readSelectedProfile()
             }
         }
         if (b != null) {
@@ -110,7 +122,10 @@ internal fun MainActivity.profilePage() {
     }
     if (s.message.isNotBlank()) note(s.message)
     if (!ready || demo) note("只读预览 · 连接配套模块后可读取画像。")
-    else button(if (b == null) "读取${name} · 真实频点" else "重新读取${name}", profileReady, b != null) { loadProfile(s) }
+    else if (!status.kinEnabled(conf["STRATEGY"])) {
+        note("未确认调节能力或处于保护状态，画像仅供查看。")
+        if (route == "ai_profiles") button("刷新配置与授权", studioReady, true) { refreshStudio(studio) }
+    } else button(if (b == null) "读取${name} · 真实频点" else "重新读取${name}", profileReady, b != null) { loadProfile(s) }
     if (b == null) {
         if (restrictedCpu) card { row(this, frequencyTitle, "不依赖画像授权", icon = if (downOnlyCpu) "cpu" else "gpu", link = true) { go("cfg_freq", frequencyTitle) } }
         else note("每组画像只保存 CPU / GPU 的额外上限，不更改调度模式。旧模块只能浏览频表。")
@@ -189,13 +204,14 @@ private fun MainActivity.profileEditor(s: ProfileSession, b: ProfileInput) {
 }
 
 private fun MainActivity.profilePreview(s: ProfileSession, b: ProfileInput, change: ProfileChange?,
-    advice: KinAdvice? = null, restoring: Boolean = false) {
+    advice: KinAdvice? = null, restoring: Boolean = false, local: Boolean = false) {
     if (!current(s, b)) return
     val name = profileLabel(b.target)
     val switching = change?.switchOnly == true
     val title = when {
         switching -> "日用选择"
         restoring -> "恢复${name}原值"
+        local -> "本地方案 · ${name}"
         advice != null -> "AI 建议 · ${name}"
         else -> "手动调节 · ${name}"
     }
@@ -255,6 +271,7 @@ private fun MainActivity.profileCommit(s: ProfileSession, change: ProfileChange,
             val f = studioFields(api(*profilePrepare(b.target)))
             val cfg = fields(api("conf_get"))
             val st = fields(api("status"))
+            requireKinFrame(st, f, cfg["STRATEGY"])
             Triple(cfg, st, profileInput(b.target, cfg["STRATEGY"], f, st))
         }
     }) { saved ->
@@ -280,27 +297,22 @@ private fun MainActivity.profileCloud(s: ProfileSession, b: ProfileInput) {
         button("放弃建议", !busy, true) { s.advice = null; render() }
         return
     }
-    card {
-        row(this, "调节偏好", value = intentNames[s.preference], icon = "spark", enabled = !busy) {
-            choose("调节偏好", intentNames, s.preference) { if (current(s, b)) { s.preference = it; render() } }
-        }
-        row(this, "补充需求", s.goal.ifEmpty { "选填 · 不要填写个人信息" }, enabled = !busy) {
-            input("补充需求", "最多 160 字", s.goal) { value ->
-                if (!current(s, b)) return@input
-                val text = value.trim()
-                if (text.codePointCount(0, text.length) > 160 || text.toByteArray().size > 480 ||
-                    text.any { it.isISOControl() || it.category == CharCategory.FORMAT }) toast("内容过长或含不可用字符")
-                else { s.goal = text; render() }
-            }
+    goalCard(studio)
+    localDirections(b.allowRaise, profileReady) { step ->
+        if (current(s,b)) {
+            val steps = b.current.mapValues { step }
+            val edits = b.plan(steps)
+            val plan = KinAdvice(if (step < 0) "本地省电方案" else "本地流畅方案", steps)
+            profilePreview(s, b, if (edits.isEmpty()) null else b.edit(edits), plan, local = true)
         }
     }
     note("先在本机采样，核对后再发送。AI 只建议方向，本机最多移动相邻一档且幅度不超过 20%。")
     if (!kinUsage.canSend(false)) note("今日额度已用完，本机调节不受影响。")
-    button("采样并核对请求", profileReady && kinUsage.canSend(false)) {
+    button("AI 调节", profileReady && kinUsage.canSend(false)) {
         if (!current(s, b) || !kinUsage.canSend(false)) return@button
         val at = s.at
-        val pref = intentKinds[s.preference]
-        val goal = s.goal.ifEmpty { "${intentNames[s.preference]}，仅建议${profileLabel(b.target)}画像的上限调整方向。" }
+        val pref = studio.preference()
+        val goal = studio.prompt()
         profileFetch(s, "采集整机负载", {
             profileFresh(at); b.verify(readProfile(b.target))
             val cfg = fields(api("conf_get"))

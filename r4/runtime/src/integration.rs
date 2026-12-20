@@ -1,0 +1,273 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+//! Run the actual coordinator on per-test synthetic policies. No live root.
+use crate::{daemon::{Daemon, Input, Scene},lifecycle,mono_ms,Paths};
+use std::{fs,io,path::PathBuf,sync::atomic::{AtomicU64,Ordering},os::unix::fs::DirBuilderExt};
+const C:&str="sys/devices/system/cpu/cpufreq";
+const G:&str="sys/class/kgsl/kgsl-3d0/max_gpuclk";
+const CONF:&str="STRATEGY=cap\nCPU_PCT_BIG=46\nCPU_PCT_LITTLE=55\nGPU_PCT=70\nBOOT_FULL_S=0\nCPU_MIN_LOCK=1\nGOV_WALT_FOLLOW=1\nAPP_PROFILE=0\nFAS_ENABLED=0\n";
+struct Mirror(Paths);
+impl Drop for Mirror {fn drop(&mut self){let _=fs::remove_dir_all(&self.0.root);}}
+impl Mirror {
+    fn new()->io::Result<Self>{
+        static N:AtomicU64=AtomicU64::new(0);
+        let root=std::env::temp_dir().join(format!("soc-r4-run-{}-{}",std::process::id(),N.fetch_add(1,Ordering::Relaxed)));
+        fs::DirBuilder::new().mode(0o700).create(&root)?;
+        let m=Self(Paths::at(&root.canonicalize()?));
+        for (id,mask,min,max,table) in [(0,"0-5",787200,3628800,"384000 787200 1536000 1900800 1996800 2112000 3628800"),(6,"6 7",883200,4608000,"768000 883200 1632000 2112000 2438400 4396800 4608000")] {
+            for (file,value) in [("scaling_min_freq",min),("scaling_max_freq",max),("cpuinfo_max_freq",max),("cpuinfo_min_freq",if id==0{384000}else{768000}),("cpuinfo_cur_freq",1497600)] {
+                m.put(&format!("{C}/policy{id}/{file}"),&value.to_string())?;
+            }
+            for (k,v) in [("related_cpus",mask),("scaling_available_frequencies",table),("scaling_governor","walt")] {m.put(&format!("{C}/policy{id}/{k}"),v)?;}
+        }
+        m.put(G,"900000000")?;
+        m.put(&G.replace("max_gpuclk","gpu_available_frequencies"),"900000000 600000000 300000000")?;
+        m.put(&G.replace("max_gpuclk","min_gpuclk"),"300000000")?;
+        m.put("data/adb/soc_freqcap/socfreq.conf",CONF)?;
+        m.put("data/adb/soc_freqcap/games.txt","dev.game\n")?;
+        m.put("data/adb/soc_freqcap/app_modes.conf","dev.full=full\n")?;
+        m.put("proc/sys/walt/sched_high_perf_cluster_freq_cap","1234567 2147483647\n")?;
+        fs::create_dir_all(m.0.runtime.parent().unwrap())?;
+        Ok(m)
+    }
+    fn put(&self,relative:&str,v:&str)->io::Result<()>{
+        let path:PathBuf=self.0.root.join(relative);
+        fs::DirBuilder::new().mode(0o700).recursive(true).create(path.parent().unwrap())?;
+        fs::write(path,v)
+    }
+    fn check(&self,l:&str,b:&str,g:&str){
+        let value=|p:&str|fs::read_to_string(self.0.root.join(p)).unwrap().trim().to_owned();
+        for (id,max,min) in [(0,l,"787200"),(6,b,"883200")] {
+            assert_eq!(value(&format!("{C}/policy{id}/scaling_max_freq")),max);
+            assert_eq!(value(&format!("{C}/policy{id}/scaling_min_freq")),min);
+            assert_eq!(value(&format!("{C}/policy{id}/scaling_governor")),"walt");
+        }
+        assert_eq!(value(G),g);
+        assert_eq!(value(&G.replace("max_gpuclk","min_gpuclk")),"300000000");
+        assert_eq!(value("proc/sys/walt/sched_high_perf_cluster_freq_cap"),"1234567 2147483647");
+        assert!(!self.0.runtime.join("soc-walt.saved").exists());
+    }
+    fn tick(&self,d:&mut Daemon,name:&str,delta:i64)->io::Result<String>{
+        let ok=d.prepare(&self.0).is_some();
+        let input=Input{now:mono_ms()+delta,screen:Some(true),package:Some(name.into()),confirmed:true,source:"window".into(),..Input::default()};
+        d.sampled(&self.0,&input,ok)
+    }
+}
+
+#[test]
+fn r3_downonly_then_game_and_full()->io::Result<()>{
+    for scene in ["dev.game","dev.full"] {
+        let m=Mirror::new()?;let mut d=Daemon::claim(&m.0)?;
+        assert!(Daemon::claim(&m.0).is_err());
+        let first=m.tick(&mut d,"dev.daily",50)?;
+        for line in ["state=normal","cap_cpu_writes=2","cap_gpu_writes=1","cpu_goal_6=2112000","cpu_goal_0=1900800","cpu_min_khz_6=883200","gpu_result=matched","fas_api=2","cminw=0"] {
+            assert!(first.lines().any(|s|s==line),"missing {line}: {first}");
+        }
+        m.check("1900800","2112000","600000000");
+        fs::write(m.0.config(),CONF.replace("=46","=54").replace("=55","=56").replace("=70","=100"))?;
+        // Include the interval between wake and sampling: `permitted` must be
+        // false during a config change, but Max must remain at the lower cap.
+        d.idle_once(&m.0,0)?;
+        m.check("1900800","2112000","600000000");
+        let status=m.tick(&mut d,"dev.daily",500)?;
+        for line in ["cap_cpu_writes=2","cap_gpu_writes=1","cpu_result_6=lower","cpu_goal_6=2438400"] {
+            assert!(status.lines().any(|s|s==line),"missing {line}: {status}");
+        }
+        m.check("1900800","2112000","600000000");
+        m.put(&format!("{C}/policy0/scaling_max_freq"),"1536000")?;
+        let off=m.tick(&mut d,scene,900)?;
+        assert!(off.contains("state=game\n") && off.contains("cap_events=off\n"));
+        m.check("1536000","4608000","900000000");
+        m.put(&format!("{C}/policy0/scaling_max_freq"),"1900800")?;
+        assert!(d.finish()?.is_empty());
+        m.check("3628800","4608000","900000000");
+    } Ok(())
+}
+#[test]
+fn interrupted_then_recover_and_pause()->io::Result<()>{
+    let m=Mirror::new()?;
+    {let mut d=Daemon::claim(&m.0)?;m.tick(&mut d,"dev.daily",0)?;}
+    m.check("1900800","2112000","600000000");
+    assert!(m.0.runtime.join("caps.saved").is_file());
+    let d=Daemon::claim(&m.0)?;m.check("3628800","4608000","900000000");d.finish()?;
+    lifecycle::request_stop(&m.0,false)?;
+    assert!(lifecycle::paused(&m.0));
+    assert_eq!(crate::dispatch(&m.0,&["start".into()]),Some(0));
+    assert_eq!(crate::dispatch(&m.0,&["uninstall".into()]),Some(0));
+    assert!(!lifecycle::paused(&m.0));Ok(())
+}
+#[test]
+fn config_fault_does_not_authorize_stale_targets()->io::Result<()>{
+    let m=Mirror::new()?;let mut d=Daemon::claim(&m.0)?;m.tick(&mut d,"dev.daily",0)?;
+    fs::write(m.0.config(),"STRATEGY=cap\nSTRATEGY=smart\n")?;
+    for i in 1..=3 {m.tick(&mut d,"dev.daily",i*500)?;assert_eq!(d.current_scene(),Scene::Recovery);}
+    m.check("3628800","4608000","900000000");assert!(d.finish()?.is_empty());Ok(())
+}
+
+impl Mirror {
+    fn kin() -> io::Result<Self> {
+        let m=Self::new()?;
+        m.put("sys/class/backlight/panel0-backlight/brightness","100\n")?;
+        m.put("dev/cpuset/top-app/cgroup.procs","33\n")?;
+        m.put("proc/33/cmdline","dev.daily\0")?;
+        m.put("sys/class/power_supply/battery/capacity","68\n")?;
+        m.put("sys/class/power_supply/battery/status","Discharging\n")?;
+        m.put("sys/class/thermal/thermal_zone1/type","cpu-0\n")?;
+        m.put("sys/class/thermal/thermal_zone1/temp","45000\n")?;
+        let pid=std::process::id();
+        m.put(&format!("proc/{pid}/comm"),"socfreqd\n")?;
+        m.put("proc/self/exe","fixture")?;
+        fs::hard_link(m.0.root.join("proc/self/exe"),m.0.root.join(format!("proc/{pid}/exe")))?;
+        Ok(m)
+    }
+    fn observe(&self,d:&mut Daemon,s:&mut crate::service::Sampler)->io::Result<String>{
+        s.observe(&self.0,d)?;
+        let text=fs::read_to_string(self.0.status())?;
+        assert!(text.len()<=8191);
+        let mut keys=std::collections::BTreeSet::new();
+        for line in text.lines().filter(|l|!l.is_empty()) {
+            let (k,_)=line.split_once('=').unwrap();
+            assert!(keys.insert(k),"duplicate {k}");
+        }
+        Ok(text)
+    }
+}
+fn contains_all(text:&str,want:&[&str]) {
+    for &line in want {assert!(text.lines().any(|v|v==line),"missing {line}: {text}");}
+}
+fn no_kin_write(text:&str) {
+    assert!(!text.contains("kin_tune_axes=1") && !text.contains("smart_tuning_protocol=2"),"{text}");
+}
+
+#[test]
+fn kin_loaded_matches_probe_profile_and_overlay_race()->io::Result<()> {
+    use crate::{active, stamp};
+    let m=Mirror::kin()?;
+    m.put("data/adb/modules/soc_freqcap/app_categories.conf","video=dev.daily\n")?;
+    m.put("data/adb/soc_freqcap/defaults/app_categories.conf","video_cpu=55\n")?;
+    m.put("data/adb/soc_freqcap/defaults/app_categories_bal.conf","video_cpu=45\n")?;
+    let cfg=format!("{CONF}PERF_STRENGTH=75\nKIN_PROFILE_active=fast\nKIN_PROFILE_fast_little=1536000\nKIN_PROFILE_fast_big=1632000\nKIN_PROFILE_fast_gpu=600\n");
+    fs::write(m.0.config(),cfg)?;
+    let mut d=Daemon::claim(&m.0)?;
+    let mut s=crate::service::Sampler::default();
+    let text=m.observe(&mut d,&mut s)?;
+    let id=[m.0.config(),m.0.module.join("app_categories.conf"),m.0.data.join("defaults/app_categories_bal.conf"),
+        m.0.data.join("games.txt"),m.0.data.join("app_modes.conf")].map(|p|format!("{:x}",stamp(&p))).join(":");
+    contains_all(&text,&[&format!("kin_loaded={id}"),"kin_profile=fast","kin_protocol=3","kin_fresh=1",
+        "kin_cpu0=0,384000,3628800,1536000,1536000,0,0,0","kin_cpu1=6,768000,4608000,1632000,1632000,0,0,0",
+        "kin_tune_axes=1","gpu_cap=630000000,600000000,600000000,1,0","gpu_result=matched","fgtype=2","src=category"]);
+    assert!(!text.contains("smart_tuning_protocol=") && !text.contains("kin_curve"));
+    m.check("1536000","1632000","600000000");
+    let probe=format!("cap {} {id}\n",std::process::id());
+    assert_eq!(active(&m.0,true),Some(probe));
+    m.put("data/adb/soc_freqcap/ai_app_caps_cap.conf","dev.other=35:40:30\n")?;
+    assert!(active(&m.0,true).is_none());
+    m.observe(&mut d,&mut s)?;
+    assert!(active(&m.0,true).is_some());
+    m.put("data/adb/soc_freqcap/app_categories.conf","video=dev.daily\n")?;
+    assert!(active(&m.0,true).is_none());
+    assert_eq!(active(&m.0,false).as_deref(),Some("cap\n"));
+    let t=m.observe(&mut d,&mut s)?;
+    assert!(!t.contains(&format!("kin_loaded={id}")));
+    assert!(d.finish()?.is_empty());
+    m.check("3628800","4608000","900000000");
+    Ok(())
+}
+
+#[test]
+fn kin_headroom_ignores_legacy_thresholds()->io::Result<()> {
+    // Even 44% of the BIG peak is above the LITTLE goal: isolate headroom
+    // from direct vendor clamps on the voting axis.
+    for (hr,soft,hard) in [(70,0,0),(69,1,0),(45,1,0),(44,1,1)] {
+        let m=Mirror::kin()?;
+        fs::write(m.0.config(),format!("{CONF}FSM_HR_SOFT=1\nFSM_HR_HARD=99\n"))?;
+        m.put("sys/module/msm_performance/parameters/cpu_max_freq",&format!("0:{}",46_080*hr))?;
+        let mut d=Daemon::claim(&m.0)?;
+        let text=m.observe(&mut d,&mut crate::service::Sampler::default())?;
+        contains_all(&text,&[&format!("hr={hr}"),"hrv=1",&format!("hrs={soft}"),&format!("hrh={hard}")]);
+        if hr==70 {contains_all(&text,&["kin_tune_axes=1"]);} else {no_kin_write(&text);}
+        assert!(d.finish()?.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn inferred_game_keeps_max_capped_but_listed_game_hands_back()->io::Result<()> {
+    let m=Mirror::kin()?;
+    let cfg=format!("{}FSM_LEARN=1\nFSM_BOUNDS=1\nFSM_BATTERY_BIAS=0\nFSM_LEARN_PROGRESS=-1\nFSM_LEARN_RATE=80\n",CONF.replace("STRATEGY=cap","STRATEGY=smart"));
+    fs::write(m.0.config(),&cfg)?;
+    m.put("sys/class/kgsl/kgsl-3d0/gpu_busy_percentage","95")?;
+    let mut d=Daemon::claim(&m.0)?;
+    m.tick(&mut d,"dev.daily",0)?;
+    m.check("1900800","2112000","600000000");
+    let mut sensors=sf_sensors::Monitor::default();
+    let at=crate::service::elapsed_ms();
+    let mut sample=sf_sensors::Sample::default();
+    // Six sustained GPU readings, then two confirmations. Keep the CPU
+    // deltas valid so the FSM, not missing evidence, vetoes Kin.
+    for i in 0..8 {
+        let line=format!("{} 0 0 {}",100+20*i,100+80*i);
+        m.put("proc/stat",&format!("cpu0 {line}\ncpu6 {line}\n"))?;
+        sample=sensors.step(&m.0.root,&cfg,at-(7-i)*1500,false,true,false);
+    }
+    let frame=crate::policy::Frame{smart_cpu:sample.smart_cpu,smart_gpu:sample.smart_gpu,
+        exact_khz:sample.smart_max_khz,temp_m:sample.temperature_milli,..Default::default()};
+    let input=Input{now:mono_ms()+500,screen:Some(true),package:Some("dev.daily".into()),
+        confirmed:true,source:"window".into(),frame,sample,overlay_valid:true,..Input::default()};
+    let text=d.sampled(&m.0,&input,true)?;
+    contains_all(&text,&["state=normal","reason=-","fsm=5","fsmw=0","smart_gpu=95","smart_cpu=20",
+        "kin_fresh=1","kin_external=0","cpu_result_0=matched","cpu_result_6=matched","gpu_result=matched"]);
+    no_kin_write(&text);
+    m.check("1900800","2112000","600000000");
+    contains_all(&m.tick(&mut d,"dev.game",1000)?,&["state=game","reason=game"]);
+    m.check("3628800","4608000","900000000");
+    assert!(d.finish()?.is_empty());Ok(())
+}
+
+#[test]
+fn kin_smart_uses_real_curves_and_protections()->io::Result<()> {
+    let m=Mirror::kin()?;
+    let cfg=format!("{}FSM_LEARN=1\nFSM_BOUNDS=1\nFSM_BATTERY_BIAS=42\nFSM_LEARN_PROGRESS=753\nFSM_LEARN_RATE=0\nFSM_CPU_LIGHT_OTHER=55\nFSM_CPU_LIGHT_BIG=46\nFSM_GPU_LIGHT=70\n",CONF.replace("STRATEGY=cap","STRATEGY=smart"));
+    fs::write(m.0.config(),&cfg)?;
+    let mut d=Daemon::claim(&m.0)?;
+    let mut s=crate::service::Sampler::default();
+    // Prime real CPU deltas and the two-observation LIGHT confirmation.
+    let at=crate::service::elapsed_ms();
+    for i in 0..3 {
+        let line=format!("{} 0 0 {}",100+20*i,100+80*i);
+        m.put("proc/stat",&format!("cpu0 {line}\ncpu6 {line}\n"))?;
+        if i<2 {s.sensors.step(&m.0.root,&cfg,at-3000+i*1500,false,true,false);}
+    }
+    let text=m.observe(&mut d,&mut s)?;
+    contains_all(&text,&["fsm=1","fsmw=0","alpha=542","smart_cpu=20","learn_gen=0","learn_note=paused",
+        "kin_tune_axes=1","smart_tuning_protocol=2","battery_bias=42","learn_progress=753","learning_weight=753","learn_rate=0"]);
+    let curves=sf_sensors::kin_curves([(384000,3628800),(768000,4608000)],542).unwrap();
+    for (i,[l,b,g]) in curves.into_iter().enumerate(){
+        contains_all(&text,&[&format!("kin_curve{i}={l},{b},{g}")]);
+    }
+    m.check("1900800","2112000","600000000");
+    // Only battery temperature changes: a cached CPU/GPU sample must not
+    // mask charging heat or leave it latched after cooling/unplugging.
+    m.put("sys/class/power_supply/battery/status","Charging")?;
+    m.put("sys/class/power_supply/battery/temp","414")?;
+    contains_all(&m.observe(&mut d,&mut s)?,&["chg=1","kin_hot=0","alpha=542"]);
+    m.put("sys/class/power_supply/battery/temp","415")?;
+    let charging=m.observe(&mut d,&mut s)?;
+    contains_all(&charging,&["chg=1","temp=45","kin_hot=1","alpha=800","kin_lowbat=0"]);
+    no_kin_write(&charging);
+    m.put("sys/class/power_supply/battery/status","Discharging")?;
+    contains_all(&m.observe(&mut d,&mut s)?,&["chg=0","kin_hot=0","alpha=542"]);
+    m.put("sys/module/msm_performance/parameters/cpu_max_freq","0:1200000 6:2112000")?;
+    let vote=m.observe(&mut d,&mut s)?;
+    contains_all(&vote,&["hrs=1","hrh=1"]);no_kin_write(&vote);
+    m.put("sys/class/power_supply/battery/capacity","12")?;
+    m.put("sys/class/thermal/thermal_zone1/temp","80000")?;
+    let hot=m.observe(&mut d,&mut s)?;
+    contains_all(&hot,&["kin_hot=1","kin_lowbat=1"]);no_kin_write(&hot);
+    fs::write(m.0.config(),format!("{cfg}FSM_LEARN_RATE=100\n"))?;
+    let dup=m.observe(&mut d,&mut s)?;
+    no_kin_write(&dup);assert!(!dup.contains("learn_rate="));
+    m.put("proc/33/cmdline","dev.game\0")?;
+    let game=m.observe(&mut d,&mut s)?;
+    contains_all(&game,&["reason=game","kin_fresh=0","fgtype=0"]);no_kin_write(&game);
+    assert!(d.finish()?.is_empty());Ok(())
+}

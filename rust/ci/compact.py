@@ -1,17 +1,10 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""Make a compact edition of the signed 26016 release, without rebuilding the APK or ELF.
-Legacy: python3 rust/ci/compact.py FULL.zip COMPACT.zip
-R2: python3 rust/ci/bundle.py --compact payload.bin signed.apk SDK_BUILD_TOOLS COMPACT.zip
-The input, original resources, flags and package identities are verified before export.
+"""Compact verified, signed payloads. Use the R4 preview sealer.
+For the archived 26016 converter, use the corresponding historical commit.
 """
-from pathlib import Path
-import hashlib,io,re,stat,sys,zipfile
+import hashlib, re
 
-BASE='a3f64e5cf3f8101cc7a2b63718ab8f3eb1a614873aaaae4e1e0c19f25d5458a7'
-PIN={'socfreqd':'654d3b3082c0e1ac19c7882d62acd1baabff4612d7e33ecaf09911e9c01fd5f7',
-     'ktufps':'619d12431f7ee70c413505bdf64bbcf4149d468526cd5f51af0e3bf5244395b8',
-     'soc_freqcap.apk':'87fd9bb8953cec63f476b0890fb983303a660053a75c680470db9007cfa3338f',
-     'module.prop':'d134012352b98ce0e5252c4d20f042f70dcf525a67e40ece13c951abb381985b'}
+PIN=('socfreqd', 'soc_freqcap.apk', 'module.prop')
 SEEDS=['socfreq.conf','app_modes.conf','app_categories.conf','games.txt','vendors.txt','scripts/builtin_modes.txt']
 CATALOG='scripts/defaults.ini'
 TAG=b'#@sf '
@@ -156,9 +149,9 @@ esac
     return s
 
 
-def compact(original, pins=PIN):
+def compact(original, pins):
     data=dict(original)
-    checked(len(data)==65 and manifest(data)==data['payload.sha256'],'base manifest')
+    checked(len(data)==62 and len(data['payload.sha256'].splitlines())==57 and manifest(data)==data['payload.sha256'],'base manifest')
     checked(set(pins)==set(PIN),'identity set')
     for p,d in pins.items():checked(sha(data[p])==d,p)
     names=sorted(n for n in data if n.startswith('adapt/') and n.endswith('.conf'))
@@ -179,35 +172,6 @@ def compact(original, pins=PIN):
     p='scripts/kin_strategy.sh'
     data[p]=once(data[p],b'. "$ROOT/scripts/kin_profiles.sh" || die KIN_UNAVAILABLE 4',profile.rstrip())
     data['payload.sha256']=manifest(data)
-    checked(len(data)==27 and len(data['payload.sha256'].splitlines())==22,'layout')
+    checked(len(data)==24 and len(data['payload.sha256'].splitlines())==19,'layout')
     for p in PIN:checked(data[p]==original[p],p)
     return data
-
-
-def archive(items):
-    buf=io.BytesIO()
-    with zipfile.ZipFile(buf,'w') as z:
-        for n,b in sorted(items.items()):
-            i=zipfile.ZipInfo(n,(2026,12,19,0,0,0));i.create_system=3
-            exe=n.endswith(('.sh','/update-binary')) or n in ('socfreqd','ktufps')
-            i.external_attr=(stat.S_IFREG|(0o755 if exe else 0o644))<<16
-            z.writestr(i,b,compress_type=zipfile.ZIP_DEFLATED,compresslevel=9)
-    return buf.getvalue()
-
-
-def build(raw):
-    checked(sha(raw)==BASE,'not original 26016 ZIP')
-    with zipfile.ZipFile(io.BytesIO(raw)) as z:
-        checked(not z.testzip() and len(z.namelist())==65,'source archive')
-        original={n:z.read(n) for n in z.namelist()}
-    files=compact(original);out=archive(files)
-    checked(out==archive(compact(original)),'nonreproducible')
-    with zipfile.ZipFile(io.BytesIO(out)) as z:
-        checked(not z.testzip() and z.namelist()==sorted(files),'compact archive')
-        for n,b in files.items():checked(z.read(n)==b,n)
-    return out
-
-if __name__=='__main__':
-    raw=Path(sys.argv[1]).read_bytes();blob=build(raw)
-    with Path(sys.argv[2]).open('xb') as f:f.write(blob)
-    print('Compact 65 -> 27',len(blob),sha(blob))

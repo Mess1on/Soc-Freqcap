@@ -4,7 +4,6 @@ package com.mess1on.socfreqcap
 import org.json.JSONArray
 import org.json.JSONObject
 import kotlin.math.abs
-import kotlin.math.roundToInt
 
 internal val studioPkg = Regex("[A-Za-z][A-Za-z0-9_]*(?:\\.[A-Za-z][A-Za-z0-9_]*)+")
 internal fun studioTarget(pkg: String) = pkg.length <= 160 && studioPkg.matches(pkg)
@@ -109,7 +108,7 @@ private val fixedLimits = linkedMapOf(
 
 // 只从白名单构造 JSON。真实目标和配置指纹不进入 context。
 internal class StudioBase(val mode: String, val pkg: String, val context: JSONObject, val before: Map<String, Int>,
-    val allowed: Map<String, StudioLimit>, val token: String = "", val weight: Int? = null) {
+    val allowed: Map<String, StudioLimit>, val token: String = "", val weight: Int? = null, val alpha: Int? = null) {
     val smart get() = mode == "smart" && pkg.isEmpty()
     val title get() = if (mode == "smart") "智能调度" else "固定限频"
     fun display(k: String, n: Int) = when {
@@ -187,10 +186,14 @@ internal fun studioFacts(mode: String, cfg: Fields, f: Fields): StudioFacts {
     return StudioFacts(JSONObject().put("device", d).put("config", actual), fixed, tiers, gpu)
 }
 
-internal fun studioContext(mode: String, pkg: String, cfg: Map<String,String>, f: Map<String,String>, gpuOnly: Boolean = false): StudioBase {
+internal fun studioContext(mode: String, pkg: String, cfg: Fields, f: Fields, gpuOnly: Boolean = false,
+    live: Fields = emptyMap()): StudioBase {
     val (context, fixed, tiers, gpu) = studioFacts(mode, cfg, f)
-    if (gpuOnly) {
-        check(pkg.isNotEmpty() || mode == "cap") { "请使用智能目标调节 GPU，CPU 学习曲线仅保留旧配置。" }
+    val smart = pkg.isEmpty() && mode == "smart"
+    if (smart) {
+        check(live.learningMatches(cfg)) { "请等待亮屏智能档加载学习参数，并确认模块已授权。" }
+    }
+    if (gpuOnly && !smart) {
         // v2 derives its writable axes from device.cpu. Keep app's original CPU values for the required CAS triple only.
         val device = context.getJSONObject("device")
         device.remove("cpu")
@@ -206,7 +209,7 @@ internal fun studioContext(mode: String, pkg: String, cfg: Map<String,String>, f
             val n = f[k.removePrefix("FSM_").lowercase()].number(meta.range)
             check(n != null && cfg[k] == n.toString()) { "请等待守护重新加载配置" }; n
         }
-        return StudioBase(mode, pkg, context, old, learning, token, f["learning_weight"].number(0..1000))
+        return StudioBase(mode, pkg, context, old, learning, token, f["learning_weight"].number(0..1000), live.alphaReading())
     }
     val app = pkg.isNotEmpty()
     val limits = (if (app) appLimits else fixedLimits).filter { (k,v) ->
@@ -230,43 +233,28 @@ internal fun studioContext(mode: String, pkg: String, cfg: Map<String,String>, f
 }
 
 internal val studioMetrics = linkedMapOf("cpuLoadPct" to ("整机 CPU" to "%"), "appCpuPct" to ("主进程占整机 CPU" to "%"),
-    "gpuLoadPct" to ("整机 GPU" to "%"), "temperatureC" to ("温度" to " ℃"), "batteryPct" to ("电量" to "%"),
-    "frameSubmitHz" to ("帧提交速率" to " 次/秒"))
-internal fun studioMetrics(raw: String, pkg: String): JSONObject {
+    "gpuLoadPct" to ("整机 GPU" to "%"), "temperatureC" to ("温度" to " ℃"), "batteryPct" to ("电量" to "%"))
+internal fun workloadReadings(raw: String, pkg: String): Map<String, Double> {
     val f = studioFields(raw)
     if (pkg.isEmpty()) check(f["telemetry_version"] == "1") { "设备采样协议不匹配" }
     else check(f["sample_version"] == "2" && studioTarget(pkg) && f["app_package"] == pkg) { "前台目标未确认" }
-    val t = JSONObject()
+    val t = linkedMapOf<String, Double>()
     for (k in studioMetrics.keys) {
-        if (k == "frameSubmitHz" || (k == "appCpuPct" && pkg.isEmpty())) continue
-        t.putOpt(k, if (k == "temperatureC") f[k].reading(-10,125) else f[k].reading(0,100))
+        if (k == "appCpuPct" && pkg.isEmpty()) continue
+        val value = if (k == "temperatureC") f[k].reading(-10,125) else f[k].reading(0,100)
+        if (value != null) t[k] = value
     }
-    if (pkg.isEmpty()) check(t.has("cpuLoadPct") || t.has("gpuLoadPct") || t.has("temperatureC")) { "未读到真实负载或温度" }
-    else check(t.has("cpuLoadPct") && t.has("appCpuPct")) { "缺少前台负载样本" }
+    if (pkg.isEmpty()) check("cpuLoadPct" in t || "gpuLoadPct" in t || "temperatureC" in t) { "未读到真实负载或温度" }
+    else check("cpuLoadPct" in t && "appCpuPct" in t) { "缺少前台负载样本" }
     return t
 }
-internal class StudioFrame(val pkg: String, raw: String) {
-    val at = android.os.SystemClock.elapsedRealtime()
-    val backend: String
-    val hz: Int
-    val samples: Int
-    init {
-        val f = studioFields(raw)
-        check(f["state"] != "exited") { "目标进程已退出" }
-        check(f["state"] != "no_data") { "没有足够帧事件，请保持画面运动" }
-        check(f["version"] == "1" && f["state"] == "ok" && f["metric"] == "buffer_submit" &&
-            (f["app_package"] == null || f["app_package"] == pkg)) { "未得到有效帧提交数据" }
-        backend = when (f["backend"]) { "ebpf" -> "eBPF"; "tracefs" -> "tracefs"; else -> error("采样来源未知") }
-        hz = f["fps"].reading(0,480)?.roundToInt() ?: error("帧提交速率无效")
-        samples = f["samples"].number(1..100000) ?: error("帧样本数无效")
-    }
-}
-
-internal class StudioDraft(val base: StudioBase, val summary: String, val changes: Map<String,Int>, val survey: Boolean = false)
-internal class StudioRequest(val base: StudioBase, val raw: String, val at: Long, val frameAt: Long?) {
+internal fun studioMetrics(raw: String, pkg: String) = JSONObject(workloadReadings(raw, pkg))
+internal class StudioDraft(val base: StudioBase, val summary: String, val changes: Map<String,Int>,
+    val survey: Boolean = false, val explicitBias: Boolean = false)
+internal class StudioRequest(val base: StudioBase, val raw: String, val at: Long) {
     fun verifyTime() {
         val now = android.os.SystemClock.elapsedRealtime()
-        check(now - at in 0L until 300000L && (frameAt == null || now - frameAt in 0L until 300000L)) { "采样已过期，请重新采样" }
+        check(now - at in 0L until 300000L) { "采样已过期，请重新采样" }
     }
     fun parse(r: JSONObject): StudioDraft? {
         val d = r.getJSONObject("recommendation")
@@ -286,6 +274,12 @@ internal class StudioRequest(val base: StudioBase, val raw: String, val at: Long
         }
         if (patch.isEmpty()) return null
         base.validate(patch)
+        val bias = patch[BIAS_KEY]
+        if (bias != null && !safeBias(base.before.getValue(BIAS_KEY),bias,base.alpha)) {
+            patch.remove(BIAS_KEY)
+            if (patch.isEmpty()) return null
+            return StudioDraft(base, "$summary\n已忽略可能影响响应的省电偏移上调。", patch)
+        }
         return StudioDraft(base, summary, patch)
     }
 }

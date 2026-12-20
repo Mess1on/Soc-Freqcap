@@ -63,7 +63,7 @@ for _root in /data/adb/modules /data/adb/ap/modules /data/adb/ksu/modules /data/
     abort '请先在管理器停用 KTU 动态智能限频，再安装本模块，避免两套守护同时写频率'
   fi
 done
-ui_print '  预览版 App 2.6.11 · CPU/GPU 超限下压 · 请重启生效'
+ui_print '  预览版 App 2.6.12 · CPU/GPU 超限下压 · 请重启生效'
 # 提示
 MODEL="$(getprop ro.product.model 2>/dev/null)"
 . "$MODPATH/scripts/soc_preset.sh"
@@ -91,8 +91,6 @@ ui_print " "
 # 权限
 set_perm_recursive "$MODPATH" 0 0 0755 0644
 set_perm "$MODPATH/socfreqd"       0 0 0755
-[ ! -f "$MODPATH/ktufps" ] || set_perm "$MODPATH/ktufps" 0 0 0755
-[ ! -f "$MODPATH/scripts/fps_probe.sh" ] || set_perm "$MODPATH/scripts/fps_probe.sh" 0 0 0755
 [ ! -f "$MODPATH/scripts/ai_workload.sh" ] || set_perm "$MODPATH/scripts/ai_workload.sh" 0 0 0755
 set_perm "$MODPATH/service.sh"     0 0 0755
 set_perm "$MODPATH/action.sh"      0 0 0755

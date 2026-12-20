@@ -23,7 +23,7 @@ Username: case-insensitive ASCII, 3–32 chars, starts with `[A-Za-z0-9_]`, rema
 {"requestId":"a810597b-cbde-4a5b-a026-f95a815b636a","preference":"balanced","telemetry":{"cpuLoadPct":37.5,"current":{"FSM_TICK_S":2,"FSM_ALPHA":500}}}
 ```
 
-`requestId` matches `[A-Za-z0-9_-]{8,64}`; generate a UUID for each new action and reuse the exact payload and ID for retries. Preference is `balanced`, `battery`, or `smooth`. Telemetry object is required and may be empty. Optional finite numeric fields: `cpuLoadPct` and `gpuLoadPct` 0–100, `temperatureC` −10–125, `batteryPct` 0–100, `frameSubmitHz` 0–480. Omit unknown readings, never fabricate them. Optional `current` contains any subset of the following three integer settings within the same ranges; omit actual values outside these ranges. `changes` contains 1–3 of these entries, differing from provided current values, and `summary` is plain short display text, never commands or execution instructions.
+`requestId` matches `[A-Za-z0-9_-]{8,64}`; generate a UUID for each new action and reuse the exact payload and ID for retries. Preference is `balanced`, `battery`, or `smooth`. Telemetry object is required and may be empty. Optional finite numeric fields: `cpuLoadPct` and `gpuLoadPct` 0–100, `temperatureC` −10–125, `batteryPct` 0–100. Omit unknown readings, never fabricate them. Optional `current` contains any subset of the following three integer settings within the same ranges; omit actual values outside these ranges. `changes` contains 1–3 of these entries, differing from provided current values, and `summary` is plain short display text, never commands or execution instructions.
 
 | Integer setting | Range | Meaning |
 |---|---:|---|

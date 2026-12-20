@@ -364,7 +364,7 @@ internal class MainActivity:ComponentActivity(){
             "apps","sleep","white"->drawBook()
             "settings","access","theme","wallpaper","logs","about","manage","support"->drawSettings()
             "monitor","energy","readback"->drawMonitor()
-            "ai","quota","fps"->drawStudio()
+            "ai","quota"->drawStudio()
             else->if(route.startsWith("ai_"))drawStudio() else drawPolicy()
         }
     }
@@ -579,7 +579,7 @@ internal class MainActivity:ComponentActivity(){
         }){appIcons.clear();installed=items;appsState.installed=items;if(items.isEmpty())toast("没有可选应用");render()}
     }
     val guestUsage=GuestUsage()
-    val kinUsage=GuestUsage()
+    val kinUsage get() = guestUsage
     fun guestTune(payload:JSONObject,done:(JSONObject)->Unit){
         if(busy || !ready || !started || isFinishing || isDestroyed)return
         val e=epoch;showBusy("正在请求调节建议")
@@ -596,14 +596,12 @@ internal class MainActivity:ComponentActivity(){
             }
         }
     }
-    fun sample(pkg:String,workload:Boolean):String {
+    fun sampleWorkload(pkg:String):String {
         val dir=rootDir
-        check(ready&&dir in ModuleBackend.moduleRoots && studioTarget(pkg)){"无效的采样目标"}
+        check(ready && dir != null && dir in ModuleBackend.moduleRoots && studioTarget(pkg)) { "无效的采样目标" }
         check(packageManager.getApplicationInfo(pkg,0).enabled){"应用已停用"}
-        val script=if(workload)"ai_workload" else "fps_probe"
-        val file="$dir/scripts/$script.sh"
-        val cmd=if(workload)"exec /system/bin/sh '$file' '$pkg'" else
-            "[ -x '$dir/ktufps' ] || exit 78; /system/bin/sleep 5; pid=\$(/system/bin/pidof -s '$pkg') || exit 79; exec /system/bin/sh '$file' \"\$pid\""
+        val file="$dir/scripts/ai_workload.sh"
+        val cmd="exec /system/bin/sh '$file' '$pkg'"
         val result=RootShell.execSync("[ -f '$file' ] || exit 78; $cmd",22000)
         check(result.ok()){when(result.code){78->"当前模块不支持采样";79->"请切换到目标应用";else->"没有有效样本，请保持目标应用在前台"}}
         return result.out.orEmpty().trimEnd()

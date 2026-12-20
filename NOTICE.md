@@ -35,8 +35,6 @@ PolyForm Noncommercial 1.0.0 分发，各上游项目的版权归其原作者所
 
 ### 各来源的具体作用
 
-**KTU 帧提交采样** —— [`powerd-freqcap@b1f4162`](https://github.com/kktwo2923-creator/powerd-freqcap/tree/b1f4162ac4fa025d04d7dafa942ffbd3acde8018/ktu) 的 `ktufps`，按原 SPDX `GPL-3.0-or-later` 保留在 [`native/ktufps/`](native/ktufps/)，附原版权声明、许可和测试。SOC 仅接入独立的按需诊断，不替换 `socfreqd` 或其限频逻辑。该目录继续适用 GPL-3.0-or-later，不随本项目整体许可变更。
-
 **Kin** —— 提供智能调度与前台识别的整体模型：六态负载判断、应用画像与按应用生效的调度档、
 无障碍前台推送，以及“App 只做界面、调度在守护”的分工。本项目的前台检测与调度交互参照这套模型实现。
 
@@ -53,7 +51,5 @@ PolyForm Noncommercial 1.0.0 分发，各上游项目的版权归其原作者所
 
 ## 四、第三方组件
 
-- [`native/ktufps/`](native/ktufps/)（KTU 帧提交采样探针）来自 `powerd-freqcap`，仍按原 SPDX
-  `GPL-3.0-or-later` 授权，许可原文见 [`native/ktufps/COPYING`](native/ktufps/COPYING)，不随本项目整体许可变更。
 - 项目内其他开源组件（例如构建脚本、图标处理与测试工具），其版权与许可归各自作者所有，并保留在
   相应文件头部或依赖声明中。若某文件的头部声明与本文件不一致，以该文件头部为准。

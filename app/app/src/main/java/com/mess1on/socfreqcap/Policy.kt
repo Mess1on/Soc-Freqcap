@@ -98,7 +98,7 @@ private fun MainActivity.policyHome() {
     card {
         row(this,frequencyTitle,"按硬件频点或百分比选择",policyData.hint("cfg_freq"),if(status.systemCpu())"gpu" else "cpu", link = true){go("cfg_freq",frequencyTitle)}
         if(restrictedCpu)row(this,"游戏与满血应用","交还系统调度 · 管理应用场景",icon="game", link = true){go("apps","应用")}
-        row(this,"性能画像",if(restrictedCpu)"仅调节 GPU 额外上限" else "单独编辑、预览和启用",icon="layers", link = true){go("ai_profiles","性能画像")}
+        row(this,"性能画像",if(status.systemCpu())"仅调节 GPU 额外上限" else "单独编辑、预览和启用",icon="layers", link = true){go("ai_profiles","性能画像")}
     }
     if(restrictedCpu)restrictedCpuCard()
     // All tools are reachable directly from 功能. Keep the active mode's next step here.

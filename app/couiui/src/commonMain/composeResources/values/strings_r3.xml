@@ -29,7 +29,6 @@
     <string name="r3_hint_track">Frequency, load and temperature</string>
     <string name="r3_hint_energy">Screen-on and standby usage</string>
     <string name="r3_hint_read">Compare targets and live readings</string>
-    <string name="r3_hint_frame">Sample submitted frames</string>
     <string name="r3_hint_cap">Caps, screen off and handover</string>
     <string name="r3_hint_profile">Extra GPU limits</string>
     <string name="r3_hint_category">Configure by category</string>
@@ -43,4 +42,29 @@
     <string name="r3_lower">Fixed · Lower only</string>
     <string name="r3_lower_smart">Smart · Lower only</string>
     <string name="r3_system">The system manages the CPU. Legacy tuning and thread settings are saved but inactive.</string>
+    <string name="kin_merge_summary">Learning, smart policy, app categories and performance profiles</string>
+    <string name="kin_merge_params">Current configuration</string>
+    <string name="kin_merge_profile">Performance profiles</string>
+    <string name="kin_merge_mode">Active mode</string>
+    <string name="kin_merge_stored">Saved, not confirmed active</string>
+    <string name="kin_merge_one">One target at a time</string>
+    <string name="kin_merge_offline">Local preview</string>
+    <string name="kin_merge_local">Offline</string>
+    <string name="kin_merge_oneapp">Tune an app</string>
+    <string name="kin_merge_entry">Tune a single app</string>
+    <string name="kin_merge_app">Tune this app with AI</string>
+    <string name="kin_merge_category">Tune this category</string>
+    <string name="kin_merge_choose">Choose app</string>
+    <string name="kin_merge_loading">Read local settings</string>
+    <string name="kin_merge_read">Read baseline</string>
+    <string name="kin_merge_refresh">Refresh baseline</string>
+    <string name="kin_merge_policy">Read local values and preview suggestions</string>
+    <string name="kin_merge_start">Start questionnaire</string>
+    <string name="kin_merge_next">Continue questionnaire</string>
+    <string name="kin_merge_auth">Refresh settings and authorization</string>
+    <string name="kin_merge_charge">Fixed mode · Device tuning</string>
+    <string name="kin_merge_relax">Local performance plan</string>
+    <string name="kin_merge_save">Local battery plan</string>
+    <string name="kin_merge_fields">Preview verified CPU and GPU domains</string>
+    <string name="kin_merge_privacy">Only the selected app is used. The app list stays on the device.</string>
 </resources>
