@@ -37,6 +37,10 @@ impl Frame {
         let base=if manual {app[0]} else if c.smart && self.smart_cpu[t]>0 {self.smart_cpu[t]} else if !c.smart && c.fixed[t]>0 {c.fixed[t]} else {c.cpu[t]};
         let precise=self.exact_khz.get(p.id as usize).copied().unwrap_or(0);
         let mut raw=if manual {scale(base)} else if c.smart && precise>0 {precise.min(p.hw_max)} else {scale(base.saturating_add(self.dynamic_delta.min(0)).clamp(1,100))};
+        if self.camera && !manual && !self.screen_off && c.fields.contains("CAMERA_HOLD_PCT") {
+            let pct=c.fields.number("CAMERA_HOLD_PCT",40,100,80);
+            raw=raw.min(scale(pct));
+        }
         if !manual && self.profile_ok && !self.screen_off && !self.camera {
             let v=match t {0=>c.profile[1],3=>c.profile[0],_=>0};
             if v>p.hw_min && v<=p.hw_max && p.frequencies.contains(&v){raw=raw.min(v);}

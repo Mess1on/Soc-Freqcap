@@ -17,6 +17,7 @@ pub mod policy;
 pub mod lifecycle;
 pub mod daemon;
 mod service;
+mod overrides;
 #[cfg(test)]
 mod integration;
 pub const VERSION: &str = "2.6 R3 Down Only";

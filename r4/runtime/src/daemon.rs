@@ -134,7 +134,7 @@ pub struct Daemon {
     e:Engine,
     events:Watch,
     fas:sf_fas::Observer,
-    stamp:Option<[u64;8]>,
+    stamp:Option<[u64;9]>,
     cfg:Config,
     started:i64,
     tick:u64,
@@ -173,7 +173,15 @@ impl Daemon {
         }
         self.failures=self.failures.saturating_add(1);false
     }
+    fn before_submit(&mut self,p:&Paths)->io::Result<bool> {
+        if self.permitted(p){return Ok(true);}
+        self.scene=Scene::Recovery;
+        self.events.suspend();
+        if self.owner.should_stop(){self.release()?;}
+        Ok(false)
+    }
     fn release(&mut self)->io::Result<Pending>{
+        if !self.owner.alive(){return Err(io::ErrorKind::AlreadyExists.into());}
         self.events.suspend();self.cpu=[Report::default();16];self.gpu=Report::default();self.gpu_request=0;
         self.cpu_after=[0;16];self.errors=[0;16];
         self.retry_handoff=true;
@@ -189,8 +197,8 @@ impl Daemon {
         self.owner.alive() && !lifecycle::stopping() && !lifecycle::blocked(p) &&
         !lifecycle::paused(p) && self.cfg.valid_strategy() && self.stamp==Some(Config::identity(p))
     }
-    pub(crate) fn prepare(&mut self,p:&Paths)->Option<&Config> {
-        (self.reload(p) && self.permitted(p)).then_some(&self.cfg)
+    pub(crate) fn prepare(&mut self,p:&Paths)->Option<(&Config,&Engine)> {
+        (self.reload(p) && self.permitted(p)).then_some((&self.cfg,&self.e))
     }
     pub(crate) fn stopping(&self)->bool {self.owner.should_stop()}
     pub(crate) fn current_scene(&self)->Scene {self.scene}
@@ -242,7 +250,7 @@ impl Daemon {
             if target<=0 {self.cpu[i].result="floor";continue;}
             let due=now>=self.cpu_after[i];
             if due {
-                if !self.permitted(p){self.scene=Scene::Recovery;self.release()?;return Ok(());}
+                if !self.before_submit(p)?{return Ok(());}
                 let result=self.e.apply_cpu(policy.id,target)?;
                 self.events.stats.cpu+=u64::from(result.submitted);
                 self.cpu[i].result=observation(&result);
@@ -261,7 +269,7 @@ impl Daemon {
                 GpuPlan::Reject{requested}=>{self.gpu_request=requested;self.gpu.result="rejected";}
                 GpuPlan::Cap{requested,target}=>{
                     self.gpu_request=requested;
-                    if !self.permitted(p){self.scene=Scene::Recovery;self.release()?;return Ok(());}
+                    if !self.before_submit(p)?{return Ok(());}
                     let r=self.e.apply_gpu(target)?;
                     self.gpu=Report{goal:target,result:observation(&r)};
                     self.events.stats.gpu+=u64::from(r.submitted);
@@ -304,7 +312,11 @@ impl Daemon {
         let now=mono_ms();self.owner.heartbeat(now)?;
         let _=self.events.wait(delay.clamp(0,1600))?;
         if now.saturating_sub(self.last_epoch)>60_000 {self.last_epoch=now;}
-        if !self.owner.alive() || !self.permitted(p){let _=self.release()?;}
+        // A stale configuration only revokes permission for a NEW write.
+        // Dropping existing ownership here would raise Max on every reload.
+        // Pause/disable/signal are explicit handoff requests. Lock loss is not.
+        if !self.owner.alive(){return Err(io::ErrorKind::AlreadyExists.into());}
+        if self.owner.should_stop() || lifecycle::blocked(p){let _=self.release()?;}
         Ok(())
     }
     pub fn uptime_ms(&self)->i64 {mono_ms().saturating_sub(self.started)}

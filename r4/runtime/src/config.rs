@@ -135,8 +135,8 @@ impl Config {
     pub(crate) fn valid_strategy(&self)->bool {
         !self.fields.contains("STRATEGY") || matches!(self.fields.get("STRATEGY"),Some("cap"|"smart"))
     }
-    pub(crate) fn identity(p:&Paths)->[u64;8] {
-        [p.config(),p.data.join("games.txt"),p.data.join("app_modes.conf"),p.data.join("app_categories.conf"),p.data.join("defaults/app_categories.conf"),p.data.join("defaults/app_categories_bal.conf"),p.data.join("ai_app_caps.conf"),p.module.join("app_categories.conf")].map(|file|stamp(&file))
+    pub(crate) fn identity(p:&Paths)->[u64;9] {
+        [p.config(),p.data.join("games.txt"),p.data.join("app_modes.conf"),p.data.join("app_categories.conf"),p.data.join("defaults/app_categories.conf"),p.data.join("defaults/app_categories_bal.conf"),p.data.join("ai_app_caps.conf"),p.module.join("app_categories.conf"),p.data.join("ai_app_caps_cap.conf")].map(|file|stamp(&file))
     }
     pub fn load(p:&Paths)->io::Result<Self> {
         let start=stamp(&p.config());

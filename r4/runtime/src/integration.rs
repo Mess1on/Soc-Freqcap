@@ -64,6 +64,10 @@ fn r3_downonly_then_game_and_full()->io::Result<()>{
         }
         m.check("1900800","2112000","600000000");
         fs::write(m.0.config(),CONF.replace("=46","=54").replace("=55","=56").replace("=70","=100"))?;
+        // Include the interval between wake and sampling: `permitted` must be
+        // false during a config change, but Max must remain at the lower cap.
+        d.idle_once(&m.0,0)?;
+        m.check("1900800","2112000","600000000");
         let status=m.tick(&mut d,"dev.daily",500)?;
         for line in ["cap_cpu_writes=2","cap_gpu_writes=1","cpu_result_6=lower","cpu_goal_6=2438400"] {
             assert!(status.lines().any(|s|s==line),"missing {line}: {status}");

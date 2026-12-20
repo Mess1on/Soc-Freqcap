@@ -23,20 +23,27 @@ fn boot_window(p:&Paths,cfg:&Config,now:i64)->bool {
 #[derive(Default)]
 struct Sampler {
     foreground:Observer,
+    scan:sf_foreground::Scan,
     sensors:Monitor,
     previous:(Option<String>,Option<bool>),
-    snapshot:Option<[u64;8]>,
+    snapshot:Option<[u64;9]>,
+    overrides:crate::overrides::Overrides,
 }
 impl Sampler {
     fn observe(&mut self,p:&Paths,d:&mut Daemon)->io::Result<i32> {
         let now=mono_ms();
         let held=d.current_scene()==Scene::Game;
         let identity=Config::identity(p);
-        if self.snapshot!=Some(identity) {self.foreground.invalidate();self.snapshot=Some(identity);}
-        let Some(c)=d.prepare(p) else {
+        let Some((c,device))=d.prepare(p) else {
+            self.snapshot=None;
             d.sampled(p,&Input{now,..Input::default()},false)?;
             return Ok(500);
         };
+        if self.snapshot!=Some(identity) {
+            self.foreground.invalidate();
+            self.overrides=crate::overrides::Overrides::load(p,c,device)?;
+            self.snapshot=Some(identity);
+        }
         self.foreground.set_acc(c.fields.on("FG_ACC",true));
         let focus=self.foreground.sample_with_game(&p.root,now,held,|name|c.is_game(name));
         let pair=(focus.package.clone(),focus.screen_on);
@@ -49,17 +56,37 @@ impl Sampler {
         let boot=boot_window(p,c,ts);
         let confirmed=focus.confirmed && (!focus.overlay || c.is_game(name));
         let game=c.is_game(name);
-        let daily=confirmed && !game && mode!=Mode::Full && !boot && focus.screen_on==Some(true);
+        let eligible=confirmed && !game && mode!=Mode::Full && !boot && focus.screen_on==Some(true);
+        let cameras=c.fields.on("CAMERA_HOLD",true);
+        let camera=cameras && eligible && (matches!(name,"com.android.camera"|"com.oplus.camera"|"com.coloros.camera"|
+            "com.google.android.GoogleCamera"|"com.miui.camera"|"com.huawei.camera"|"com.vivo.camera"|"com.iqoo.camera"|
+            "com.oneplus.camera"|"com.sec.android.app.camera"|"com.samsung.android.cameraxservice"|"com.meitu.meiyancamera"|
+            "com.lemon.lv"|"com.ss.android.ugc.aweme.lite.camera") || c.fields.get("CAMERA_HOLD_PKGS").is_some_and(|list|
+                list.split([',',' ']).any(|value|value==name)));
+        let scan=self.scan.protected(&p.root,(eligible && cameras).then_some(name),ts,c.fields.on("FG_ACC",true),focus.source=="acc");
+        let daily=eligible && !scan;
         let category=if daily {c.category(name)} else {None};
         self.sensors.set_classified(category.is_some());
         let sample=self.sensors.step(&p.root,c.raw(),ts,off,daily,changed);
-        let frame=Frame{screen_off:off,mode,category,profile_ok:!c.profile_id.is_empty(),
+        let mut ai=[0;3];
+        if daily && mode==Mode::Global && !camera && !focus.overlay {
+            let row=self.overrides.limits(name);
+            if row!=[0;3] {
+                let verified=focus.source=="window" || {
+                    let f=self.foreground.sample_with_game(&p.root,mono_ms(),true,|pkg|c.is_game(pkg));
+                    f.source=="window" && !f.overlay && f.confirmed && f.screen_on==Some(true) && f.package==focus.package
+                };
+                if verified {ai=row.map(|v|v as i32);}
+                else {self.foreground.invalidate();}
+            }
+        }
+        let frame=Frame{screen_off:off,camera,mode,category,profile_ok:self.overrides.profile_ok(),ai,
             temp_m:sample.temperature_milli,thermal_steps:sample.thermal_steps,
             battery_cut:sample.battery_cut,smart_gpu:sample.smart_gpu,smart_cpu:sample.smart_cpu,
-            dynamic_delta:sample.delta,exact_khz:sample.smart_max_khz,..Frame::default()};
+            dynamic_delta:sample.delta,exact_khz:sample.smart_max_khz};
         let mut input=Input{now:mono_ms(),screen:focus.screen_on,package:focus.package,confirmed,
-            source:focus.source,boot,frame,fsm:sample.fsm,battery:sample.capacity,
-            charging:sample.charging,psi_steps:sample.psi_steps,..Input::default()};
+            source:focus.source,boot,camera:scan,frame,fsm:sample.fsm,battery:sample.capacity,
+            charging:sample.charging,psi_steps:sample.psi_steps};
         if self.foreground.changed(&p.root){input.confirmed=false;input.screen=None;}
         d.sampled(p,&input,Config::identity(p)==identity)?;
         Ok(if off {1600} else if game {410} else {350})

@@ -5,7 +5,7 @@ use crate::root::Root;
 use std::io::{self, Read};
 
 #[derive(Clone, Copy)]
-pub(crate) enum Query { Window, Input, Power }
+pub(crate) enum Query { Window, Input, Power, WeChatCamera, AlipayCamera }
 
 impl Query {
     pub fn run(self, root: &Root, line: impl FnMut(&str)) -> bool {
@@ -16,6 +16,8 @@ impl Query {
             Self::Window => "dev/soc_freqcap/dumpsys_window",
             Self::Input => "dev/soc_freqcap/dumpsys_input",
             Self::Power => "dev/soc_freqcap/dumpsys_power",
+            Self::WeChatCamera => "dev/soc_freqcap/camera_wx",
+            Self::AlipayCamera => "dev/soc_freqcap/camera_ali",
         };
         let Ok(mut file) = root.file(fixture) else { return false };
         loop {
@@ -48,9 +50,13 @@ impl Query {
             Self::Window => (&["-t", "1", "window", "displays"], 1),
             Self::Input => (&["-t", "1", "input"], 1),
             Self::Power => (&["-t", "2", "power"], 2),
+            Self::WeChatCamera => (&["appops", "get", "--user", "current", "com.tencent.mm", "CAMERA"], 1),
+            Self::AlipayCamera => (&["appops", "get", "--user", "current", "com.eg.android.AlipayGphone", "CAMERA"], 1),
         };
         let deadline = Instant::now() + Duration::from_secs(secs);
-        let mut command = Command::new("/system/bin/dumpsys");
+        let mut command = Command::new(if matches!(self, Self::WeChatCamera | Self::AlipayCamera) {
+            "/system/bin/cmd"
+        } else { "/system/bin/dumpsys" });
         command.args(args).env_clear().stdin(Stdio::null()).stderr(Stdio::null())
             .stdout(Stdio::piped());
         let owner = std::process::id();

@@ -2,3 +2,4 @@
 {"name":"r4-poll","args":["cap-probe","poll","1"]}
 {"name":"r4-cores","args":["cores"]}
 {"name":"r4-probe","args":["probe"]}
+{"name":"r4-export","args":["export"]}

@@ -12,6 +12,8 @@ mod package;
 mod query;
 mod root;
 mod screen;
+mod camera;
+pub use camera::Scan;
 mod top;
 mod window;
 
