@@ -1,8 +1,0 @@
-build/
-.gradle/
-local.properties
-keystore/
-keystore.properties
-*.iml
-.idea/
-.DS_Store

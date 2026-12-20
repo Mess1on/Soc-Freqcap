@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="app/artwork/C3-Soc-round.svg" width="88" height="88" alt="Soc 标志">
+  <img src="https://raw.githubusercontent.com/Mess1on/Soc-Freqcap-APP/main/artwork/C3-Soc-round.svg" width="88" height="88" alt="Soc 标志">
 </p>
 
 <h1 align="center">Soc 智能限频</h1>
@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href="https://github.com/Mess1on/Soc-Freqcap/releases"><strong>下载发布版</strong></a> ·
-  <a href="app/README.md">控制端指南</a> ·
+  <a href="https://github.com/Mess1on/Soc-Freqcap-APP">控制端指南</a> ·
   <a href="CHANGELOG.md">更新日志</a> ·
   <a href="https://github.com/Mess1on/Soc-Freqcap/issues">问题反馈</a>
 </p>
@@ -68,22 +68,21 @@ D=/data/adb/modules/soc_freqcap
 
 ## 开发
 
-- [Android 控制端](app/)：Kotlin 实现，支持 COUI 和液态玻璃两种界面，通过 [api.sh](api.sh) 与模块通信。
+- [Android 控制端](https://github.com/Mess1on/Soc-Freqcap-APP)：Kotlin 实现，支持 COUI 和液态玻璃两种界面，通过 [api.sh](api.sh) 与模块通信。
 - [Rust R4 预览守护](r4/)：由 9 个 Rust crate 直接构建 ARM64 独立 ELF；[src/](src/) C 代码继续作为冻结行为 oracle 和 parity 测试输入，不代表预览生产链接依赖。
 - [构建与测试](rust/ci/)：包含差分测试、ARM64 构建和安装验证。合包使用重新编译的守护进程，不直接打包仓库根目录的 `socfreqd`。
 
 <details>
 <summary>构建 Android 控制端</summary>
 
-使用 JDK 21 和 Android SDK 37，从仓库根目录执行：
+控制端源码已拆分到 [Soc-Freqcap-APP](https://github.com/Mess1on/Soc-Freqcap-APP)。使用 JDK 21 和 Android SDK 37，在该仓库根目录执行：
 
 ```sh
-cd app
 sh gradlew --no-daemon \
   :app:testDebugUnitTest :app:exportApk
 ```
 
-默认包名为 `com.mess1on.socfreqcap`。未配置正式签名时，导出的 APK 未签名，不能直接安装。预览包使用 `.prism` 后缀；R3 [合包脚本](rust/ci/bundle.py) 会校验[预览渠道签名](rust/signing/channel.json)。详见[控制端构建说明](app/README.md#构建)。
+默认包名为 `com.mess1on.socfreqcap`。未配置正式签名时，导出的 APK 未签名，不能直接安装。预览包使用 `.prism` 后缀；R3 [合包脚本](rust/ci/bundle.py) 会校验[预览渠道签名](rust/signing/channel.json)。详见[控制端构建说明](https://github.com/Mess1on/Soc-Freqcap-APP#构建)。
 
 </details>
 

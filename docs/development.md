@@ -80,7 +80,7 @@ python3 src/test_parity_api.py
 bash src/test_v25_api.sh
 bash src/test_deep_sleep.sh
 # App 构建完成后检查实际 APK，而不是只看 Gradle 声明
-python3 src/test_apk_parity.py app/app/build/outputs/apk/release/app-release.apk
+python3 src/test_apk_parity.py /path/to/Soc-Freqcap-APP/app/build/outputs/apk/release/app-release.apk
 ```
 
 V2.5：`bash src/test_install_merge.sh --beta9` 检查新装及升级保留封顶/调优设置。用 Android NDK 加 `-DSF_TEST -static` 编译自检版，在设备临时目录运行 `test_real v25 <临时目录>`；不启动守护、不写实际频率节点。`test_real perf` 可只读验证硬件计数器是否可用。

@@ -1,6 +1,0 @@
-<resources>
-    <string name="panel_cancel">取消</string>
-    <string name="panel_ok">确定</string>
-    <string name="panel_close">关闭</string>
-    <string name="panel_no_options">没有可用选项</string>
-</resources>

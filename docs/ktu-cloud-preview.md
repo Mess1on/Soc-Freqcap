@@ -6,10 +6,10 @@
 
 ## 构建
 
-在构建主机上按 [Android 构建说明](../app/README.md) 准备 SDK 和 JDK。示例 HTTPS 地址需替换为自己的 SOC 后端；**不要把模型密钥写进 Android 工程、Gradle 配置或 APK**。
+在构建主机上按 [Android 构建说明](https://github.com/Mess1on/Soc-Freqcap-APP#构建) 准备 SDK 和 JDK。示例 HTTPS 地址需替换为自己的 SOC 后端；**不要把模型密钥写进 Android 工程、Gradle 配置或 APK**。
 
 ```sh
-(cd app && sh gradlew --no-daemon -PsocPreview=true \
+(cd /path/to/Soc-Freqcap-APP && sh gradlew --no-daemon -PsocPreview=true \
   -PsocApiBase=https://soc.example.org/socfreq/v1 :app:exportApk)
 ```
 

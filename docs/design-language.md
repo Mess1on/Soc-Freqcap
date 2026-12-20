@@ -60,7 +60,7 @@ y = b·sgn(sin t)·|sin t|^(2/n)
 ```sh
 node src/test_ui_parity.js
 python3 src/test_parity_api.py
-python3 src/test_apk_parity.py app/app/build/outputs/apk/release/app-release.apk
+python3 src/test_apk_parity.py /path/to/Soc-Freqcap-APP/app/build/outputs/apk/release/app-release.apk
 ```
 
 浏览器检查项：
