@@ -344,6 +344,37 @@ fn focus_gap_neither_restores_nor_writes_and_is_bounded() -> io::Result<()> {
 }
 
 #[test]
+fn gpu_transition_respects_system_floor_then_recaps_without_touching_min() -> io::Result<()> {
+    let m = Mirror::new()?;
+    let mut d = Daemon::claim(&m.0)?;
+    m.tick(&mut d, "dev.daily", 0)?;
+    let min = G.replace("max_gpuclk", "min_gpuclk");
+    // The platform can replace a limit and raise Min while launching a window.
+    m.put(G, "900000000")?;
+    m.put(&min, "700000000")?;
+    let miss = Input { now:mono_ms()+200, ..Input::default() };
+    let gap = d.sampled(&m.0, &miss, true)?;
+    contains_all(&gap, &["reason=focus_wait", "cap_gpu_writes=1"]);
+    no_kin_write(&gap);
+    let held = m.tick(&mut d, MONITOR, 400)?;
+    contains_all(&held, &["gpu_result=floor", "gpu_goal=600000000", "cap_gpu_writes=1"]);
+    no_kin_write(&held);
+    assert_eq!(fs::read_to_string(m.0.root.join(&min))?, "700000000");
+    assert_eq!(fs::read_to_string(m.0.root.join(G))?, "900000000");
+    m.put(&min, "300000000")?;
+    // The device writer has a real monotonic anti-chatter guard after a write.
+    std::thread::sleep(std::time::Duration::from_millis(210));
+    let restored = m.tick(&mut d, MONITOR, 700)?;
+    contains_all(&restored, &["gpu_result=matched", "cap_gpu_writes=2"]);
+    m.check("1900800", "2112000", "600000000");
+    m.put(G, "300000000")?;
+    contains_all(&m.tick(&mut d, MONITOR, 1000)?, &["gpu_result=lower", "cap_gpu_writes=2"]);
+    assert!(d.finish()?.is_empty());
+    m.check("3628800", "4608000", "300000000");
+    Ok(())
+}
+
+#[test]
 fn real_handoff_preempts_transient_hold() -> io::Result<()> {
     for (name, reason) in [("dev.game", "game"), ("dev.full", "app_full"), ("dev.camera", "camera"), ("dev.dark", "screen")] {
         let m = Mirror::new()?;
