@@ -1,0 +1,201 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+//! Read-only R3 sensor and smart policy state. Supply one stable absolute
+//! filesystem root (`/` or an isolated mirror), never one from configuration.
+//! This crate owns no writer, thread, device handles or persisted state.
+#![forbid(unsafe_code)]
+
+mod adapt;
+mod thermal_type;
+mod config;
+mod cpu;
+mod energy;
+mod model;
+mod read;
+mod smart;
+
+pub use model::kin_curves;
+use config::Config;
+use read::{Pressure, Root};
+use std::path::{Path, PathBuf};
+
+/// One snapshot from the actual policy model, not a second config reader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Tuning {
+    pub bounds: bool,
+    pub learn: bool,
+    pub bias: i32,
+    pub progress: i32,
+    pub rate: i32,
+    pub weight: i32,
+    pub confidence: i32,
+    pub generation: u32,
+    pub note: &'static str,
+    pub low_battery: bool,
+    pub hot: bool,
+}
+
+/// Invalid observations use -1 except missing junction temperature (0).
+/// Percentages are suggestions, not authorization to change hardware state.
+/// On handback ignore the entire projection, including the zero sentinels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sample {
+    /// Oldest source time in CLOCK_BOOTTIME milliseconds. None is not fresh.
+    pub measured_ms: Option<i64>,
+    pub tuning: Option<Tuning>,
+    /// The actual model's (policy, min kHz, max kHz) in LITTLE, BIG order.
+    pub domains: Option<[(u32, i64, i64); 2]>,
+    /// Per-core vendor ceilings. Zero means no vote, None means unverified.
+    pub vendor: Option<[i64; 16]>,
+    pub temperature_milli: i32,
+    pub capacity: i32,
+    pub charging: bool,
+    /// Charging battery temperature in tenths of a degree Celsius, or -1.
+    pub battery_temp_deci_c: i64,
+    pub thermal_steps: i32,
+    pub battery_cut: i32,
+    /// Nonpositive CPU delta; apply once to global, not explicit app, caps.
+    pub delta: i32,
+    /// Unclipped-by-manual R3 dlt for diagnostics only. Never add to a cap.
+    pub raw_delta: i32,
+    /// BIG / MID2 / MID / LITTLE. Add `delta` once. Zero means not smart.
+    pub smart_cpu: [i32; 4],
+    /// More precise alternative to the rounded percentages, indexed by
+    /// policy ID. Already includes delta. Zero = no hardware model available.
+    /// Still intersect with manual, app, category and vendor caps before OPP selection.
+    pub smart_max_khz: [i64; 16],
+    /// Global-bounded GPU percentage before the consumer's battery rule.
+    pub smart_gpu: i32,
+    pub fsm: i32,
+    pub psi_steps: i32,
+    pub stall: i32,
+    pub psi_base: i32,
+    pub psi_frozen: i32,
+    pub avg10x100: i32,
+    pub psi_pct: i32,
+    pub skin_c: i32,
+    pub adpf: i32,
+    pub smart_temp: i32,
+    pub cpu_busy: i32,
+    pub cpu_weighted: i32,
+    pub peak: i32,
+    pub prime: i32,
+    pub gpu_busy: i32,
+    pub wait: i32,
+    pub alpha: i32,
+    pub relief_mask: u32,
+    pub current_ma: i64,
+    pub power_mw: i64,
+    pub energy_mj: u64,
+    pub covered_ms: i64,
+    pub off_ms: i64,
+    pub off_uah: i64,
+    pub meter: i32,
+    pub stat_power: &'static str,
+}
+
+impl Default for Sample {
+    fn default() -> Self {
+        Self {
+            measured_ms: None, tuning: None, domains: None, vendor: None,
+            temperature_milli: 0, capacity: -1, charging: false, battery_temp_deci_c: -1,
+            thermal_steps: 0,
+            battery_cut: 0, delta: 0, raw_delta: 0, smart_cpu: [0; 4], smart_gpu: 0,
+            smart_max_khz: [0; 16],
+            fsm: 0, psi_steps: 0, stall: -1, psi_base: 0, psi_frozen: 0, avg10x100: 0,
+            psi_pct: -1, skin_c: -1, adpf: -1, smart_temp: -1, cpu_busy: -1,
+            cpu_weighted: -1, peak: -1, prime: -1, gpu_busy: -1, wait: 0, alpha: 0,
+            relief_mask: 0, current_ma: -1, power_mw: -1, energy_mj: 0,
+            covered_ms: 0, off_ms: 0, off_uah: 0, meter: -1, stat_power: "unknown",
+        }
+    }
+}
+
+impl Sample {
+    fn charging_hot(&self) -> bool {
+        self.charging && self.battery_temp_deci_c >= 415
+    }
+
+    /// R3 eff_pct for one CPU target. Explicit app caps opt out of battery
+    /// steps. The caller must still intersect the result with all hard caps.
+    pub fn eff_pct(&self, base: i32, explicit: bool) -> i32 {
+        let delta = if explicit { 0 } else { self.delta.min(0) };
+        (base.clamp(1, 100) + delta).max(1)
+    }
+}
+
+/// One instance per daemon. Replacing the root starts an independent session.
+#[derive(Default)]
+pub struct Monitor {
+    path: PathBuf,
+    config: Option<Config>,
+    last: i64,
+    off: bool,
+    last_c: i32,
+    thermal_ms: Option<i64>,
+    thermal: adapt::Thermal,
+    adapt: adapt::Adapt,
+    energy: energy::Energy,
+    smart: smart::Smart,
+    category: Option<bool>,
+}
+
+impl Monitor {
+    /// Optional caller-owned category evidence for the next step. Without it
+    /// APP_PROFILE's R3 catch-all classifies a daily foreground as non-game.
+    pub fn set_classified(&mut self, classified: bool) {
+        self.category = Some(classified);
+    }
+
+    /// `now_ms` is monotonic elapsed time (include suspend for standby stats).
+    /// `daily=false` is game/full/handback, not an inference from GPU load.
+    pub fn step(&mut self, root: &Path, cfg: &str, now_ms: i64, screen_off: bool,
+                daily: bool, fg_changed: bool) -> Sample {
+        let mut s = Sample::default();
+        let (Some(fs), Some(c)) = (Root::new(root), Config::parse(cfg)) else {
+            *self = Self::default();
+            return s;
+        };
+        let classified = self.category.take().unwrap_or(c.app_profile);
+        if self.path != root || now_ms < self.last {
+            *self = Self { path: root.to_owned(), ..Self::default() };
+        }
+        if now_ms < 0 { return s; }
+        let now = now_ms / 1000;
+        let active = daily && !screen_off;
+        let changed = self.config.as_ref() != Some(&c);
+        let edge = self.config.as_ref().is_some_and(|prev| prev.smart != c.smart);
+        if changed && self.config.as_ref().is_some_and(|old| !old.same_environment(&c)) {
+            self.smart.model.adopt();
+        }
+        let live = changed || (active && (fg_changed || self.off || c.smart || c.th_protect > 0 || self.last_c >= c.th_high - 8
+            || self.thermal_ms.is_none_or(|at| now_ms - at >= 5000)));
+        s.temperature_milli = self.thermal.hottest(&fs, now, live);
+        if live { self.thermal_ms = Some(now_ms); }
+        self.last_c = s.temperature_milli / 1000;
+        let pressure = if active {
+            s.skin_c = self.thermal.skin(&fs, now);
+            s.adpf = fs.adpf();
+            fs.read("proc/pressure/cpu", 1024).and_then(|v| Pressure::parse(&v))
+        } else { None };
+        s.psi_pct = pressure.map_or(-1, Pressure::percent);
+        self.energy.tick(&fs, &c, now_ms, screen_off, daily, &mut s);
+        self.adapt.tick(&c, now, active, pressure, &mut s);
+        if edge { self.smart.strategy(c.smart); }
+        let input = smart::Context {
+            now_ms, screen_off, daily, fg_changed, classified, changed,
+            waking: self.off && !screen_off,
+        };
+        self.smart.model.battery(&c, &s);
+        if c.smart { self.smart.step(&fs, &c, input, &mut s); }
+        if active {
+            s.vendor = fs.vendor_caps();
+            if c.smart { s.domains = self.smart.domains(); }
+            s.measured_ms = if c.smart { self.smart.last_measurement() } else { self.thermal_ms };
+        }
+        if c.tuning_valid { s.tuning = Some(self.smart.model.snapshot(&c, &s)); }
+        self.last = now_ms;
+        self.off = screen_off;
+        self.config = Some(c);
+        s
+    }
+}

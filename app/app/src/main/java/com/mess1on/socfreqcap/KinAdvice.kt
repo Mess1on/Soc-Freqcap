@@ -26,13 +26,18 @@ private fun <T> MainActivity.kinFetch(s: KinSession, title: String, task: () -> 
 }
 
 internal fun MainActivity.kinReadHardware(s: KinSession) {
-    if (!studioReady || s.pending) return
+    if (!studioReady || s.pending || s.request != null || s.advice != null) return
     s.clear(); s.hardware = null; s.hardwareMessage = ""
     kinFetch(s, "读取完整频点", {
         val st = fields(api("status"))
-        val hw = kinHardware(studioFields(api(KinApi.CONTEXT)), st)
+        val frame = studioFields(api(KinApi.CONTEXT))
+        val hw = kinHardware(frame, st)
         check(hw.mode == conf["STRATEGY"] || hw.mode.isEmpty()) { "调度模式已改变，请返回「功能」页刷新。" }
-        hw
+        val blocked = runCatching { requireKinFrame(st, frame, conf["STRATEGY"]) }.exceptionOrNull()
+        if (blocked == null || !hw.writeCapable) hw else {
+            val reason = blocked.message ?: "仅供查看。"
+            hw.copy(reason = reason, domains = hw.domains.mapValues { it.value.copy(reason = reason) })
+        }
     }) { hw -> s.hardware = hw; render() }
 }
 
@@ -42,25 +47,29 @@ private fun MainActivity.kinPrepare(t: KinTarget): KinInput {
         "守护未接管亮屏常态，或处于保护中，请稍后再试。"
     }
     check(st["strat"] == "1" && conf["STRATEGY"] == "smart") { "模式已变化，请返回「功能」页刷新。" }
-    return kinInput(t, studioFields(api(*t.prepareCommand())), st)
+    check(st.cpuMode() == status.cpuMode() && st.learningMatches(conf)) { "授权已变化或学习参数未加载，请刷新。" }
+    val frame = requireKinFrame(st, studioFields(api(*t.prepareCommand())), "smart")
+    return kinInput(t, frame, st)
 }
 
 internal fun MainActivity.kinReadTarget(s: KinSession, t: KinTarget) {
-    if (!studioReady || s.pending || s.target != t) return
+    if (!studioReady || s.pending || s.target != t || kinBlocked(t) || !status.learningMatches(conf)) return
     s.clear()
     kinFetch(s, "读取${t.title}", { kinPrepare(t) }) { b -> s.ready(b); render() }
 }
 
 internal fun MainActivity.kinSample(s: KinSession, b: KinInput) {
-    if (s.prepared !== b || !studioReady || s.pending || !kinUsage.canSend(false)) return
+    if (s.prepared !== b || !studioReady || s.pending || !kinUsage.canSend(false) ||
+        kinBlocked(b.target) || b.target.key == "category:reading") return
     val t = b.target
-    val pref = intentKinds[s.preference]
-    val goal = s.goal.ifEmpty { "${intentNames[s.preference]}，仅建议${t.title}的上限调整方向。" }
+    val pref = studio.preference()
+    val goal = studio.prompt()
     val at = s.at
     kinFetch(s, "采集整机负载", {
         kinFresh(at)
         b.verify(kinPrepare(t))
         val cfg = fields(api("conf_get"))
+        check(cfg.learningReading() == conf.learningReading() && cfg["STRATEGY"] == "smart") { "本机学习参数已变化，请刷新。" }
         val sample = kinTelemetry(cfg,studioMetrics(api("ai_snapshot"), ""))
         b.verify(kinPrepare(t))
         kinFresh(at)
@@ -145,7 +154,7 @@ internal fun MainActivity.kinPreview(s: KinSession) {
         button("确认并应用", studioReady) {
             ask("提交${t.title}？", "$text\n将重新核对模式、状态、频表与配置指纹。只有一致时才提交 ${edits.size} 项更改。", "写入") {
                 if (!started || !studioReady || route != "ai_kin_preview" || studio.kin !== s || s.advice !== advice || s.prepared !== b) return@ask
-                if (policyData.drafts[if (t.kind == "state") "state:${t.suffix}" else "cat:${t.id}"]?.isNotEmpty() == true) {
+                if (kinBlocked(t)) {
                     s.clear(); s.message = "该目标有未保存的草稿，请先保存或撤销。"; back(); return@ask
                 }
                 val at = s.at

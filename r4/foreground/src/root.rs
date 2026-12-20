@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+//! Resolve a component at a time. In particular, a fixture cannot redirect a
+//! missing file, even an intermediate directory, into the host's proc or sys.
+use std::ffi::{CStr, CString, OsStr};
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Component, Path};
+
+const FLAGS: i32 = libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
+const DIR: i32 = libc::O_PATH | libc::O_DIRECTORY;
+fn invalid() -> io::Error { io::ErrorKind::InvalidData.into() }
+
+fn child(parent: &File, name: &OsStr, flags: i32) -> io::Result<File> {
+    let name = name.as_bytes();
+    if name.is_empty() || name == b"." || name == b".." || name.contains(&b'/') {
+        return Err(invalid());
+    }
+    let name = CString::new(name).map_err(|_| invalid())?;
+    // SAFETY: the directory and one NUL-terminated component outlive openat.
+    let fd = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), FLAGS | flags) };
+    if fd < 0 { return Err(io::Error::last_os_error()); }
+    // SAFETY: openat returned one new descriptor, transferred exactly once.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+fn descend(mut fd: File, path: &Path) -> io::Result<File> {
+    for component in path.components() {
+        let Component::Normal(name) = component else { return Err(invalid()) };
+        fd = child(&fd, name, DIR)?;
+    }
+    Ok(fd)
+}
+
+pub(crate) struct Root {
+    dir: File,
+    pub id: (u64, u64),
+    pub live: bool,
+}
+
+impl Root {
+    pub fn new(path: &Path) -> io::Result<Self> {
+        let live = path.as_os_str() == "/";
+        if !path.is_absolute() { return Err(invalid()); }
+        if path == Path::new("/") && (!live || !cfg!(all(target_os = "android", not(test)))) {
+            return Err(invalid());
+        }
+        let top = OpenOptions::new().read(true).custom_flags(FLAGS | DIR).open("/")?;
+        let dir = descend(top, path.strip_prefix("/").map_err(|_| invalid())?)?;
+        let meta = dir.metadata()?;
+        Ok(Self { dir, live, id: (meta.dev(), meta.ino()) })
+    }
+
+    fn open(&self, relative: &str, flags: i32) -> io::Result<File> {
+        let path = Path::new(relative);
+        let parent = path.parent().ok_or_else(invalid)?;
+        let resolved;
+        let dir = if self.live && path.starts_with("sys/class") {
+            // A real panel is normally an alias into /sys/devices. Reopen
+            // the resolved parent without following any more links.
+            resolved = std::fs::canonicalize(Path::new("/").join(parent))?;
+            if !resolved.starts_with("/sys") { return Err(invalid()); }
+            resolved.strip_prefix("/").map_err(|_| invalid())?
+        } else {
+            parent
+        };
+        let dir = descend(self.dir.try_clone()?, dir)?;
+        child(&dir, path.file_name().ok_or_else(invalid)?, flags)
+    }
+
+    pub fn file(&self, relative: &str) -> io::Result<File> {
+        let file = self.open(relative, libc::O_RDONLY)?;
+        if !file.metadata()?.is_file() { return Err(invalid()); }
+        Ok(file)
+    }
+
+    pub fn text(&self, relative: &str, limit: usize) -> io::Result<String> {
+        let mut buf = String::new();
+        self.file(relative)?.take(limit as u64 + 1).read_to_string(&mut buf)?;
+        if buf.len() > limit || buf.contains('\0') { return Err(invalid()); }
+        Ok(buf)
+    }
+
+    pub fn panels(&self) -> Vec<String> {
+        let Ok(dir) = self.open("sys/class/backlight", libc::O_DIRECTORY) else {
+            return Vec::new();
+        };
+        // SAFETY: fdopendir consumes the descriptor only on success.
+        let stream = unsafe { libc::fdopendir(dir.as_raw_fd()) };
+        if stream.is_null() { return Vec::new(); }
+        let _ = dir.into_raw_fd();
+        let mut names = Vec::new();
+        for _ in 0..34 {
+            // SAFETY: local stream, valid until closed below. Copy before
+            // the next readdir invalidates the NUL-terminated name.
+            let entry = unsafe { libc::readdir(stream) };
+            if entry.is_null() { break; }
+            // SAFETY: readdir returned a non-null, still current dirent.
+            let name = unsafe { CStr::from_ptr(std::ptr::addr_of!((*entry).d_name).cast()) };
+            if let Ok(s) = name.to_str() {
+                if !s.starts_with('.') && s.len() <= 128 {
+                    names.push(s.to_owned());
+                }
+            }
+        }
+        // SAFETY: this is the unique stream owner; closedir also closes fd.
+        unsafe { libc::closedir(stream) };
+        names.sort_unstable();
+        names
+    }
+}

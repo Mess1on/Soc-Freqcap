@@ -81,7 +81,7 @@ internal fun MainActivity.frequencyPage(){
     if(restrictedCpu)restrictedCpuCard()
     card {
         if(restrictedCpu)row(this,"游戏与满血应用","交还系统调度 · 管理场景",icon="game", link = true){go("apps","应用")}
-        row(this,"智能目标",if(restrictedCpu)"按非游戏状态或分类调整 GPU" else "按非游戏状态或分类调整",icon="spark", link = true){go("ai_kin","智能目标")}
+        row(this,"智能目标",if(status.systemCpu())"按非游戏状态或分类调整 GPU" else "按非游戏状态或分类调整",icon="spark", link = true){go("ai_kin","智能目标")}
         row(this,"性能画像","独立保存精确频点",icon="layers", link = true){go("ai_profiles","性能画像")}
         row(this,"读回明细",icon="chart", link = true){go("readback","上限明细")}
     }

@@ -51,7 +51,10 @@ config() {
 frame() {
   cat > "$S" <<EOF
 kin_protocol=3
+kin_fresh=1
+kin_tune_axes=1
 kin_loaded=1:2:3:4:5
+kin_overlay=0
 kin_cpu0=0,384000,3628800,1996800,1996800,0,0,0
 kin_cpu1=6,768000,4608000,2112000,2112000,0,0,0
 kin_curve2=49,52,50
@@ -87,6 +90,7 @@ th=0
 hrs=0
 hrh=0
 EOF
+  if [ "$1" = 1 ]; then echo smart_tuning_protocol=2 >> "$S"; fi
 }
 config cap; frame 0
 out=$(A kin_context)
@@ -95,6 +99,30 @@ line cpu_c0_opps=384000:537600:691200:787200:883200:998400:1113600:1228800:13248
 line gpu_opps_mhz=160:191:222:282:342:382:422:461:500:578:646:726:826:902:1000:1050:1100:1200
 printf '%s\n' "$out" | awk -F= 'NF!=2 || seen[$1]++ || /private/ { exit 1 }' || fail 'non-strict or private field'
 
+line kin_fresh=1; line kin_tune_axes=1
+cap_stamp=$(get config_stamp)
+echo '# inactive' > "$D/ai_app_caps.conf"
+out=$(A kin_context); line "config_stamp=$cap_stamp"
+echo '# active' > "$D/ai_app_caps_cap.conf"
+out=$(A kin_context); [ "$(get config_stamp)" != "$cap_stamp" ] || fail 'cap overlay not bound'
+for field in kin_tune_axes kin_fresh; do
+  frame 0; sed -i "/^$field=/d" "$S"
+  out=$(A kin_context); line write_capable=0; line kin_tune_axes=0
+  reject KIN_UNSAFE kin_prepare kind=profile target=balance
+done
+# Replace a revoked frame during the first read. A successful retry must
+# consume the entire new frame (including the new generation).
+frame 0; sed -i 's/^learn_gen=.*/learn_gen=9/' "$S"; TZ=UTC touch -t 202601010000.00 "$S"
+mv "$S" "$S.next"; frame 0; sed -i '/^kin_tune_axes=/d' "$S"; TZ=UTC touch -t 202601010000.00 "$S"
+out=$(sh -c '
+  date(){ echo 1767225600; }
+  head(){
+    command head "$@" || return 1
+    if [ "${3:-}" = "$STATUS" ] && [ -f "$STATUS.next" ]; then mv "$STATUS.next" "$STATUS"; fi
+  }
+  . "$0"' "$ROOT/api.sh" kin_context)
+line generation=9; line write_capable=1
+frame 0
 reject KIN_MODE kin_prepare kind=state target=moderate
 reject BAD_KEY kin_prepare kind=state target=gaming
 reject BAD_KEY kin_prepare kind=category target=game
@@ -123,11 +151,19 @@ reject KIN_STALE "$@" little=49:44 big=51:47
 reject KIN_STALE kin_apply kind=state target=moderate generation=8 "config_stamp=$token" little=49:44
 reject KIN_STALE kin_apply kind=category target=video generation=7 "config_stamp=$token" big=52:47
 echo "PASS: reject unknown axes, stale category and wrong generation"
-for change in 'state=game' 'fsm=5' 'fgtype=0' 'reason=fengchi_takeover' 'handoff_pending=1' 'kin_external=1' 'screen=off' 'fsmw=1' 'fsm_bounds=0' 'fsm_learn=0' 'temp=54' 'temp=-1' 'batt=20' 'kin_lowbat=1' 'hrs=1' 'hrh=1' 'kin_hot=1' 'telemetry_ms=15001' 'kin_loaded=9:2:3:4:5' 'kin_cpu0=0,384000,3628800,2112000,1996800,0,0,1'; do
+for change in 'kin_protocol=2' 'kin_fresh=0' 'kin_tune_axes=0' 'smart_tuning_protocol=1' 'pid=13' 'kin_overlay=x' 'state=game' 'fsm=5' 'fgtype=0' 'reason=fengchi_takeover' 'handoff_pending=1' 'kin_external=1' 'screen=off' 'fsmw=1' 'fsm_bounds=0' 'fsm_learn=0' 'temp=54' 'temp=-1' 'batt=20' 'kin_lowbat=1' 'hrs=1' 'hrh=1' 'kin_hot=1' 'telemetry_ms=15001' 'kin_loaded=9:2:3:4:5' 'kin_cpu0=0,384000,3628800,2112000,1996800,0,0,1'; do
   frame 1
   sed -i "s/^${change%%=*}=.*/$change/" "$S"
   reject KIN_UNSAFE "$@" little=49:44
 done
+for field in kin_protocol kin_fresh kin_tune_axes kin_overlay smart_tuning_protocol; do
+  frame 1; sed -i "/^$field=/d" "$S"
+  reject KIN_UNSAFE "$@" little=49:44
+  frame 1; repeated=$(grep "^$field=" "$S"); echo "$repeated" >> "$S"
+  reject KIN_UNSAFE "$@" little=49:44
+done
+frame 1; sed -i 's/^kin_overlay=.*/kin_overlay=ab/' "$S"
+reject KIN_STALE "$@" little=49:44
 frame 1; echo 'learn_gen=7' >> "$S"
 reject KIN_UNSAFE "$@" little=49:44
 frame 1; sed -i 's/^learn_gen=.*/learn_gen=8/' "$S"

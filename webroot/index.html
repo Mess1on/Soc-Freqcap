@@ -962,8 +962,7 @@ window.addEventListener('error', function (e) {
   <section class="page" id="p-monitor" data-title="智能监控" data-sub="当前档位与信号">
     <button class="btn ghost sm backbtn" id="monitorBack" type="button">‹ 返回功能</button>
     <div id="monitorBody"></div>
-    <div id="sfFrameMount"></div>
-    <p class="seghint">状态来自守护，每 2 秒刷新；帧采样只在点击后运行。</p>
+    <p class="seghint">状态来自守护，每 2 秒刷新。</p>
   </section>
 
   <section class="page" id="p-misc" data-title="其他" data-sub="导入导出与维护">
@@ -2922,8 +2921,6 @@ function renderMonitor() {
   });
   stateCard.appendChild(grid);
   box.appendChild(stateCard);
-
-  if (socFeatures) socFeatures.frame(document.getElementById('sfFrameMount'));
 
   // 本地学习，不是云端 AI。
   box.appendChild(el('div', 'secttl', '本机策略学习'));
@@ -5187,8 +5184,7 @@ function boot() {
     localBusy: function () { return saving || configAction || !!uncertain || Object.keys(pending).length>0; },
     api: api,
     readConfig: function () { return refreshConf('conf_sync'); },
-    apply: applyAiAdvice,
-    apps: function () { return appData.all.length ? appData.all : appData.apps; }
+    apply: applyAiAdvice
   });
   if (IS_APP) {
     document.documentElement.setAttribute('data-embed', 'app');

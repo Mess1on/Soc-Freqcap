@@ -1,0 +1,173 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+use sf_foreground::Observer;
+use std::fs;
+use std::os::unix::fs::symlink;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+const GROUP: &str = "dev/cpuset/top-app/cgroup.procs";
+const PUSH: &str = "data/user/0/com.mess1on.socfreqcap/files/fg_acc";
+const PANEL: &str = "sys/class/backlight/panel0-backlight/brightness";
+const POWER: &str = "dev/soc_freqcap/dumpsys_power";
+const WINDOW: &str = "dev/soc_freqcap/dumpsys_window";
+const INPUT: &str = "dev/soc_freqcap/dumpsys_input";
+
+struct Fixture(PathBuf);
+impl Fixture {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("sf-foreground-{}-{serial}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        Self(fs::canonicalize(path).unwrap())
+    }
+    fn write(&self, file: &str, text: &str) {
+        let path = self.0.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    fn remove(&self, file: &str) { fs::remove_file(self.0.join(file)).unwrap(); }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+}
+
+#[test]
+fn pid_set_name_reuse_and_switch_recheck() {
+    let f = Fixture::new();
+    f.write(PANEL, "882\n");
+    f.write(GROUP, "33 34 35\n");
+    f.write("proc/33/cmdline", "com.test.game:ui\0ignored\0");
+    f.write("proc/34/cmdline", "com.test.game\0");
+    f.write("proc/35/cmdline", "com.google.android.webview:sandboxed_process0\0");
+    let mut o = Observer::default();
+    let a = o.sample(&f.0, 100, false);
+    assert_eq!(a.package.as_deref(), Some("com.test.game"));
+    assert_eq!(a.screen_on, Some(true));
+    assert!(a.confirmed && !o.changed(&f.0));
+    f.write(GROUP, "35\n33\n34\n");
+    assert!(!o.changed(&f.0));
+    f.write("proc/34/cmdline", "com.miui.home\0");
+    assert!(o.changed(&f.0));
+    assert!(o.sample(&f.0, 110, false).package.is_none());
+    f.write(WINDOW, "mCurrentFocus=Window{f u0 com.miui.home/.Main}\n");
+    assert!(o.sample(&f.0, 8_109, false).package.is_none());
+    let home = o.sample(&f.0, 8_110, false);
+    assert_eq!(home.package.as_deref(), Some("com.miui.home"));
+    assert!(home.confirmed && home.source == "window");
+    f.write("proc/34/stat", &format!("34 (a ) name) S {}100 0", "0 ".repeat(18)));
+    assert!(o.changed(&f.0));
+    o.sample(&f.0, 8_112, false);
+    f.write("proc/34/stat", &format!("34 (a ) name) S {}200 0", "0 ".repeat(18)));
+    assert!(o.changed(&f.0));
+}
+
+#[test]
+fn switching_during_lookup_discards_old_answer() {
+    let f = Fixture::new();
+    f.write(PANEL, "5");
+    f.write(GROUP, "31");
+    f.write("proc/31/cmdline", "com.test.prior");
+    f.write(WINDOW, "mCurrentFocus=Window{u0 com.test.prior/.Main}");
+    let mut o = Observer::default();
+    let stale = o.sample_with_game(&f.0, 1, false, |_| {
+        f.write("proc/31/cmdline", "com.test.next");
+        true
+    });
+    assert!(stale.package.is_none() && !stale.confirmed);
+    assert_eq!(o.sample(&f.0, 2, false).package.as_deref(), Some("com.test.next"));
+    f.write(PUSH, "com.test.next\nwindow\n");
+    assert!(o.changed(&f.0));
+    let agreed = o.sample(&f.0, 3, false);
+    assert!(agreed.confirmed && agreed.source == "acc");
+    f.remove(WINDOW);
+    f.write(PUSH, "com.test.prior\nwindow\n");
+    assert!(o.sample(&f.0, 4, true).package.is_none());
+    o.set_acc(false);
+    assert_eq!(o.sample(&f.0, 5, false).source, "top");
+}
+
+#[test]
+fn refuse_links_and_uncertain_groups() {
+    let f = Fixture::new();
+    let outside = Fixture::new();
+    outside.write("33/cmdline", "com.test.outside");
+    outside.write("acc", "com.test.outside\nwindow\n");
+    f.write(GROUP, "33\n");
+    symlink(&outside.0, f.0.join("proc")).unwrap();
+    fs::create_dir_all(f.0.join(PUSH).parent().unwrap()).unwrap();
+    symlink(outside.0.join("acc"), f.0.join(PUSH)).unwrap();
+    let mut o = Observer::default();
+    assert!(o.sample(&f.0, 0, false).package.is_none());
+    assert!(o.sample(&f.0.join(".."), 1, false).package.is_none());
+    assert!(o.sample(std::path::Path::new("relative"), 1, false).package.is_none());
+    f.remove("proc");
+    f.write("proc/33/cmdline", "com.real.game");
+    f.write(GROUP, "33 89");
+    assert!(o.sample(&f.0, 4, true).package.is_none());
+    f.write(GROUP, "33 invalid");
+    assert!(o.sample(&f.0, 5, true).package.is_none());
+}
+
+#[test]
+fn screen_transitions_do_not_turn_unknown_into_dark() {
+    let f = Fixture::new();
+    let mut o = Observer::default();
+    assert_eq!(o.sample(&f.0, 0, true).screen_on, None);
+    f.write(PANEL, "0\n");
+    f.write(WINDOW, "mCurrentFocus=Window{1 u0 com.real.chat/.Main}");
+    assert_eq!(o.sample(&f.0, 10, true).screen_on, None);
+    f.write(POWER, " mWakefulness=Asleep\n");
+    let off = o.sample(&f.0, 20, true);
+    assert_eq!(off.screen_on, Some(false));
+    assert!(!off.confirmed && off.package.is_none());
+    f.write(PANEL, "85");
+    f.write(POWER, "mWakefulness: Awake\n");
+    assert!(o.changed(&f.0));
+    let on = o.sample(&f.0, 30, false);
+    assert_eq!(on.screen_on, Some(true));
+    assert_eq!(on.package.as_deref(), Some("com.real.chat"));
+    f.write(PANEL, "0");
+    for t in 40..43 { assert_eq!(o.sample(&f.0, t, true).screen_on, Some(true)); }
+    o.invalidate();
+    f.write(PANEL, "99");
+    f.remove(POWER);
+    assert_eq!(o.sample(&f.0, 50, false).screen_on, None);
+    let alt = Fixture::new();
+    alt.write("sys/class/graphics/fb0/blank", "0");
+    assert_eq!(o.sample(&alt.0, 51, false).screen_on, Some(true));
+    alt.write("sys/class/graphics/fb0/blank", "4");
+    alt.write(POWER, "mWakefulness=Dozing");
+    assert_eq!(o.sample(&alt.0, 52, false).screen_on, Some(false));
+}
+
+#[test]
+fn bounded_service_output_and_overlay_downgrade() {
+    let f = Fixture::new();
+    let mut o = Observer::default();
+    f.write("sys/class/backlight/other/brightness", "1");
+    f.write(INPUT, "FocusedWindows:\n displayId=1, name='no com.test.other/.Mirror'\n displayId=0, name='yes com.test.real:ui/.Main'\n");
+    f.write(WINDOW, &format!("mCurrentFocus=Window{{u0 com.test.stale/.Main}}\n{}", "x".repeat(17000)));
+    let fresh = o.sample(&f.0, 100, false);
+    assert_eq!(fresh.package.as_deref(), Some("com.test.real"));
+    assert!(fresh.confirmed && fresh.source == "input" && fresh.screen_on == Some(true));
+    f.write(WINDOW, "mCurrentFocus=Window{u0 com.chat.app/.Float}\n* Task{a A=42:com.chat.app visible=true visibleRequested=true mode=freeform}");
+    let obscured = o.sample(&f.0, 11, true);
+    assert!(obscured.overlay && !obscured.confirmed && obscured.package.is_none());
+}
+
+#[test]
+fn unified_cpuset_and_task_only_downgrade() {
+    let f = Fixture::new();
+    f.write("sys/fs/cgroup/top-app/cgroup.procs", "101");
+    f.write("proc/101/cmdline", "com.test.real");
+    let mut o = Observer::default();
+    assert!(o.sample(&f.0, 1, false).package.is_none());
+    f.write("sys/fs/cgroup/top-app/cpuset.cpus.effective", "0-7\n");
+    assert!(o.sample(&f.0, 2, false).confirmed);
+    f.remove("sys/fs/cgroup/top-app/cpuset.cpus.effective");
+    f.write("dev/cpuset/top-app/tasks", "101");
+    let weak = o.sample(&f.0, 3, false);
+    assert_eq!(weak.package.as_deref(), Some("com.test.real"));
+    assert!(!weak.confirmed);
+}

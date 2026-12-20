@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 set -euo pipefail
-export JAVA_HOME="$JAVA_HOME_17_X64"; export PATH="$JAVA_HOME/bin:$PATH"
+export JAVA_HOME="$JAVA_HOME_21_X64"; export PATH="$JAVA_HOME/bin:$PATH"
+if [[ ! -f "$ANDROID_HOME/platforms/android-37/android.jar" || ! -x "$ANDROID_HOME/build-tools/36.0.0/aapt2" ]]; then
+  manager=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | sort -V | tail -1)
+  "$manager" --install 'platforms;android-37' 'build-tools;36.0.0'
+fi
+export GRADLE_OPTS='-Dorg.gradle.jvmargs=-Xmx4096m -Dorg.gradle.internal.http.connectionTimeout=60000 -Dorg.gradle.internal.http.socketTimeout=90000'
 python3 rust/signing/verify.py
 mkdir -p ui
 cd app
@@ -23,17 +28,25 @@ import glob,xml.etree.ElementTree as ET,zipfile
 from pathlib import Path
 s=[ET.parse(p).getroot() for p in glob.glob('app/build/test-results/testReleaseUnitTest/TEST-*.xml')]
 total=sum(int(x.get('tests')) for x in s)
-assert total>=98 and all(int(x.get(k,'0'))==0 for x in s for k in ['failures','skipped','errors'])
+assert total>=150 and all(int(x.get(k,'0'))==0 for x in s for k in ['failures','skipped','errors'])
+assert {x.get('name','').split('.')[-1] for x in s} >= {'GlassDockTest','KinStudioTest','ProfileTest','TabsTest','SnapshotTest'}
+print('Verified both style and tuning suites:', total, flush=True)
 with zipfile.ZipFile('../ui/preview.apk') as z:
  assert not z.testzip();assert not any(n.endswith(('.css','.js','.html','.RSA','.DSA','.EC')) for n in z.namelist())
- assert b'Landroid/webkit/WebView;' not in z.read('classes.dex')
+ dex=[z.read(n) for n in z.namelist() if n.endswith('.dex')]
+ assert dex and not any(n.endswith('.so') for n in z.namelist())
+ for data in dex:
+  assert b'Landroid/webkit/WebView;' not in data
+  assert not any(key in data.lower() for key in (b'ktufps', b'fps_probe', b'buffer_submit', b'framesubmithz', b'fpsasync', '帧提交采样'.encode()))
+ assert all(v in b''.join(dex) for v in (b'kin_tune_axes',b'kin_fresh',b'kin_context',b'kin_apply'))
+ assert b'/ai/kin-tune' in b''.join(dex)
 Path('../ui/jvm.txt').write_text(f'PASS {total} tests / {len(s)} suites; no failures, skips or errors.\n')
 PY
 cd ..
 sdk="$ANDROID_HOME/build-tools/35.0.0"
 if [[ ! -x $sdk/aapt2 ]]; then sdk=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d|sort -V|tail -1);fi
 "$sdk/aapt2" dump badging ui/preview.apk >ui/badging.txt
-grep -F "name='com.mess1on.socfreqcap.prism' versionCode='26016' versionName='2.6.11'" ui/badging.txt
+grep -F "name='com.mess1on.socfreqcap.prism' versionCode='26017' versionName='2.6.12'" ui/badging.txt
 "$sdk/zipalign" -c 4 ui/preview.apk
 sha256sum ui/preview.apk >ui/unsigned.sha256
 cat ui/jvm.txt

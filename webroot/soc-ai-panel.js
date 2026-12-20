@@ -62,7 +62,7 @@
     return parts.join(' · ');
   }
   function metricLabel(t) {
-    return [['cpuLoadPct','整机 CPU','%'],['appCpuPct','目标主进程占整机 CPU','%'],['gpuLoadPct','整机 GPU','%'],['temperatureC','温度','℃'],['batteryPct','电量','%'],['frameSubmitHz','帧提交',' 次/s']]
+    return [['cpuLoadPct','整机 CPU','%'],['appCpuPct','目标主进程占整机 CPU','%'],['gpuLoadPct','整机 GPU','%'],['temperatureC','温度','℃'],['batteryPct','电量','%']]
       .filter(([k])=>own(t,k)).map(([k,l,u])=>l+' '+t[k]+u).join(' · ');
   }
   function localError(e) {
@@ -379,8 +379,6 @@
         const checked=await collect(m,target);
         if (checked.local.token!==snapshot.local.token) throw new Error('AI_STALE');
         snapshot=checked;
-        const f=session.frame();
-        if (f?.pkg===target.pkg && Date.now()-f.at<300000) telemetry.frameSubmitHz=f.hz;
       } else {
         telemetry=readSnapshot(await adapter.api('ai_snapshot'));
         // Re-read setting values after sampling as the user may have edited a slider elsewhere.

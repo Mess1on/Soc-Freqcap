@@ -10,8 +10,6 @@ internal class KinSession {
     var hardwareMessage = ""
     var prepared: KinInput? = null
     var at = 0L
-    var preference = 0
-    var goal = ""
     var manual: Map<String, Int> = emptyMap()
     var request: String? = null
     var pending = false
@@ -19,7 +17,7 @@ internal class KinSession {
     var message = ""
     fun select(value: KinTarget) {
         if (target == value) return
-        clear(); target = value; goal = ""
+        clear(); target = value
     }
     fun clear() {
         prepared = null; request = null; pending = false; advice = null; manual = emptyMap(); message = ""
@@ -39,7 +37,7 @@ internal fun MainActivity.kinHardwareCard() {
     section("硬件能力", if (hw.writeCapable) "$mode · 可写快照" else "只读")
     card {
         row(this, if (s.hardware == null) "读取模块能力" else "刷新模块能力", "仅在本机读取完整 CPU / GPU 频点和写入条件",
-            icon = "refresh", enabled = studioReady && !s.pending) { kinReadHardware(s) }
+            icon = "refresh", enabled = studioReady && !s.pending && s.request == null && s.advice == null) { kinReadHardware(s) }
         for ((axis,d) in hw.domains) {
             val unit = if (axis == "gpu") "MHz" else "kHz"
             val detail = if (d.points.isEmpty()) "没有频点" else "${d.points.first()} – ${d.points.last()} $unit · ${d.points.size} 档"
@@ -57,37 +55,36 @@ internal fun MainActivity.kinHardwareCard() {
 private fun MainActivity.kinPick(s: KinSession, kind: String) {
     val list = kinTargets.filter { it.kind == kind }
     choose(if (kind == "state") "选择非游戏状态" else "选择应用分类", list.map { it.name }, list.indexOfFirst { it == s.target }) {
-        if (studio.kin === s && !busy && !s.pending) { s.select(list[it]); render() }
+        if (studio.kin === s && !busy && !s.pending) {
+            s.select(list[it]); render(); if(studioReady && pSmart && !kinBlocked(list[it])) kinReadTarget(s,list[it])
+        }
     }
 }
 
+internal fun MainActivity.kinBlocked(t:KinTarget) = policyData.drafts[if(t.kind=="state") "state:${t.suffix}" else "cat:${t.id}"]?.isNotEmpty()==true
 internal fun MainActivity.kinHome(s: KinSession) {
     val t = s.target
-    section("调节目标", "一次一个目标")
+    val kind=if(studio.scope==TuneScope.STATE) "state" else "category"
     card {
-        row(this, "负载状态", "深度空闲至持续高载 · 不含游戏", t?.takeIf { it.kind == "state" }?.name.orEmpty(),
-            "layers", enabled = !busy && !s.pending) { kinPick(s, "state") }
-        row(this, "应用分类", "视频、社交、阅读、新闻和音频", t?.takeIf { it.kind == "category" }?.name.orEmpty(),
-            "app", enabled = !busy && !s.pending) { kinPick(s, "category") }
-        row(this, "性能画像", "按实际频点编辑 · 保存与启用分开", icon = "sliders", enabled = !busy && !s.pending, link = true) {
-            go("ai_profiles", "性能画像")
-        }
+        row(this,"当前目标",t?.title?:"请选择目标","更换",if(kind=="state") "layers" else "app",enabled=!busy && s.request==null && !s.pending){kinPick(s,kind)}
     }
+    note(if(kind=="state") "每次最多 5 个百分点。持续高载不提频，游戏交还系统。" else "只改一个分类，不改名单。分类上限不能突破全局限制。")
     if (s.message.isNotBlank()) note(s.message)
     if (!pSmart) note("状态和分类仅在智能调度生效后可调。请先在「功能 → 调度模式」切换，再回来读取。")
     if (t?.id in listOf("news", "audio")) note("新闻、音频需要配套模块支持，不会借用其他分类写入。")
     if (t != null) {
         val b = s.prepared
-        val draftKey = if (t.kind == "state") "state:${t.suffix}" else "cat:${t.id}"
-        val hasDraft = policyData.drafts[draftKey]?.isNotEmpty() == true
+        val hasDraft = kinBlocked(t)
+        val allowed = pSmart && status.learningMatches(conf) && !hasDraft
+        if (pSmart && !status.learningMatches(conf)) note("当前仅可查看。请核实模块授权、学习参数和控制权后刷新。")
         if (hasDraft) note("请先在对应的状态或分类页保存或撤销草稿。")
         if (s.request != null) {
             button(if (s.pending) "核对并重试原请求" else "查看待发送数据", !busy) { go("ai_kin_review", "发送前核对") }
         } else if (s.advice != null) {
             button("查看调节预览", !busy) { go("ai_kin_preview", "调节预览") }
         } else {
-            button((if (b == null) "读取" else "重新读取") + " · ${t.title}", studioReady && pSmart && !hasDraft, b != null) { kinReadTarget(s, t) }
-            if (b != null && pSmart && !hasDraft) kinControls(s, b)
+            button((if (b == null) "读取" else "重新读取") + " · ${t.title}", studioReady && allowed, b != null) { kinReadTarget(s, t) }
+            if (b != null && allowed) kinControls(s, b)
         }
     } else note("选择目标后读取本机基线。每项建议都需要预览和确认。")
     kinHardwareCard()
@@ -121,25 +118,19 @@ private fun MainActivity.kinControls(s: KinSession, b: KinInput) {
         s.advice = KinAdvice("本机手动调节，未请求云端。", s.manual)
         go("ai_kin_preview", "调节预览")
     }
-    if(b.target.kind=="category" && b.target.id=="reading") {
+    localDirections(b.allowRaise, studioReady) { step ->
+        if (studio.kin===s && s.prepared===b && !s.pending) {
+            s.advice=KinAdvice(if(step<0) "本地省电方案" else "本地流畅方案",b.current.mapValues{step})
+            go("ai_kin_preview","调节预览")
+        }
+    }
+    if (b.target.key == "category:reading") {
         note("阅读是 Soc 独立分类，当前 Kin 接口未提供该分类。可在本机调节，不会混用新闻策略。")
         return
     }
     section("云端建议", kinUsage.text())
-    card {
-        row(this, "调节偏好", value = intentNames[s.preference], icon = "spark", enabled = !busy) {
-            choose("调节偏好", intentNames, s.preference) { s.preference = it; render() }
-        }
-        row(this, "补充需求", s.goal.ifEmpty { "选填 · 不要填写个人信息" }, enabled = !busy) {
-            input("补充需求", "最多 160 字", s.goal) { value ->
-                val text = value.trim()
-                if (text.codePointCount(0,text.length) > 160 || text.toByteArray().size > 480 ||
-                    text.any { it.isISOControl() || it.category == CharCategory.FORMAT }) toast("内容过长或含不可用字符")
-                else { s.goal = text; render() }
-            }
-        }
-    }
+    goalCard(studio)
     if (!kinUsage.canSend(false)) note("今日额度已用完，仍可本机调节。")
     note("云端仅给出方向，不合并手动选项。先在本机采样，核对后再发送。")
-    button("采样并核对请求", studioReady && kinUsage.canSend(false)) { kinSample(s, b) }
+    button("AI 调节", studioReady && kinUsage.canSend(false)) { kinSample(s, b) }
 }

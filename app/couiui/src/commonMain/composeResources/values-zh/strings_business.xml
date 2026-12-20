@@ -10,13 +10,6 @@
     <string name="biz_account_panel_available_apps">可选应用</string>
     <string name="biz_account_panel_no_matching_apps">没有符合条件的应用</string>
     <string name="biz_account_panel_show_more">显示更多</string>
-    <string name="biz_account_panel_select_an_app_to_sample">选择采样应用</string>
-    <string name="biz_account_panel_app_to_sample">采样应用</string>
-    <string name="biz_account_panel_last_sample">上次采样</string>
-    <string name="biz_account_panel_frame_submission_rate">帧提交速率</string>
-    <string name="biz_account_panel_this_sample_has_expired_and_will_not">该样本已过期，不会附带到 AI 请求。</string>
-    <string name="biz_account_panel_switch_to_the_target_app_within_5">开始后请在 5 秒内切换到目标应用，保持画面运动。这里测量的是进程的缓冲区提交速率，并非屏幕实际呈现帧率。</string>
-    <string name="biz_account_panel_start_sampling">开始采样</string>
     <string name="biz_account_panel_switch_to_the_target_app">请切换到目标应用</string>
     <string name="biz_app_cap_rules_prime_cores">超大核</string>
     <string name="biz_app_cap_rules_big_cores">次大核</string>
@@ -559,7 +552,6 @@
     <string name="biz_monitor_restore_pending">待恢复</string>
     <string name="biz_monitor_control_unconfirmed">未确认接管</string>
     <string name="biz_monitor_fas_frame_aware_tuning">FAS 帧感调频</string>
-    <string name="biz_monitor_frame_submission_sampling">帧提交采样</string>
     <string name="biz_motion_gentle">轻柔</string>
     <string name="biz_motion_balanced">均衡</string>
     <string name="biz_motion_lively">灵动</string>
@@ -1207,7 +1199,6 @@
     <string name="biz_studio_guided_tuning">问答调优</string>
     <string name="biz_studio_calculated_locally_can_be_combined_with_cloud">仅在本机计算，可与云端建议合并</string>
     <string name="biz_studio_no_sign_in_required_resets_at_midnight">免登录 · 北京时间零点重置</string>
-    <string name="biz_studio_optional_not_the_displayed_frame_rate">可选 · 与屏幕显示帧率不同</string>
     <string name="biz_studio_all_3_guest_suggestions_for_today_are">今日 3 次免登录建议已用完。明天可继续使用，本机问答不消耗额度。</string>
     <string name="biz_studio_no_sign_in_needed_sample_first_and">无需登录。先采样，再核对发送内容。云端只给建议，确认后才写入。</string>
     <string name="biz_studio_sample_target_app">采样目标应用</string>
@@ -1274,12 +1265,6 @@
     <string name="biz_studio_data_foreground_target_unconfirmed">前台目标未确认</string>
     <string name="biz_studio_data_no_live_load_or_temperature_readings">未读到真实负载或温度</string>
     <string name="biz_studio_data_missing_foreground_load_sample">缺少前台负载样本</string>
-    <string name="biz_studio_data_target_process_exited">目标进程已退出</string>
-    <string name="biz_studio_data_not_enough_frame_events_keep_the_screen">没有足够帧事件，请保持画面运动</string>
-    <string name="biz_studio_data_no_valid_frame_submission_data">未得到有效帧提交数据</string>
-    <string name="biz_studio_data_unknown_sample_source">采样来源未知</string>
-    <string name="biz_studio_data_invalid_frame_submission_rate">帧提交速率无效</string>
-    <string name="biz_studio_data_invalid_frame_sample_count">帧样本数无效</string>
     <string name="biz_studio_data_sample_expired_sample_again">采样已过期，请重新采样</string>
     <string name="biz_studio_prompts_everyday_balance">日常均衡</string>
     <string name="biz_studio_prompts_prioritize_battery_life">省电优先</string>

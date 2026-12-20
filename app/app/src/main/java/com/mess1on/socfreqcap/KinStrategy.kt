@@ -73,7 +73,7 @@ internal fun kinInput(target: KinTarget, f: Fields, st: Fields): KinInput {
     val hw = kinHardware(f, st)
     check(hw.mode == "smart" && st["strat"] == "1") { "仅在智能调度生效后可调整状态和分类。" }
     check(hw.writeCapable) { hw.reason.ifEmpty { "没有可用的频率域。" } }
-    check(f["game"] == "0" && f["external"] == "0") { "游戏或外部接管状态未确认。" }
+    check(f["game"] == "0" && f["external"] == "0" && f["allow_raise"] in listOf("0", "1")) { "未确认调节许可或已有外部接管。" }
     if (target.kind == "category") check(f["category_ready"] == "1") { "请先启用应用分类策略。" }
     val fsm = f["fsm"].orEmpty()
     check(kinTargets.any { it.kind == "state" && it.id.uppercase() == fsm }) { "当前不处于可调的非游戏状态。" }

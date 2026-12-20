@@ -1,7 +1,5 @@
 # Soc 智能限频
 
-> **本地合并版**：以 [main 434c683d](https://github.com/Mess1on/Soc-Freqcap/commit/434c683d6cf205eac6548c27ba8bd8ff30df49ad) 为基准，包含 PR #2。下文上游记录的 preview 签名、CI 测试与构建机配置仅供参考。本地交付使用原签正式包 `com.mess1on.socfreqcap` 2.6.11（26016）及 COUI/液态玻璃双风格，见 [客户端说明](app/README.md)。模块需管理器安装、重启后生效。不要把源码 ZIP 当作刷机包，也不要将根目录旧 ELF 当成 R3；交付使用从 `rust/ci` 生成并重新编译的静态 ELF。
-
 [![CI](https://github.com/Mess1on/Soc-Freqcap/actions/workflows/soc-rust.yml/badge.svg?branch=rust%2Fsocfreqd-b41d)](https://github.com/Mess1on/Soc-Freqcap/actions/workflows/soc-rust.yml)
 [![Platform](https://img.shields.io/badge/Android-arm64--v8a-3ddc84)](#兼容性)
 [![Root](https://img.shields.io/badge/Root-KernelSU%20%7C%20Magisk%20%7C%20APatch-orange)](#安装)
@@ -9,8 +7,12 @@
 
 面向 Android arm64 设备的 CPU/GPU 频率控制模块与原生 Android 控制端。
 
-当前稳定源码状态为 **R3 / versionCode 2601219**：
+主线保留 [PR #2](https://github.com/Mess1on/Soc-Freqcap/pull/2) 的 R3 MTK / Oplus FQM 读回保护和 [双风格控制端](app/README.md)。COUI 17 与液态玻璃共用同一套调节授权与配置。历史 R3 正式包为 `com.mess1on.socfreqcap` 2.6.11 / 26016，和下述独立预览渠道不同。根目录旧 ELF 不是本次构建产物；应使用经过校验的完整模块包。
 
+Rust 分支的可刷候选为 **R4 Preview 2 / 2601221**，配套预览 App **2.6.12 / 26017**。原预览包早于双风格合并，不能据此推断安装包包含合并后的界面。这是预览通道，不代表正式发布、整应用 `app lift` 或真机切换。稳定行为基线仍为 R3 / 2601219。
+
+- 独立帧提交探针及控制端入口已移除；FAS 仅观察，不试降、不接管游戏。
+- AI 调节区分学习、智能状态、分类、画像；读取守护授权和加载戳，预览后确认。旧版模块或保护态只能查看。单应用仍可采集前台负载，不含帧提交值。
 - CPU 与 GPU 采用 **down-only（只向下压）** 语义；
 - 当前上限高于目标时才写入；当前上限等于或低于目标时不写入、不抬高；
 - CPU Min、Governor、WALT CAP 和节点权限由系统管理；
@@ -73,7 +75,7 @@ R3 不把“目标频率”写成永久硬锁，而是执行以下判断：
 实际目标 = 2112000 kHz
 ```
 
-目标低于系统当前 Max 时，守护不会因为配置目标改变而把 Max 抬高。CPU Min 始终只读；如果系统、温控、QoS、厂商服务或 UFS 请求改变 Min，守护不会覆盖它。
+当前 Max 已低于目标时，守护不会因为配置目标改变而把 Max 抬高。CPU Min 始终只读；如果系统、温控、QoS、厂商服务或 UFS 请求改变 Min，守护不会覆盖它。
 
 ### CPU 状态字段
 
@@ -125,45 +127,18 @@ R3 只监听 `power:cpu_frequency_limits`，关注 `max_freq` 超过目标的事
 ## 架构说明
 
 ```text
-Android App (Kotlin)
-        │ api.sh
-        ▼
-socfreqd
- ┌─────────────────────────────────────────────┐
- │ Rust policy / decision layer                │
- │ - adaptive / smart / frames / config        │
- │ - ledger / OPP / down-only rules             │
- │ - R3 event policy and strict target checks   │
- ├─────────────────────────────────────────────┤
- │ C Android platform boundary                 │
- │ - sysfs / procfs / tracefs I/O              │
- │ - cpufreq policy discovery                   │
- │ - foreground / game / lifecycle              │
- │ - KGSL, MTK, FAS, deep sleep and installer   │
- └─────────────────────────────────────────────┘
-        │
-        ├── CPU Max: down-only write + readback
-        ├── CPU Min: system-owned, read-only
-        ├── GPU Max: independent down-only write
-        └── WALT CAP: deliberately unused
+Android 原生控制端 → api.sh → 守护状态与受控配置
+                          ↓
+r4/runtime → core-crate、device、events、sensors、foreground、fas、resources、diagnostics
 ```
 
-### 为什么 GitHub 语言统计仍然显示 C 为主
+预览任务在空目录中仅复制白名单源码、模块资源与审计工具。`candidate/socfreqd` 由 Cargo 直接生成，`candidate/r4-preview.bin` 直接包含同一 ELF，**没有 R3 载荷替换环节**。不使用仓库根目录的预编译守护。Android NDK 提供链接器、启动对象和系统库；“无项目自有 C”不等于“不用系统 ABI”。
 
-GitHub 的 Languages 统计按仓库中的源文件体积计算，**不会按 README 中的架构描述计算**。当前仓库仍包含约 47 万字节的 `src/socfreqd.c`、大量 C 平台头文件和 C 测试夹具，因此显示 C 为主是准确的，不是 README 或 Rust 构建失效。
-
-当前迁移不是“纯 Rust 重写”：
-
-- Rust 已承担策略、决策、频点计算、账本和 R3 down-only 规则；
-- C 仍承担 Android 平台 I/O、生命周期、GPU 后端、前台识别、安装恢复和兼容性边界；
-- 原始 `src/` 还被保留为行为 oracle，用于 C/Rust 差分与回放；
-- `rust/ci` 会在构建副本中注入经过校验的 R3 适配层，不修改 `src/` oracle。
-
-如果未来要让 GitHub 的 C 占比真正下降，需要继续把 C 平台边界迁移到 Rust，或明确把已经不参与生产构建的测试/历史代码标记为 generated/vendor。**不能只修改 README 或伪造 Linguist 属性来声称已经是纯 Rust。**
+`src/`、`rust/app` 与旧版构建工具保留作历史对照，Linux `parity` 任务仍编译参考 C。冻结参照是 `05157a21` 的 post-parity R3，而不是原始 Beta4。保留真实语言统计，不改 Linguist，不以测试通过代替全量迁移。详见 [门禁](r4/whole-app-gate.md) 和 [迁移台账](rust/MAP.md)。
 
 ## 兼容性
 
-### 已验证环境
+### 已验证环境（R3 真机基线，不代表 R4 已装机）
 
 - SoC：OnePlus PLK110 / SM8850
 - Android：Android 17，SDK 37
@@ -183,11 +158,7 @@ GitHub 的 Languages 统计按仓库中的源文件体积计算，**不会按 RE
 
 ## 安装
 
-需要 root 权限。请使用 KernelSU、Magisk 或 APatch 的模块安装入口刷入 ZIP，然后按管理器要求重启或完成热安装。
-
-```text
-Soc-Freqcap-2601219-Compact-DownOnly-R3.zip
-```
+仅在接受预览风险时通过模块管理器刷入签封后的 ZIP，**刷后重启，不要热替换**。不要使用源码包、CI 暂存包、旧根目录 ELF 或未签名 APK。保留原 R3 包和用户配置备份；旧版未恢复的账本应先由原版交还。
 
 升级会保留：
 
@@ -204,11 +175,11 @@ Soc-Freqcap-2601219-Compact-DownOnly-R3.zip
 Android 控制端使用 Kotlin 原生 Views / Canvas，通过已安装模块的 `api.sh` 读取状态和写入允许的配置。它不包含第二份守护，不会单独控制 CPU Min、Governor 或 WALT CAP。
 
 - 包名：`com.mess1on.socfreqcap.prism`
-- 版本：`2.6.11 / 26016`
+- 版本：`2.6.12 / 26017`
 - 渠道：preview
 - 证书 SHA-256：`af8de62ede8893ec143b0aa920085634af9eb9651bff2d6ee35a14577e0e7269`
 - CPU 页面显示 Max / Min / Cur / Goal / Result；缺失读数显示 `—`；
-- R3 允许编辑 CPU 百分比和 GPU 百分比，但不提供 CPU Min、WALT、Governor、线程或核心在线状态的写入口；
+- 全局设置允许编辑 CPU 百分比和 GPU 百分比，但不提供 CPU Min、WALT、Governor、线程或核心在线状态的写入口；
 - 游戏、满血、暂停和交权状态不会把历史目标冒充为当前生效值。
 
 ## 命令行
@@ -247,15 +218,21 @@ $D/socfreqd restart
 
 ## 构建与测试
 
-移动端不承担编译任务。守护和 Rust 差分应在 Linux/CI 构建机完成；Android App 使用 JDK 17、Android SDK 36、Build Tools 35、Gradle 8.13、AGP 8.13.2 和 Kotlin 2.1.0。
+移动端不承担编译任务。守护和 Rust 差分应在 Linux/CI 构建机完成；Android App 使用 JDK 21、Android SDK 37、Gradle 9.6.1、AGP 9.3.1、Kotlin 2.4.10 和 Compose Multiplatform 1.11.1。
 
 ### 守护与 Rust
 
+受控 Linux Actions 在独立 checkout 分别执行：
+
 ```sh
+# preview：不需要 C 参考程序或旧载荷
+python3 -B r4/package/cleanroom.py --check
+bash rust/ci/module.sh
+# controller：未签名，签名只在原受控主机完成
+bash rust/ci/app.sh
+# parity：冻结 R3、差分及整应用验收，不产出待刷包
 bash rust/ci/baseline.sh
 bash rust/ci/verify.sh
-bash rust/ci/link.sh
-bash rust/ci/module.sh
 ```
 
 关键验收包括：
@@ -295,7 +272,8 @@ cd app
 ## 仓库结构
 
 ```text
-src/                 C 平台边界、Android I/O 和行为 oracle
+r4/                  独立 Rust 守护、预览打包和回放
+src/                 C 行为对照与回归测试
 rust/app/            Rust 策略、账本、频点和 down-only 规则
 rust/adaptive/       电池、PSI、温控和状态转换
 rust/smart/          智能状态机与决策逻辑
@@ -314,7 +292,7 @@ docs/                配置、设计、安装、开发和排障文档
 - WALT CAP 已验证不能可靠自动交还系统，因此 R3 不使用它；
 - GPU 可能被温控、厂商 QoS、KGSL 或其他服务覆盖，`gpu_result=unconfirmed` 时不能把目标频率当成已生效；
 - QEMU 和 CI 只证明隔离台架行为，不替代具体设备的冷启动、游戏切换、功耗和温控实测；
-- 当前不是纯 Rust 守护，C 平台层和 oracle 仍是仓库的重要组成部分。
+- R4 可刷候选独立构建，但仓库仍保留历史 C。剩余导出、生命周期命令和整应用验收以对应 CI 的 `wired-check.json` 和 `lift.json` 为准。
 
 ## 许可
 

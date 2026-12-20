@@ -1,0 +1,9 @@
+[package]
+name = "sf-sensors"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+# Constants for read-only OpenOptionsExt, not a project ABI.
+libc = "0.2"

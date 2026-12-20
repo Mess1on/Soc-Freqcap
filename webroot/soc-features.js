@@ -34,15 +34,10 @@
     if (text) n.textContent = text;
     return n;
   }
-  function button(text, primary) {
-    const n = node('button', primary ? 'btn primary' : 'btn', text);
+  function button(text) {
+    const n = node('button', 'btn', text);
     n.type = 'button';
     return n;
-  }
-  function field(text, control) {
-    const label = node('label', 'sf-field');
-    label.append(node('span', null, text), control);
-    return label;
   }
   function statusLine() {
     const n = node('p', 'sf-note');
@@ -50,21 +45,7 @@
     n.setAttribute('aria-live', 'polite');
     return n;
   }
-  function note(n, text, bad) { n.textContent = text || ''; n.dataset.error = bad ? 'true' : 'false'; }
   function tidyError(r) { return errors[r && r.error] || '操作没有完成，请稍后重试。'; }
-  function onlyNumber(value, lo, hi) {
-    if (typeof value !== 'number' && (typeof value !== 'string' || !/^-?\d+(?:\.\d+)?$/.test(value))) return null;
-    const v = Number(value);
-    return Number.isFinite(v) && v >= lo && v <= hi ? Math.round(v) : null;
-  }
-  function parseKv(text) {
-    const out = Object.create(null);
-    String(text || '').split('\n').forEach(l => {
-      const p = l.indexOf('=');
-      if (p > 0) out[l.slice(0, p)] = l.slice(p + 1).trim();
-    });
-    return out;
-  }
   function requestId() {
     const arr = new Uint8Array(16);
     global.crypto.getRandomValues(arr);
@@ -85,13 +66,11 @@
   function mount(adapter) {
     const native = global.SOC_APP_NATIVE || {};
     const available = typeof native.cloudAsync === 'function';
-    const canProbe = typeof native.fpsAsync === 'function';
     const cloud = (op, body) => bridgeCall('cloudAsync', [op, JSON.stringify(body || {})], op === 'guestTune' ? 51000 : 20000);
     let quota=null, loading=false, quotaError='', revision=0;
-    const frame = {busy:false, result:null, message:'', bad:false};
     const me = document.getElementById('sfAccount');
     const refs = {};
-    let aiPanel, framePanel;
+    let aiPanel;
     function syncAI() { if (aiPanel) aiPanel.sync(); }
     function aiBusy() { return Boolean(aiPanel && aiPanel.busy()); }
 
@@ -131,67 +110,12 @@
         node('p',null,'智能、固定限频和单应用共用本机额度。按随机安装标识计次，不需要账号。'),refs.refresh);
       syncMe();
     }
-    function syncFrame() {
-      if (!framePanel) return;
-      const p = framePanel;
-      const ready = canProbe && adapter.available();
-      p.package.disabled = p.start.disabled = !ready || frame.busy;
-      p.start.textContent = frame.busy ? '正在采样…' : '开始采样';
-      p.result.textContent = frame.result ? frame.result.hz + ' 次/秒 · ' + (frame.result.backend === 'ebpf' ? 'eBPF' : 'tracefs') + ' · ' + frame.result.samples + ' 个间隔样本' : '未采样';
-      note(p.status, ready ? frame.message : '需要最新版 App 和已安装模块。', ready && frame.bad);
-    }
-    function frameMount(parent) {
-      if (!parent) return;
-      if (!framePanel) {
-        const card = node('div', 'card sf-feature');
-        const target = node('input'); target.placeholder = '例如 com.example.game'; target.spellcheck = false;
-        target.maxLength = 160; target.autocapitalize = 'none'; target.autocomplete = 'off'; target.setAttribute('list','sfFramePackageSuggestions');
-        const apps = node('datalist'); apps.id = 'sfFramePackageSuggestions';
-        const start = button('开始采样', true), status = statusLine(), result = node('p');
-        const copy = node('p', null, '选择已运行应用。开始后有 5 秒切到目标，再采样约 3 秒；优先 eBPF，失败可降级 tracefs。帧提交速率不等于屏幕显示 FPS。');
-        card.append(node('h3', null, '帧提交采样'), copy, field('应用包名', target), apps, start, status, result);
-        target.addEventListener('focus', () => {
-          apps.replaceChildren();
-          for (const app of adapter.apps().slice(0, 200)) {
-            if (!app || !/^[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)+$/.test(app.pkg)) continue;
-            const item = node('option'); item.value = app.pkg;
-            item.label = String(app.label || ''); apps.append(item);
-          }
-        });
-        start.addEventListener('click', startProbe);
-        framePanel = {card, package:target, start, status, result};
-      }
-      if (framePanel.card.parentNode !== parent) parent.append(framePanel.card);
-      syncFrame();
-    }
-    async function startProbe() {
-      if (frame.busy || !canProbe || !adapter.available()) return;
-      const target = framePanel.package.value.trim();
-      if (!/^[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)+$/.test(target) || target.length > 160) {
-        frame.bad = true; frame.message = '请填写有效的 Android 应用包名。'; syncFrame(); return;
-      }
-      frame.busy = true; frame.result = null; frame.bad = false;
-      frame.message = '请在 5 秒内切到目标应用，采样后回到这里查看。'; syncFrame();
-      try {
-        const r = await bridgeCall('fpsAsync', [target], 20000);
-        const v = parseKv(r.stdout), hz = onlyNumber(v.fps, 0, 480), samples = onlyNumber(v.samples, 1, 100000);
-        if (v.version === '1' && v.state === 'ok' && v.metric === 'buffer_submit' && ['ebpf','tracefs'].includes(v.backend) && hz !== null && samples !== null) {
-          frame.result = {hz, pkg:target, backend:v.backend, samples, at:Date.now()};
-          frame.message = '采样成功；结果默认只留在本机。';
-        } else {
-          frame.bad = true;
-          frame.message = r.code === 78 ? '已装模块未包含 KTU 探针。' : r.code === 79 || v.state === 'exited' ? '目标进程未运行或在采样中退出。' :
-            v.state === 'no_data' ? '没有足够帧事件；请保持目标应用在前台并播放动画。' : '本机未能连接 eBPF 或 tracefs 探针。';
-        }
-      } catch (_) { frame.bad = true; frame.message = '采样失败。'; }
-      finally { frame.busy = false; syncFrame(); }
-    }
     mountMe();
     if (available && global.SocAiPanel && global.SocContext && global.SocAiPrompts) {
       aiPanel=global.SocAiPanel.mount({ ...adapter, workload:pkg=>bridgeCall('workloadAsync',[pkg],22500) }, {
         quota:quotaText, busy:()=>false, guestQuota:refreshQuota,
         exhausted:()=>currentQuota()?.remaining===0,
-        frame:()=>frame.result, requestId, error:tidyError, retryable:code=>retryable.test(code), update:syncMe,
+        requestId, error:tidyError, retryable:code=>retryable.test(code), update:syncMe,
         async tune(payload) {
           const r=await cloud('guestTune',payload);
           if (r.quota) {revision++;quota=r.quota;quotaError='';}
@@ -204,10 +128,10 @@
       ai: (parent,target) => {
         if (aiPanel) aiPanel.show(parent,target);
         else parent.append(node('p','seghint','请在最新版 App 中使用 AI 调节。'));
-      }, frame: frameMount,
+      },
       refreshAiMode: force => { if (aiPanel) aiPanel.refreshMode(force); },
       leaveAi: () => { if (aiPanel) aiPanel.leave(); },
-      reconcile: () => { syncAI(); syncFrame(); }
+      reconcile: syncAI
     };
   }
   global.SocFeatures = {mount};

@@ -1,0 +1,10 @@
+# CLI of the R3 post-parity daemon. The no-argument and unknown argument
+# forms also enter start; they need explicit isolated lifecycle cases.
+lang = "c"
+entry = ["src/socfreqd.c"]
+commands = [
+  "version", "status", "ai-context-version", "start", "ai-active-mode",
+  "monotonic", "gpu_boost_info", "ktune_info", "uninstall", "stop", "restart",
+  "export", "cores", "icon", "iconpath", "label", "labels", "score",
+  "probe", "probe_min", "cap-probe"
+]

@@ -62,7 +62,11 @@ def gpu(s,change):
     # Hertz and descending table indices have opposite ordering. A 0 Hz
     # ceiling is the driver's unlimited sentinel (index 0 is instead peak).
     marker='static int gpu_cap_node(const char *path, long want, int index,'
-    s=change(s,marker,'''static unsigned long long sf_gpu_writes;
+    s=change(s,marker,'''struct sf_gpu_plan { long requested,target; };
+extern struct sf_gpu_plan rs_gpu_plan(const long*,int,long,long,int,long,long);
+extern int rs_gpu_floor_blocks(long,int,long,long);
+extern int rs_gpu_held(long,long,int);
+static unsigned long long sf_gpu_writes;
 static unsigned sf_gpu_failures;
 static void sf_gpu_retry(void){
   if(sf_gpu_failures<4)sf_gpu_failures++;
@@ -72,7 +76,7 @@ static void sf_gpu_retry(void){
     s=change(s,'  if ((had || owner->owned) && !r) g_gpu.yield_until = mono_ms() + 15000;',
         '  if ((had || owner->owned) && !r) owner->owned=0;')
     s=change(s,'''  if (cur == want || (!r && (index ? cur > want : cur > 0 && cur < want)) ||
-      mono_ms() < g_gpu.yield_until) return CAP_READY;''','''  if (index ? cur>=want : cur>0 && cur<=want) {
+      mono_ms() < g_gpu.yield_until) return CAP_READY;''','''  if (rs_gpu_held(cur,want,index)) {
     sf_gpu_failures=0;return CAP_READY;
   }
   if(mono_ms()<g_gpu.yield_until)return CAP_SETTLING;''')
@@ -94,21 +98,14 @@ static void sf_gpu_retry(void){
     s=change(s,'  g_gpu.requested = g_gpu.snapped = g_gpu.check_at = 0;',
         '  g_gpu.requested = g_gpu.snapped = g_gpu.check_at = g_gpu.yield_until = 0; sf_gpu_failures=0;')
     s=change(s,'  long t = gpu_target(), now = mono_ms();','''  long t = gpu_target(), now = mono_ms();
-  if(cfg.gpu_pct<1 || cfg.gpu_pct>100 || g_gpu.max_hz<=0 || g_gpu.max_hz>10000000000L)return;
-  long raw=g_gpu.max_hz*cfg.gpu_pct/100;
-  if(g_gpu.requested>raw)g_gpu.requested=raw;
-  if(t>g_gpu.requested)t=gpu_snap(cfg.gpu_pct);
-  if(t>raw || t>g_gpu.requested || t<=0){
+  struct sf_gpu_plan plan=rs_gpu_plan(g_gpu.tbl,g_gpu.ntbl,g_gpu.max_hz,g_gpu.min_hz,cfg.gpu_pct,g_gpu.requested,t);
+  if (plan.target<0) return;
+  g_gpu.requested=plan.requested;t=plan.target;
+  if(!t){
     g_gpu.snapped=0;g_gpu.last_result=CAP_REJECTED;g_gpu.active=gpu_cap_readback();return;
   }''')
-    s=change(s,'  if (t > 0) write_gpu(t);','''  long lo=0;
-  if(g_gpu.min_node[0]){
-    lo=read_num(g_gpu.min_node);
-    if(g_gpu.min_is_mhz && lo>0 && lo<=10000)lo*=1000000;
-  }
-  /* The minimum can change independently during input or thermal boosts.
-     Never force it, never pin the GPU to a conflicting equal floor. */
-  if(lo<0 || (lo>0 && t<=lo && lo>g_gpu.min_hz)){
+    s=change(s,'  if (t > 0) write_gpu(t);','''  long lo=g_gpu.min_node[0]?read_num(g_gpu.min_node):0;
+  if(rs_gpu_floor_blocks(lo,g_gpu.min_is_mhz,g_gpu.min_hz,t)){ 
     g_gpu.last_result=CAP_REJECTED;g_gpu.active=gpu_cap_readback();
     g_gpu.yield_until=now+350;return;
   }

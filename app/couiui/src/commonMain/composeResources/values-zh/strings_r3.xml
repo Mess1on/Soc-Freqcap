@@ -29,7 +29,6 @@
     <string name="r3_hint_track">频率、负载与温度</string>
     <string name="r3_hint_energy">亮屏与待机耗电</string>
     <string name="r3_hint_read">核对目标与实际读回</string>
-    <string name="r3_hint_frame">采集应用提交帧率</string>
     <string name="r3_hint_cap">频率上限、熄屏与交权</string>
     <string name="r3_hint_profile">额外限制 GPU 上限</string>
     <string name="r3_hint_category">按应用类别设置</string>
@@ -43,4 +42,29 @@
     <string name="r3_lower">固定策略 · 只降</string>
     <string name="r3_lower_smart">智能策略 · 只降</string>
     <string name="r3_system">CPU 由系统调度，旧调频与线程设置保留但不生效。</string>
+    <string name="kin_merge_summary">学习参数、智能策略、应用分类和性能配置</string>
+    <string name="kin_merge_params">当前配置参数</string>
+    <string name="kin_merge_profile">性能配置</string>
+    <string name="kin_merge_mode">运行模式</string>
+    <string name="kin_merge_stored">已保存，未确认生效</string>
+    <string name="kin_merge_one">每次一个目标</string>
+    <string name="kin_merge_offline">本地预览</string>
+    <string name="kin_merge_local">不联网</string>
+    <string name="kin_merge_oneapp">单应用调节</string>
+    <string name="kin_merge_entry">调节单个应用</string>
+    <string name="kin_merge_app">AI 调节此应用</string>
+    <string name="kin_merge_category">调节此分类</string>
+    <string name="kin_merge_choose">选择应用</string>
+    <string name="kin_merge_loading">读取本机配置</string>
+    <string name="kin_merge_read">读取调节基线</string>
+    <string name="kin_merge_refresh">刷新调节基线</string>
+    <string name="kin_merge_policy">读取本机参数并预览建议</string>
+    <string name="kin_merge_start">开始问答</string>
+    <string name="kin_merge_next">继续问答</string>
+    <string name="kin_merge_auth">刷新配置与授权</string>
+    <string name="kin_merge_charge">固定模式 · 整机调节</string>
+    <string name="kin_merge_relax">本地流畅方案</string>
+    <string name="kin_merge_save">本地省电方案</string>
+    <string name="kin_merge_fields">按已核实的 CPU / GPU 频域预览</string>
+    <string name="kin_merge_privacy">只读取你选择的应用，不发送应用列表</string>
 </resources>

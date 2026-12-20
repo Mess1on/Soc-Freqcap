@@ -10,13 +10,6 @@
     <string name="biz_account_panel_available_apps">Available apps</string>
     <string name="biz_account_panel_no_matching_apps">No matching apps</string>
     <string name="biz_account_panel_show_more">Show more</string>
-    <string name="biz_account_panel_select_an_app_to_sample">Select an app to sample</string>
-    <string name="biz_account_panel_app_to_sample">App to sample</string>
-    <string name="biz_account_panel_last_sample">Last sample</string>
-    <string name="biz_account_panel_frame_submission_rate">Frame submission rate</string>
-    <string name="biz_account_panel_this_sample_has_expired_and_will_not">This sample has expired and will not be included in the AI request.</string>
-    <string name="biz_account_panel_switch_to_the_target_app_within_5">Switch to the target app within 5 seconds of starting and keep the screen content moving. This measures how often the process submits buffers, not the actual frame rate on screen.</string>
-    <string name="biz_account_panel_start_sampling">Start sampling</string>
     <string name="biz_account_panel_switch_to_the_target_app">Switch to the target app</string>
     <string name="biz_app_cap_rules_prime_cores">Prime cores</string>
     <string name="biz_app_cap_rules_big_cores">Big cores</string>
@@ -559,7 +552,6 @@
     <string name="biz_monitor_restore_pending">Restore pending</string>
     <string name="biz_monitor_control_unconfirmed">Control unconfirmed</string>
     <string name="biz_monitor_fas_frame_aware_tuning">FAS frame-aware tuning</string>
-    <string name="biz_monitor_frame_submission_sampling">Frame submission sampling</string>
     <string name="biz_motion_gentle">Gentle</string>
     <string name="biz_motion_balanced">Balanced</string>
     <string name="biz_motion_lively">Lively</string>
@@ -1207,7 +1199,6 @@
     <string name="biz_studio_guided_tuning">Guided tuning</string>
     <string name="biz_studio_calculated_locally_can_be_combined_with_cloud">Calculated locally. Can be combined with cloud suggestions.</string>
     <string name="biz_studio_no_sign_in_required_resets_at_midnight">No sign-in required · Resets at midnight Beijing time</string>
-    <string name="biz_studio_optional_not_the_displayed_frame_rate">Optional · Not the displayed frame rate</string>
     <string name="biz_studio_all_3_guest_suggestions_for_today_are">All 3 guest suggestions for today are used. Try again tomorrow. The local questionnaire uses no quota.</string>
     <string name="biz_studio_no_sign_in_needed_sample_first_and">No sign-in needed. Sample first and review the data before sending. Cloud suggestions are only applied after you confirm.</string>
     <string name="biz_studio_sample_target_app">Sample target app</string>
@@ -1274,12 +1265,6 @@
     <string name="biz_studio_data_foreground_target_unconfirmed">Foreground target unconfirmed</string>
     <string name="biz_studio_data_no_live_load_or_temperature_readings">No live load or temperature readings</string>
     <string name="biz_studio_data_missing_foreground_load_sample">Missing foreground load sample</string>
-    <string name="biz_studio_data_target_process_exited">Target process exited</string>
-    <string name="biz_studio_data_not_enough_frame_events_keep_the_screen">Not enough frame events. Keep the screen content moving.</string>
-    <string name="biz_studio_data_no_valid_frame_submission_data">No valid frame submission data</string>
-    <string name="biz_studio_data_unknown_sample_source">Unknown sample source</string>
-    <string name="biz_studio_data_invalid_frame_submission_rate">Invalid frame submission rate</string>
-    <string name="biz_studio_data_invalid_frame_sample_count">Invalid frame sample count</string>
     <string name="biz_studio_data_sample_expired_sample_again">Sample expired. Sample again.</string>
     <string name="biz_studio_prompts_everyday_balance">Everyday balance</string>
     <string name="biz_studio_prompts_prioritize_battery_life">Prioritize battery life</string>

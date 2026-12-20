@@ -48,7 +48,7 @@ internal fun MainActivity.drawGuestQuota(){
         row(this,"刷新额度","只查询剩余次数，不请求模型",icon="refresh",enabled=!busy && !guestUsage.loading){queryGuestQuota()}
     }
     if(guestUsage.message.isNotEmpty())note(guestUsage.message)
-    note("整机、单应用的可用次数以本页为准。智能目标及画像采用 Kin 接口，额度以对应回执为准。按本机安装时生成的随机标识计次，不需要账号，也不读取硬件序列号。")
+    note("学习参数、策略、分类、画像和单应用共用免登录额度。按本机安装时生成的随机标识计次，不需要账号，也不读取硬件序列号。")
     note("本机问答不占次数。连接模块后才能读取真实配置并调节。")
     button("进入 AI 调节",!busy){
         if(history.getOrNull(history.lastIndex-1)?.name=="ai")back() else go("ai","AI 调节")

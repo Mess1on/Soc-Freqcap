@@ -1,7 +1,13 @@
 /* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
 /* R3: events only wake the foreground-aware loop. The caller never uses
  * a trace value as either the authority or the value for a sysfs write. */
-extern long rs_down_goal(const char *,long,int,long,long);
+#include <stddef.h>
+struct sf_goal_input {
+  long hw, dynamic, raw, cat_cap, cat_raw;
+  int pct, tier, app_big, app_little, app_pct, screen_off, strategy, ai_fixed;
+};
+_Static_assert(sizeof(struct sf_goal_input)==72 && offsetof(struct sf_goal_input,pct)==40,"goal ABI");
+extern long rs_down_goal(const char *,struct sf_goal_input);
 extern int rs_down_action(long,long,long,long,long);
 struct sf_down_state {
   long goal, retry, stable, observed, last_write;
@@ -34,13 +40,9 @@ static long sf_goal(const struct policy *p){
   if(pct<1 || pct>100 || p->hw_max<=0 || p->hw_max>10000000)return 0;
   char f[256],table[4096];snprintf(f,sizeof f,"%s/scaling_available_frequencies",p->dir);
   if(!sf_peak_read(f,table,sizeof table))return 0;
-  long dyn=cap_with_cat(p,p->cap);
-  if(p->cap_raw>0 && (dyn<=0 || p->cap_raw<dyn))dyn=p->cap_raw;
-  int app=(t==0 && g_app_big>0)?g_app_big:(t==3 && g_app_little>0)?g_app_little:g_app_pct;
-  if(!g_screen_off && app>0 && app<pct)pct=app;
-  if(cfg.strategy==0 && cfg.ai_fixed_pct[t]>0 && cfg.ai_fixed_pct[t]<pct)pct=cfg.ai_fixed_pct[t];
-  long cat=!g_screen_off && p->cat_cap>0?p->cap_cat_raw:0;
-  return rs_down_goal(table,p->hw_max,pct,dyn,cat);
+  return rs_down_goal(table,(struct sf_goal_input){
+    p->hw_max,cap_with_cat(p,p->cap),p->cap_raw,p->cat_cap,p->cap_cat_raw,
+    pct,t,g_app_big,g_app_little,g_app_pct,g_screen_off,cfg.strategy,cfg.ai_fixed_pct[t]});
 }
 static void sf_recheck(long at){if(!sf_recheck_at || at<sf_recheck_at)sf_recheck_at=at;}
 static void sf_enforce(int i,long now){

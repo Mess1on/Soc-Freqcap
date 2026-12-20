@@ -3,7 +3,7 @@
 # Sourced only by kin_strategy.sh. Profiles are sparse per-axis overrides in
 # socfreq.conf so one atomic rename also triggers the existing reload path.
 kin_profile_row() {
-  awk -v id="$ktarget" -v fields="$kctx" '
+  KIN_PROFILE_FIELDS="$kctx" awk -v id="$ktarget" '
     function fail(){bad=1;exit 1}
     function ord(v){return v~/^[1-9][0-9]*$/ && length(v)<=7}
     function row(axis,key,gpu,   n,i,op,lo,hi,m,pre,cur,point,ok){
@@ -25,7 +25,7 @@ kin_profile_row() {
       if(ok) axes++
     }
     BEGIN {
-      n=split(fields,a,"\n");for(i=1;i<=n;i++){split(a[i],b,"=");ctx[b[1]]=b[2]}
+      n=split(ENVIRON["KIN_PROFILE_FIELDS"],a,"\n");for(i=1;i<=n;i++){split(a[i],b,"=");ctx[b[1]]=b[2]}
       active="off"
     }
     /^[ \t]*KIN_PROFILE_/ {

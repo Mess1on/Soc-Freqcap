@@ -53,7 +53,7 @@ async function reenter(){document().dispatchEvent(new d.window.Event('visibility
      if(conf.STRATEGY==='smart'&&!a[2])stdout+=`smart_tuning_protocol=2\nfsm_bounds=1\nfsm_learn=1\nsmart_token=${stamp}\nbattery_bias=${fault==='waiting'?1:conf.FSM_BATTERY_BIAS}\nlearn_progress=${conf.FSM_LEARN_PROGRESS}\nlearn_rate=${conf.FSM_LEARN_RATE}\nlearning_weight=250\n`;
      if(a[2]) stdout+='app_package='+a[2]+'\napp_category='+(a[2]===protectedPkg?'game':'video')+'\napp_mode=default\napp_caps='+pendingCaps+'\napp_state_token='+stamp+'\n';
     }
-    if(op==='ai_snapshot')stdout='telemetry_version=1\ncpuLoadPct=36\ntemperatureC=39\npackageName=com.never.send\ngpuLoadPct=-1\n';
+    if(op==='ai_snapshot')stdout='telemetry_version=1\ncpuLoadPct=36\ntemperatureC=39\npackageName=com.never.send\ngpuLoadPct=-1\nframeSubmitHz=60\n';
     if(op==='ai_apply'){
      assert.equal(conf.STRATEGY,'smart');assert.deepEqual(a.slice(2),[stamp,'FSM_BATTERY_BIAS=0:302','FSM_LEARN_PROGRESS=-1:200','FSM_LEARN_RATE=100:120']);
      writes++;Object.assign(conf,{FSM_BATTERY_BIAS:'302',FSM_LEARN_PROGRESS:'200',FSM_LEARN_RATE:'120'});stdout='OK 3';
@@ -70,6 +70,7 @@ async function reenter(){document().dispatchEvent(new d.window.Event('visibility
    },
    cloudAsync(op,raw,id){
     const p=JSON.parse(raw);
+    if(p.telemetry) assert.ok(!('frameSubmitHz' in p.telemetry),'legacy field must never be sent');
     if(op==='guestQuota') {assert.deepEqual(p,{});return respond(w,id,{ok:true,quota:q(0)});}
     assert.equal(op,'guestTune');assert.equal(typeof p.goal,'string');sent.push(p);
     assert.ok(!raw.includes('private')&&!raw.includes(another)&&!raw.includes('com.never.send')&&!raw.includes(stamp));
@@ -87,9 +88,9 @@ async function reenter(){document().dispatchEvent(new d.window.Event('visibility
     else{assert.ok(!('current' in p.telemetry));out.changes=fault==='wrong-mode'?{FSM_ALPHA:90}:{CPU_PCT_BIG:65};}
     respond(w,id,{ok:true,recommendation:out,quota:q(1)});
    },
+   // Extra legacy fields from a bridge must not reach the panel or the request.
    workloadAsync(pkg,id){measured++;assert.equal(pkg,pk);respond(w,id,fault==='wrong-focus'?{code:79,stdout:''}:
-    {code:0,stdout:'sample_version=2\napp_package='+pk+'\ncpuLoadPct=52\nappCpuPct=5.7\ngpuLoadPct=33\n'});},
-   fpsAsync(pkg,id){assert.equal(pkg,pk);respond(w,id,{code:0,stdout:'version=1\nstate=ok\nmetric=buffer_submit\nbackend=ebpf\nfps=30.3\nsamples=29\npid=100\n'});}
+    {code:0,stdout:'sample_version=2\napp_package='+pk+'\ncpuLoadPct=52\nappCpuPct=5.7\ngpuLoadPct=33\ntemperatureC=38\nbatteryPct=72\n'});}
   };
  }});
  await new Promise(r=>d.window.addEventListener('load',r,{once:true}));await wait(140);
@@ -97,7 +98,9 @@ async function reenter(){document().dispatchEvent(new d.window.Event('visibility
  assert.equal(me.querySelector('input'),null);assert.match(me.textContent,/今日剩余 3 \/ 3 次 · 免登录/);
  assert.doesNotMatch(me.textContent,/去登录|注册|密码/);
  tile('智能设置');await wait();assert.equal(body(),null,'AI is not embedded in smart settings');
- tile('智能监控');await wait();const fr=document().getElementById('sfFrameMount');fr.querySelector('input').value=pk;textBtn(fr,'开始采样').click();await wait();assert.match(fr.textContent,/eBPF/);
+ tile('智能监控');await wait();const monitor=document().getElementById('p-monitor');
+ assert.match(monitor.textContent,/实时指标/);assert.equal(document().getElementById('sfFrameMount'),null);
+ assert.doesNotMatch(monitor.textContent,/帧提交|帧采样|开始采样|eBPF|tracefs/);assert.equal(measured,0);
  tile('AI 调节');await wait();let panel=body();assert.match(panel.textContent,/智能模式/);
  const goal=panel.querySelector('#sfAiGoal');
  assert.deepEqual([...panel.querySelectorAll('h3')].map(n=>n.textContent).slice(0,2),['当前配置参数','预设推荐提示词']);
@@ -148,10 +151,13 @@ async function reenter(){document().dispatchEvent(new d.window.Event('visibility
  assert.equal(textBtn(panel,'AI 调节').disabled,true);assert.equal(measured,0);assert.match(panel.textContent,/不会覆盖/);
  await enterApp(pk);panel=body();fault='wrong-focus';const before=sent.length;
  assert.match(goal.value,/这个应用/);assert.doesNotMatch(goal.value,/省电倾向/);
- textBtn(panel,'AI 调节').click();await wait();assert.equal(sent.length,before);
+ textBtn(panel,'AI 调节').click();await wait();assert.equal(measured,1);assert.equal(sent.length,before);
+ assert.match(panel.textContent,/未确认目标保持在前台/);
  fault='wrong-target';textBtn(panel,'AI 调节').click();await wait();assert.equal(writes,2);assert.match(panel.textContent,/不符/);
  fault='';textBtn(panel,'AI 调节').click();await wait();assert.match(panel.textContent,/示例视频（com.example.video）/);
- assert.equal(sent.at(-1).telemetry.frameSubmitHz,30);assert.equal(sent.at(-1).preference,'battery');
+ assert.deepEqual(sent.at(-1).telemetry,{cpuLoadPct:52,appCpuPct:5.7,gpuLoadPct:33,temperatureC:38,batteryPct:72});
+ assert.match(panel.textContent,/目标主进程占整机 CPU 5\.7%/);assert.doesNotMatch(panel.textContent,/帧提交/);
+ assert.equal(sent.at(-1).preference,'battery');
  assert.match(sent.at(-1).goal,/这个应用/);
  textBtn(panel,'确认应用').click();await wait();assert.equal(writes,3);assert.match(panel.textContent,/限频模式.*前台/);
  fault='budget';textBtn(panel,'AI 调节').click();await wait();assert.match(panel.textContent,/100 万 Token/);
@@ -159,5 +165,5 @@ async function reenter(){document().dispatchEvent(new d.window.Event('visibility
  assert.equal(textBtn(panel,'AI 调节').disabled,true);
  d.window.__sfTab('me');await wait();assert.equal(me.querySelector('form'),null);
  assert.equal(writes,3);
- assert.deepEqual(errors,[]);console.log('PASS: config first; no scope select; editable preset/save/rename/delete; stable goal on retry; app routing and quota');
+ assert.deepEqual(errors,[]);console.log('PASS: config first; no scope select; editable preset/save/rename/delete; stable goal on retry; app workload without legacy telemetry; routing and quota');
 })().catch(e=>{console.error(e);process.exitCode=1;}).finally(()=>{if(d)d.window.close();});
