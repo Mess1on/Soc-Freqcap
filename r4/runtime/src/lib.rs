@@ -21,7 +21,7 @@ mod overrides;
 #[cfg(test)]
 mod integration;
 #[cfg(feature = "preview")]
-pub const VERSION: &str = "2.6 R4 Preview";
+pub const VERSION: &str = "2.6 R4 Preview 2";
 #[cfg(not(feature = "preview"))]
 pub const VERSION: &str = "2.6 R3 Down Only";
 
@@ -108,16 +108,27 @@ fn active(p:&Paths,kin:bool)->Option<String> {
     if !on || owner!=Some(pid) {return None;}
     let mode=mode?;
     if !kin {return Some(format!("{mode}\n"));}
-    let config=stamp(&p.config());
-    if config==0 {return None;}
-    let mut cat=stamp(&p.data.join("app_categories.conf"));
-    if cat==0 {cat=stamp(&p.module.join("app_categories.conf"));}
-    let mut defs=stamp(&p.data.join("defaults/app_categories.conf"));
-    let bal=stamp(&p.data.join("defaults/app_categories_bal.conf"));
-    if mode=="cap" && bal!=0 && config::Config::load(p).ok()?.strength>40 {defs=bal;}
-    if config!=stamp(&p.config()) || current_owner(p)!=Some(pid){return None;}
-    let games=stamp(&p.data.join("games.txt"));let modes=stamp(&p.data.join("app_modes.conf"));
-    Some(format!("{mode} {pid} {config:x}:{cat:x}:{defs:x}:{games:x}:{modes:x}\n"))
+    let id=config::Config::identity(p);
+    if id[0]==0 {return None;}
+    let balanced=mode=="cap" && id[5]!=0 && config::Config::cli_snapshot(p).ok()?.strength>40;
+    let live=config::kin_stamp(id,balanced);
+    // `f` pins one complete atomic frame. A new tick is not a conflict;
+    // a different owner or a reload, including an AI overlay, is.
+    if lifecycle::paused(p) || lifecycle::blocked(p) {return None;}
+    if status.lines().any(|l| l.starts_with("kin_")) {
+        let unique=|key:&str| {
+            let mut matches=status.lines().filter_map(|line|line.strip_prefix(key));
+            let value=matches.next()?;
+            matches.next().is_none().then_some(value)
+        };
+        let expected=if mode=="smart" {"1"} else {"0"};
+        if unique("kin_protocol=")? != "3" || unique("kin_loaded=")? != live
+            || unique("kin_overlay=")? != format!("{:x}",id[if mode=="smart" {6} else {8}])
+            || unique("pid=")? != pid.to_string() || unique("screen=")? != "on"
+            || unique("strat=")? != expected {return None;}
+    }
+    if id!=config::Config::identity(p) || current_owner(p)!=Some(pid){return None;}
+    Some(format!("{mode} {pid} {live}\n"))
 }
 
 /// Recognized CLI calls return the legacy exit code, including missing data.

@@ -8,6 +8,7 @@ const LIGHT: i32 = 1;
 const MOD: i32 = 2;
 const HEAVY: i32 = 3;
 const SUSTAIN: i32 = 4;
+// Inferred GPU load only: retain normal caps; the caller owns handback.
 const GAME: i32 = 5;
 
 #[derive(Clone, Copy, Default)]
@@ -163,7 +164,7 @@ fn prime_step(previous: i32, busy: i32) -> i32 {
 pub(crate) struct Smart {
     fsm: Fsm,
     cpu: Cpu,
-    model: Model,
+    pub(super) model: Model,
     prime: Option<i32>,
     last: Option<i64>,
     previous: Sample,
@@ -173,6 +174,14 @@ pub(crate) struct Smart {
 }
 
 impl Smart {
+    pub fn last_measurement(&self) -> Option<i64> { self.last }
+
+    pub fn domains(&self) -> Option<[(u32, i64, i64); 2]> {
+        let [little, big] = self.cpu.policies.as_slice() else { return None };
+        if little.tier != 3 || big.tier != 0 { return None; }
+        Some([little, big].map(|p| (p.id as u32, p.min, p.hw)))
+    }
+
     fn invalidate(&mut self) {
         self.cpu = Cpu::default();
         self.last = None;
@@ -226,6 +235,7 @@ impl Smart {
             self.until = 0;
             self.mask = 0;
             self.model.cancel();
+            self.last = None; // Never call a pre-reload measurement fresh.
         }
         if x.screen_off {
             self.model.finish(c, s.charging);
@@ -264,7 +274,7 @@ impl Smart {
         s.alpha = self.model.alpha(root, c, x, s);
         let state = s.fsm as usize;
         let gpu = c.gpu_curve[state];
-        s.smart_gpu = c.gpu.min(if gpu > 0 { gpu } else { [20, 30, 50, 50, 50, 100][state] });
+        s.smart_gpu = c.gpu.min(if gpu > 0 { gpu } else { crate::model::GPU_CURVE[state] });
         s.smart_cpu = std::array::from_fn(|tier| {
             let effective = if tier == 0 && state < 4 && self.cpu.clusters != 1 && s.prime >= 0 {
                 state.min(s.prime as usize)

@@ -1,24 +1,41 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 //! R3 upper envelopes (kHz); no minimum-frequency policy. Learning is
 //! in-memory only: a single neutral bucket without wall-clock identity.
-use crate::{config::Config, cpu::{Cpu, Policy}, read::{Pressure, Root}, smart::Context, Sample};
+use crate::{config::Config, cpu::Cpu, read::{Pressure, Root}, smart::Context, Sample, Tuning};
+
+pub(crate) const GPU_CURVE: [i32; 6] = [20, 30, 50, 50, 50, 100];
+
+/// Kin v3's inherited (unmodified) percentages: LITTLE, BIG, GPU. The
+/// caller must supply the two proven physical domains in that order.
+pub fn kin_curves(domains: [(i64, i64); 2], alpha: i32) -> Option<[[i32; 3]; 5]> {
+    if !(0..=1000).contains(&alpha) || domains[0].1 >= domains[1].1
+        || domains.iter().any(|&(lo, hi)| lo < 100_000 || lo >= hi || hi > 8_000_000)
+    { return None; }
+    Some(std::array::from_fn(|state| {
+        let pct = |axis: usize| {
+            let (min, hw) = domains[axis];
+            ((envelope(axis == 1, min, hw, state, alpha) * 100 / hw) as i32).max(10)
+        };
+        [pct(0), pct(1), GPU_CURVE[state]]
+    }))
+}
 
 fn blend(balanced: i32, battery: i32, alpha: i32) -> i32 {
     balanced + ((i64::from(battery - balanced) * i64::from(alpha)) / 1000) as i32
 }
 
-fn envelope(p: &Policy, state: usize, alpha: i32) -> i64 {
+fn envelope(big: bool, min: i64, hw: i64, state: usize, alpha: i32) -> i64 {
     let t = [0.0_f32, 0.15, 0.45, 0.72, 0.62, 1.0][state];
-    let (reference, a, b) = if p.tier == 0 {
+    let (reference, a, b) = if big {
         (3_302_400, blend(1_881_600, 921_600, alpha), blend(3_974_400, 1_632_000, alpha))
     } else {
         (2_035_200, blend(1_190_400, 921_600, alpha), blend(2_611_200, 1_670_400, alpha))
     };
     let khz = (a as f32 + (b - a) as f32 * t + 0.5) as i64;
-    let floor = if p.min > 0 { p.min } else { 300_000.min(p.hw) };
-    let scaled = (khz * p.hw / reference).clamp(floor, p.hw);
+    let floor = if min > 0 { min } else { 300_000.min(hw) };
+    let scaled = (khz * hw / reference).clamp(floor, hw);
     let w = if state == 4 { t.min(0.45) } else { t };
-    (khz + ((scaled - khz) as f64 * f64::from(w)) as i64).clamp(floor, p.hw)
+    (khz + ((scaled - khz) as f64 * f64::from(w)) as i64).clamp(floor, hw)
 }
 
 #[derive(Default)]
@@ -42,10 +59,43 @@ pub(crate) struct Model {
     mean: i32,
     deviation: i32,
     sessions: i32,
+    generation: u32,
 }
 
 impl Model {
     pub fn cancel(&mut self) { self.session = None; }
+
+    pub fn adopt(&mut self) {
+        self.cancel();
+        self.offset /= 2;
+        self.observations /= 4;
+        self.mean = 0;
+        self.deviation = 0;
+        self.sessions = 0;
+        self.generation = self.generation.saturating_add(1);
+    }
+
+    pub fn battery(&mut self, c: &Config, s: &Sample) {
+        if s.charging || (self.low && s.capacity >= 40) {
+            self.low = false;
+        } else if (0..=c.low).contains(&s.capacity) {
+            self.low = true;
+        }
+    }
+
+    pub fn snapshot(&self, c: &Config, s: &Sample) -> Tuning {
+        let note = if !c.learn { "disabled" } else if c.rate == 0 { "paused" }
+            else if self.session.is_some() { "collecting" } else { "idle" };
+        let hot = s.charging_hot()
+            || (c.th_protect > 0 && s.temperature_milli >= c.th_protect * 1000)
+            || s.temperature_milli >= c.th_high * 1000 || s.adpf >= 85
+            || (c.smart && (s.smart_temp >= c.temp_in || s.smart_temp >= c.veto));
+        Tuning {
+            bounds: c.bounds, learn: c.learn, bias: c.bias, progress: c.progress, rate: c.rate,
+            weight: self.weight(c), confidence: self.confidence(), generation: self.generation, note,
+            low_battery: self.low || (0..=c.low).contains(&s.capacity), hot,
+        }
+    }
 
     pub fn observe(&mut self, c: &Config, x: Context, s: &Sample, state: i32, pressure: bool) {
         if !c.learn || c.rate == 0 || !matches!(s.stat_power, "on" | "sensor")
@@ -96,10 +146,15 @@ impl Model {
         self.offset = (self.offset + dt * c.rate * trust / 100_000).clamp(-2500, 1500);
     }
 
-    fn weight(&self, c: &Config) -> i32 {
-        if c.progress >= 0 { return c.progress; }
+    fn confidence(&self) -> i32 {
         let mut conf = (self.observations * 1000 / 800).min(1000);
         if self.sessions >= 3 { conf = conf * (60_000 / (60 + self.deviation / 100)) / 1000; }
+        conf
+    }
+
+    fn weight(&self, c: &Config) -> i32 {
+        if c.progress >= 0 { return c.progress; }
+        let conf = self.confidence();
         match conf {
             0..=349 => 250,
             350..=649 => 250 + 350 * (conf - 350) / 300,
@@ -137,11 +192,6 @@ impl Model {
         let junction = s.temperature_milli / 1000;
         if c.learn {
             a = 500 + self.offset * self.weight(c) / 1000 + c.bias;
-            if s.charging || (self.low && s.capacity >= 40) {
-                self.low = false;
-            } else if (0..=c.low).contains(&s.capacity) {
-                self.low = true;
-            }
             if self.low {
                 a = a.max(if (0..=c.crit).contains(&s.capacity) { 900 } else { 800 });
             }
@@ -151,9 +201,9 @@ impl Model {
             if veto { a = a.max(700); }
             else if td > c.warm { a += 150 * (td - c.warm) / (c.veto - c.warm); }
             if s.charging {
-                let dc = root.num("sys/class/power_supply/battery/temp").unwrap_or(-1);
+                let dc = s.battery_temp_deci_c;
                 let warn = if s.power_mw >= 33_000 { 380 } else { 390 };
-                if dc >= 415 { a = a.max(800); }
+                if s.charging_hot() { a = a.max(800); }
                 else if dc > 0 && x.screen_off { a = a.max(850); }
                 else if (1..warn).contains(&dc) && !veto { a = a.min(450); }
             }
@@ -191,7 +241,7 @@ impl Model {
             // Its battery cut belongs to the user ceiling, not to the curve.
             let mut limit = if c.bounds && ov >= 10 { scale(ov) }
                 else if relief { scale(hard) }
-                else if c.bounds { envelope(p, state, s.alpha) }
+                else if c.bounds { envelope(p.tier == 0, p.min, p.hw, state, s.alpha) }
                 else { scale(adjusted(fallback)) };
             limit = limit.min(scale(hard));
             if trim { limit = limit * 92 / 100; }

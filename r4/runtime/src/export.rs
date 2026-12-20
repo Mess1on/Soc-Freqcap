@@ -104,7 +104,7 @@ fn gpu_rows(out:&mut String,p:&Paths,c:&Config,gpu:Option<GpuSnapshot>,probe:boo
 }
 pub fn report(p:&Paths,probe:bool)->std::io::Result<String> {
     let mut b=String::with_capacity(4096);
-    let cfg=Config::load(p)?;let e=Engine::new(&p.root)?;let topo=e.topology()?;
+    let cfg=Config::cli_snapshot(p)?;let e=Engine::new(&p.root)?;let topo=e.topology()?;
     if probe{b.push_str("=== CPU: down only (kHz); Min and WALT: system ===\n");}
     else {headers(&mut b,p,&cfg);backend(&mut b);b.push_str(&cores::report(p,false));}
     cpu_rows(&mut b,p,&cfg,&e,&topo,probe);

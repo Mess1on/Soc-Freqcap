@@ -7,6 +7,69 @@ use sf_device::{Engine, Outcome, Pending, Status};
 use sf_events::Events;
 use std::{fmt::Write, io, time::Duration};
 
+use sf_device::{CpuSnapshot, GpuAxis, GpuSnapshot, Policy};
+
+// These are observations from status(), never the previous write request.
+struct Readback<'a> {
+    policy: &'a Policy,
+    state: CpuSnapshot,
+    goal: i64,
+    result: &'static str,
+}
+
+struct KinReadback<'a> {
+    policies: &'a [Policy],
+    rows: &'a [Readback<'a>],
+    gpu: Option<&'a GpuSnapshot>,
+    blocked: bool,
+}
+
+impl Readback<'_> {
+    fn axis(&self, out:&mut String, paths:&Paths, axis:usize, votes:Option<&[i64;16]>) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let p=self.policy;
+        let (id,lo,hi,goal)=(p.id,p.hw_min,p.hw_max,self.goal);
+        let got=self.state.max_khz.unwrap_or(0);
+        let floor=self.state.min_khz.unwrap_or(0);
+        let dir=paths.cpus().join(format!("cpufreq/policy{id}"));
+        let writable=dir.join("scaling_max_freq").symlink_metadata().is_ok_and(|m|
+            m.is_file() && m.mode() & 0o222 != 0);
+        // Engine may fall back to max(OPP) when cpuinfo_max is missing.
+        // Such a fallback is not a confirmed hardware axis for Kin.
+        let bound=|name:&str| crate::read_small(&dir.join(name),63).ok()
+            .and_then(|b|std::str::from_utf8(&b).ok()?.trim_end().parse::<i64>().ok());
+        let table=(3..=256).contains(&p.frequencies.len()) && p.frequencies.first()==Some(&lo)
+            && (100_000..hi).contains(&lo) && hi<=8_000_000 && p.frequencies.contains(&goal)
+            && bound("cpuinfo_min_freq")==Some(lo) && bound("cpuinfo_max_freq")==Some(hi);
+        let pending=!writable || !table || floor<lo || floor>=goal || got<=floor || got>hi
+            || !matches!(self.result,"matched"|"lower");
+        let clamped=(got>0 && got<goal) || votes.is_some_and(|v|v.iter().enumerate().any(|(cpu,&cap)|
+            p.members & (1<<cpu)!=0 && cap>0 && cap<hi && cap<=goal));
+        let _=writeln!(out,"kin_cpu{axis}={id},{lo},{hi},{goal},{got},{},{},{}",
+            u8::from(got<=0),u8::from(pending),u8::from(clamped));
+        !pending && !clamped && got==goal && self.result=="matched"
+    }
+}
+
+fn metrics(out:&mut String, s:&sf_sensors::Sample) {
+    let chg=if s.stat_power=="unknown" {-1} else {i32::from(s.charging)};
+    let temp=if s.temperature_milli>0 {s.temperature_milli/1000} else {-1};
+    let _=writeln!(out,"batt={}\ntemp={temp}\nchg={chg}\nth={}\nbcut={}\npsi={}\ndlt={}",
+        s.capacity,s.thermal_steps,s.battery_cut,s.psi_steps,s.delta);
+    let _=writeln!(out,"skin={}\nadpf={}\nstall={}\npsib={}\navg10={}\npsiv={}\npsifrz={}\ncur={}\npw={}",
+        s.skin_c,s.adpf,s.stall,s.psi_base,s.avg10x100,s.psi_pct,s.psi_frozen,s.current_ma,s.power_mw);
+    let _=writeln!(out,"stat_power={}\nstat_meter={}\nstat_on_ms={}\nstat_off_ms={}\nstat_off_uah={}\nenergy_mj={}\nenergy_seconds={}",
+        s.stat_power,s.meter,s.covered_ms,s.off_ms,s.off_uah,s.energy_mj,s.covered_ms/1000);
+    let _=writeln!(out,"smart_cpu={}\nsmart_gpu={}\nsmart_temp={}\nprime={}\nfsmw={}\nrelief={}",
+        s.cpu_busy,s.gpu_busy,s.smart_temp,s.prime,s.wait,s.relief_mask);
+    if let Some(t)=s.tuning {
+        let _=writeln!(out,"fsm_bounds={}\nfsm_learn={}\nlearn_gen={}\nlearn_note={}\nacnf={}\nconf_model={}",
+            u8::from(t.bounds),u8::from(t.learn),t.generation,t.note,t.confidence,t.confidence);
+        let _=writeln!(out,"battery_bias={}\nlearn_progress={}\nlearn_rate={}\nlearning_weight={}\nkin_hot={}\nkin_lowbat={}",
+            t.bias,t.progress,t.rate,t.weight,u8::from(t.hot),u8::from(t.low_battery));
+    }
+}
+
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum Scene { Normal, ScreenCap, Game, Full, Boot, Camera, Off, Unknown, Recovery }
 impl Scene {
@@ -28,10 +91,8 @@ pub struct Input {
     pub boot:bool,
     pub camera:bool,
     pub frame:Frame,
-    pub fsm:i32,
-    pub battery:i32,
-    pub charging:bool,
-    pub psi_steps:i32,
+    pub sample:sf_sensors::Sample,
+    pub overlay_valid:bool,
 }
 #[derive(Default)]
 pub struct Selector {missing_since:Option<i64>,game:bool,previous:String}
@@ -42,7 +103,10 @@ impl Selector {
             if self.game{return Scene::Game;}
             return if input.screen==Some(false){Scene::Off}else{Scene::Unknown};
         };
-        if c.is_game(name) {self.game=true;self.missing_since=None;self.previous=name.into();return Scene::Game;}
+        // FSM 5 describes demand, not permission to restore Max.
+        if c.is_game(name) {
+            self.game=true;self.missing_since=None;self.previous=name.into();return Scene::Game;
+        }
         if self.game {
             if input.screen!=Some(true) || !input.confirmed {self.missing_since=None;return Scene::Game;}
             if self.previous!=name {self.missing_since=None;self.previous=name.into();}
@@ -197,8 +261,9 @@ impl Daemon {
         self.owner.alive() && !lifecycle::stopping() && !lifecycle::blocked(p) &&
         !lifecycle::paused(p) && self.cfg.valid_strategy() && self.stamp==Some(Config::identity(p))
     }
-    pub(crate) fn prepare(&mut self,p:&Paths)->Option<(&Config,&Engine)> {
-        (self.reload(p) && self.permitted(p)).then_some((&self.cfg,&self.e))
+    pub(crate) fn prepare(&mut self,p:&Paths)->Option<(&Config,&Engine,[u64;9])> {
+        if !self.reload(p) || !self.permitted(p) { return None; }
+        Some((&self.cfg, &self.e, self.stamp?))
     }
     pub(crate) fn stopping(&self)->bool {self.owner.should_stop()}
     pub(crate) fn current_scene(&self)->Scene {self.scene}
@@ -229,11 +294,11 @@ impl Daemon {
             input.package.as_deref().filter(|s|self.cfg.is_game(s) && self.cfg.mode(s)!=Mode::Full)
         }else{None};
         let frame=self.fas.step(&p.root,self.cfg.raw(),game,input.now);
-        let mut text=self.status(input)?;
-        text.push_str(&frame.status);
         if let Some(summary)=frame.history {
             lifecycle::write_atomic(&p.runtime,"fas.last",summary.as_bytes())?;
         }
+        let mut text=self.status(p,input)?;
+        text.push_str(&frame.status);
         self.owner.publish(&text)?;Ok(text)
     }
     fn evaluate(&mut self,p:&Paths,input:&Input)->io::Result<()> {
@@ -279,7 +344,72 @@ impl Daemon {
         Ok(())
     }
 
-    fn status(&self,input:&Input)->io::Result<String>{
+    /// Separate provenance, observed policy and permission. A valid snapshot
+    /// can still be read-only (e.g. a lower external Max, heat or handback).
+    fn kin_status(&self,out:&mut String,paths:&Paths,input:&Input,readback:KinReadback<'_>) {
+        let KinReadback{policies,rows,gpu,blocked}=readback;
+        let c=&self.cfg;
+        let s=&input.sample;
+        let f=&input.frame;
+        let stamp=self.stamp.and_then(|id| c.kin_loaded(id).map(|v|(v,c.overlay_stamp(id))));
+        if let Some((loaded,overlay))=&stamp {
+            let _=writeln!(out,"kin_loaded={loaded}\nkin_overlay={overlay:x}");
+        }
+        let selected=c.fields.contains("KIN_PROFILE_active") && c.fields.get("KIN_PROFILE_active")!=Some("off");
+        let profile=f.profile_ok && !c.profile_id.is_empty()
+            && crate::overrides::profile_hardware_ok(c,policies,gpu);
+        let name=if profile {c.profile_id.as_str()} else {"off"};
+        let _=writeln!(out,"kin_app_profile={}\nkin_profile={name}",u8::from(c.app_profile));
+
+        let peak=policies.iter().map(|p|p.hw_max).max().unwrap_or(0);
+        let vote=s.vendor.as_ref().and_then(|v|v.iter().copied().filter(|&n|n>0).min());
+        let hr=vote.filter(|_|peak>0).map_or(-1,|v|(v*100/peak).min(100) as i32);
+        // R3 disables legacy overrides. Unknown headroom (-1) is not a vote.
+        let soft=(0..70).contains(&hr);
+        let hard=(0..45).contains(&hr);
+        let _=writeln!(out,"hr={hr}\nhrv={}\nhrs={}\nhrh={}",u8::from(hr>=0),u8::from(soft),u8::from(hard));
+        let mut axes=false;
+        let mut curves=false;
+        if let [l,b]=rows {
+            let (lp,bp)=(l.policy,b.policy);
+            if lp.tier==3 && bp.tier==0 && lp.id<bp.id && lp.hw_max<bp.hw_max && lp.members & bp.members==0 {
+                let little=l.axis(out,paths,0,s.vendor.as_ref());
+                let big=b.axis(out,paths,1,s.vendor.as_ref());
+                axes=little && big;
+                let domains=[lp,bp].map(|p|(p.id,p.hw_min,p.hw_max));
+                if c.smart && s.domains==Some(domains) && s.tuning.is_some_and(|t|t.bounds) {
+                    if let Some(rows)=sf_sensors::kin_curves(domains.map(|(_,lo,hi)|(lo,hi)),s.alpha) {
+                        for (i,[little,big,gpu]) in rows.iter().enumerate() {
+                            let _=writeln!(out,"kin_curve{i}={little},{big},{gpu}");
+                        }
+                        curves=true;
+                    }
+                }
+            }
+        }
+        let loaded=stamp.is_some() && self.failures==0 && input.overlay_valid && self.permitted(paths);
+        let now=crate::service::elapsed_ms();
+        let age=s.measured_ms.filter(|&at|at>0 && at<=now).map_or(-1,|at|now-at);
+        let fresh=loaded && (0..=15_000).contains(&age) && self.scene==Scene::Normal
+            && input.confirmed && input.screen==Some(true) && s.tuning.is_some()
+            && s.temperature_milli>=1000 && (0..=100).contains(&s.capacity) && s.stat_power!="unknown";
+        let external=blocked || !loaded || self.scene!=Scene::Normal || f.camera || f.mode!=Mode::Global
+            || f.ai!=[0;3] || s.vendor.is_none() || (selected && !profile) || s.relief_mask!=0;
+        let alpha=if c.smart && s.measured_ms.is_some() {s.alpha} else {-1};
+        let _=writeln!(out,"alpha={alpha}\ntelemetry_ms={age}\nkin_fresh={}\nkin_external={}",
+            u8::from(fresh),u8::from(external));
+        let safe=fresh && axes && !external && !soft && !hard && s.battery_cut==0 && s.thermal_steps==0
+            && s.temperature_milli<54_000 && s.capacity>20 && s.tuning.is_some_and(|t|!t.hot && !t.low_battery);
+        let smart=curves && (0..=3).contains(&s.fsm) && s.wait==0 && s.cpu_busy>=0 && s.smart_temp>=0
+            && c.fields.get("FSM_BOUNDS")==Some("1") && c.fields.get("FSM_LEARN")==Some("1")
+            && s.tuning.is_some_and(|t|t.bounds && t.learn);
+        if safe && c.fields.contains("STRATEGY") && (!c.smart || smart) {
+            out.push_str("kin_tune_axes=1\n");
+            if c.smart && c.learning_fields() {out.push_str("smart_tuning_protocol=2\n");}
+        }
+    }
+
+    fn status(&self,paths:&Paths,input:&Input)->io::Result<String>{
         let mut out=String::new();
         let pending=self.e.pending();
         let restoring=self.retry_handoff || (!self.scene.applies() && !pending.is_empty());
@@ -288,9 +418,26 @@ impl Daemon {
         let category=input.frame.category.and_then(|i|crate::config::GROUPS.get(i)).copied().unwrap_or("-");
         let active=self.scene.applies() && !restoring && self.failures==0;
         let _=writeln!(out,"cap_only=1\ncpu_downonly=1\nstrat={}\nfg={pkg}\nfgsrc={src}\ncat={category}\ngame_cap=0\nhandoff_pending={}\nwalt_cap_pending={}\ncpu_control={}\ncap_pending={}\nboot_full={}\ninterval={}",u8::from(self.cfg.smart),u8::from(restoring),u8::from(pending.walt),if restoring{"pending"}else{"downonly"},pending.settling,self.cfg.boot,self.cfg.interval);
-        let _=writeln!(out,"batt={}\ntemp={}\nchg={}\nth={}\nbcut={}\npsi={}\ndlt={}\nfsm={}\nkin_protocol=3\nprofile={}\nconfig_failures={}",input.battery,input.frame.temp_m/1000,u8::from(input.charging),input.frame.thermal_steps,input.frame.battery_cut,input.psi_steps,input.frame.dynamic_delta,input.fsm,if self.cfg.profile_id.is_empty(){"-"}else{&self.cfg.profile_id},self.failures);
+        metrics(&mut out,&input.sample);
+        let fgtype=if self.cfg.is_game(pkg) {0} else {match category {
+            "video"=>2,"social"=>4,"reading"|"news"=>5,"audio"=>1,_=>-1,
+        }};
+        let cat=input.frame.category.and_then(|i|self.cfg.cat.get(i)).copied().unwrap_or_default();
+        let base=if self.cfg.smart {"fsm"} else {"global"};
+        let (cpu_app,gpu_app)=match input.frame.mode {
+            Mode::Target{uniform,big,little,gpu}=>(uniform>0 || big>0 || little>0,gpu>0), _=>(false,false),
+        };
+        let source=|app:bool,cat:bool| if !active {self.scene.reason()} else if app {"app"}
+            else if cat {"category"} else {base};
+        let cpu_src=source(cpu_app || input.frame.ai[..2]!=[0,0],input.frame.category.is_some());
+        let gpu_src=source(gpu_app || input.frame.ai[2]>0,cat.1>0);
+        let fsm=if self.cfg.smart && (input.sample.measured_ms.is_some() || input.sample.fsm==5) {input.sample.fsm} else {-1};
+        let _=writeln!(out,"fgtype={fgtype}\nsrc={cpu_src}\ngsrc={gpu_src}\ncatcpu={}\ncatgpu={}\nsmart={fsm}\nfsm={fsm}\nkin_protocol=3\nprofile={}\nconfig_failures={}",
+            cat.0[0],cat.1,if self.cfg.profile_id.is_empty(){"-"}else{&self.cfg.profile_id},self.failures);
         let _=writeln!(out,"ver={VERSION}\nstate={}\nreason={}\npid={}\ntick={}\nscreen={}\nmin_control=system\ncap_events={}\ncap_event_count={}\ncap_event_lost={}\ncap_event_errno={}\ncap_event_wakes={}\ncap_cpu_writes={}\ncap_gpu_writes={}\ncap_event_checks={}\nwalt_cap_active=0\ncminw=0\nkt_active=0\nkt_writes=0\n",self.scene.state(),self.scene.reason(),std::process::id(),self.tick,if input.screen==Some(true){"on"}else{"off"},self.events.backend(),self.events.stats.count+self.events.stream_seen(),self.events.stats.lost+self.events.stream_lost(),self.events.stats.errno,self.events.stats.wakes,self.events.stats.cpu,self.events.stats.gpu,self.events.stats.checks);
-        for p in self.e.topology()? {
+        let policies=self.e.topology()?;
+        let mut rows=Vec::with_capacity(policies.len());
+        for p in &policies {
             let id=p.id as usize;
             let state=self.e.cpu(p.id)?;
             let goal=if active{self.cpu[id].goal}else{0};
@@ -300,11 +447,30 @@ impl Daemon {
                 (true,"lower") if max<=0 || max>=goal=>"unconfirmed",(_,result)=>result,
             };
             let _=writeln!(out,"cpu_goal_{id}={goal}\ncpu_result_{id}={result}\ncpu_min_khz_{id}={}\ncpu_max_khz_{id}={max}\ncpu_cur_khz_{id}={}\ncpucur_{id}={max}",state.min_khz.unwrap_or(0),state.cur_khz.unwrap_or(0));
+            rows.push(Readback{policy:p,state,goal,result});
         }
         let gpu=self.e.gpu().ok().flatten();
-        let measured=gpu.and_then(|x|x.max_hz).unwrap_or(0);
-        let result=if !active{"inactive"}else if self.gpu.result=="matched" && self.gpu.goal!=measured {"unconfirmed"}else{self.gpu.result};
-        let _=writeln!(out,"gpu_goal={}\ngpu_result={result}\ngpu_request={}\ngpu_cap={},{},{measured},{},0",self.gpu.goal,self.gpu_request,self.gpu_request,self.gpu.goal,u8::from(result=="matched"));
+        let measured=gpu.as_ref().and_then(|x|x.max_hz).unwrap_or(0);
+        let goal=if active {self.gpu.goal} else {0};
+        let request=if active {self.gpu_request} else {0};
+        let mut result=if !active {"inactive"} else {self.gpu.result};
+        let backend=match gpu.as_ref().map(|g|g.axis) {
+            Some(GpuAxis::Hz|GpuAxis::Mhz)=>1, Some(GpuAxis::PwrLevel)=>2,
+            Some(GpuAxis::Ged)=>3, _=>0,
+        };
+        if result=="matched" && (goal<=0 || measured!=goal || backend==0 || !gpu.as_ref().is_some_and(|g|
+            g.frequencies.contains(&goal) && g.min_hz.is_none_or(|floor|floor<=g.hw_min || floor<goal))) {
+            result="unconfirmed";
+        }
+        let waiting=u8::from(result=="pending");
+        let _=writeln!(out,"gpu_goal={goal}\ngpu_result={result}\ngpu_request={request}\ngpu_cap={request},{goal},{measured},{backend},{waiting}");
+        let journal_ok=!restoring && !pending.walt && !pending.msm && !pending.mtk && !pending.fault
+            && pending.masked==0 && pending.settling==0;
+        let gpu_clamp=result=="lower" || (measured>0 && measured<goal);
+        let blocked=!journal_ok || gpu_clamp || matches!(result,"pending"|"unconfirmed");
+        self.kin_status(&mut out,paths,input,KinReadback{
+            policies:&policies,rows:&rows,gpu:gpu.as_ref(),blocked,
+        });
         Ok(out)
     }
     pub fn idle_once(&mut self,p:&Paths,delay:i32)->io::Result<()>{

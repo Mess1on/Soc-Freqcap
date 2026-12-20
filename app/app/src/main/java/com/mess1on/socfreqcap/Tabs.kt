@@ -55,18 +55,17 @@ internal fun featureGroups(
         FeatureGroup("智能调度", listOf(
             Feature("policy", "调度模式", modeLabel, "gauge"),
             Feature("apps", "应用策略", "游戏、满血与应用场景", "app"),
-            Feature("smart", "智能策略", if (mode != "smart") "六态与温控 · 只读" else if (restricted) "GPU 六态与温控" else "六态、学习与温控", "spark"),
+            Feature("smart", "智能策略", if (mode != "smart") "六态与温控 · 只读" else if (systemCpu) "GPU 六态与温控" else "六态、学习与温控", "spark"),
             Feature("cfg_freq", frequencyTitle, frequencyDraft.ifEmpty { "选择频点或百分比" }, if (systemCpu) "gpu" else "cpu"),
         )),
         FeatureGroup("设备监测", listOf(
             Feature("monitor", "智能监控", "频率、负载与温度", "chart"),
             Feature("energy", "能耗统计", "亮屏与待机耗电", "battery"),
             Feature("readback", "上限明细", "核对目标与实际读回", "log"),
-            Feature("fps", "帧提交采样", "采集应用提交帧率", "pulse"),
         )),
         FeatureGroup("设备调优", buildList {
             add(Feature("cap", "限频策略", if (capOnly) "频率上限、熄屏与交权" else "性能强度与核心控制", "sliders"))
-            add(Feature("ai_profiles", "性能画像", if (restricted) "额外限制 GPU 上限" else "编辑、预览与启用", "layers"))
+            add(Feature("ai_profiles", "性能画像", if (systemCpu) "额外限制 GPU 上限" else "编辑、预览与启用", "layers"))
             add(Feature("categories", "分类上限", "按应用类别设置", "app"))
             add(Feature("global", "全局配置", if (restricted) "低电与夜间设置" else "辅助调速、低电与夜间", "bolt"))
             add(Feature("fas", if (capOnly) "FAS 帧率观察" else "FAS 帧感调频", if (capOnly) "只观察，不接管调频" else "游戏帧率与调频", "game"))

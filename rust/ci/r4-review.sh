@@ -83,6 +83,7 @@ $ra diff "$unit" | tee "$out/diff-load.txt"
 $ra bench "$unit" | tee "$out/bench-load.txt"
 $ra gate "$unit" --json | tee "$out/gate-load.json"
 bash r4/oracle/thermal.sh
+bash r4/oracle/battery.sh
 bash r4/oracle/metadata/check.sh
 python3 r4/oracle/wire.py wire | tee "$out/front.txt"
 $ra app replay "$root" --build "$PWD/r4/runtime/target/release/socfreqd-runtime" | tee "$out/all-host.txt"
@@ -103,7 +104,17 @@ evidence=json.loads((p/'wired-obligations.json').read_text())
 assert not d['waived'] and not d['attested']
 assert all(item['state']!='declared' for item in evidence['entries'])
 assert all(item['declared']==0 for item in evidence['families'])
-assert r['passed']==r['total']==evidence['sources']['cli_cases'] and r['total']>=54 and r['skipped']==0
+assert r['passed']==r['total']==evidence['sources']['cli_cases'] and r['total']>=59 and r['skipped']==0
+import base64,zipfile
+cases=p/'cases'
+with zipfile.ZipFile(p/'metadata-fixtures/icon-batch.apk') as fixture:
+    icon=fixture.read('res/mipmap-xxhdpi/ic_launcher.png')
+for name in ('asset-icon-declared','asset-icon-detect'):
+    output=(cases/(name+'.stdout')).read_bytes().strip()
+    assert output.startswith(b'data:image/png;base64,') and base64.b64decode(output.split(b',',1)[1],validate=True)==icon
+assert b'E/OPEN' in (cases/'asset-icon-open-error.stderr').read_bytes()
+assert b'Hello' in (cases/'asset-labels.stdout').read_bytes() and b'Sample' in (cases/'asset-labels.stdout').read_bytes()
+assert b'ic_launcher.png' in (cases/'asset-score.stdout').read_bytes()
 for key,n in [('appinfo_label',390),('appinfo_iconpath',468)]:
     assert any(item['id']=='export:src/appinfo.c#'+key and item['state']=='matched' and item['rule']=='unit-fn' and item['case_count']==n for item in evidence['entries'])
 assert any(item['id']=='export:src/adapt.c#thermal_type_ok' and item['state']=='matched' and item['rule']=='unit-fn' and item['case_count']>=500 for item in evidence['entries'])

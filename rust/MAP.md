@@ -1,6 +1,6 @@
 # socfreqd → Rust · migration ledger
 
-Reference: Mess1on/Soc-Freqcap `fdd0db7f12730c608be89bec0bb85456dbd9b7f6` (unchanged). Goal: replace the entire daemon incrementally. The Android client, API, installer, ktufps and cloud service are outside this port. No firmware/OTA or production cutover. Retain `src/` as the oracle. Generated temporary adapters must disappear before lift.
+Reference: Mess1on/Soc-Freqcap `fdd0db7f12730c608be89bec0bb85456dbd9b7f6` (unchanged). Goal: replace the entire daemon incrementally. The Android client, API, installer and cloud service are outside this port. No firmware/OTA or production cutover. Retain `src/` as the oracle. Generated temporary adapters must disappear before lift.
 
 ## Wave 1 claims (2026-12-19 18:17 +08)
 
@@ -11,7 +11,7 @@ Reference: Mess1on/Soc-Freqcap `fdd0db7f12730c608be89bec0bb85456dbd9b7f6` (uncha
 
 ## R4 / active claims (2026-12-20 06:24 +08)
 
-Current behavior oracle: the R3 final `build/cap` of 05157a21d8be567338cff12d5e0c11529425ffcc, not just the historical C policy. Scope is `socfreqd`. Original installer/API/Android and standalone frame-tool contracts remain externally visible. Do not change the R3 binaries on device, override any failed check, or equate the decision unit gate with whole-app lift.
+Current behavior oracle: the R3 final `build/cap` of 05157a21d8be567338cff12d5e0c11529425ffcc, not just the historical C policy. Scope is `socfreqd`. Original installer/API/Android and FAS observation contracts remain externally visible; the standalone ktufps/frame-submit probe is removed and is not part of the new contract. Do not change the R3 binaries on device, override any failed check, or equate the decision unit gate with whole-app lift.
 
 - b41d/core: `r4/core-crate`, temporary `rust/app` adapters, `rust/ci`, R4 runtime integration and app replay, CPU/GPU golden and differential cases. Claimed.
 - b41d/events: `r4/events` only. CPU limit tracepoint schema, read-only event I/O, explicit backend selection, failure and drain accounting. Claimed.
@@ -62,3 +62,7 @@ A claim is not a successful gate. Remaining obligations are recorded per verifie
 ## Open
 
 Android state capture & recovery (`sched_string_journal.h`, `cap_journal.h`, `msm_owned.h`, `cpu_snapshot.h`), scheduler and timers (`thread_alloc.h`, `thread_owner.h`, `thread_plan.h`, `screen_events.h`), Android I/O and sampling (`gpu_boost.h`, `scan_camera.h`, `sleep_cap.h`, `ktune_plan.h`, `ktune_runtime.h`, `fas_window.h`, `fas_probe.h`, `fas_runtime.h`), configuration and learning, foreground and lifecycle in `socfreqd.c`, APK resources (`icon.c`, `appinfo.c`), remaining energy, profile and AI functions (`daily_energy.h`, `kin_profile.h`, `ai_app_caps.h`). See the CI analysis, replay logs and native tests for actual coverage. A green unit does not certify the daemon. No claim of pure Rust until the reference fallback is removed, obligations are closed, and lift and device checks pass.
+
+## Preview 2 / independent build lane
+
+`preview` uses an allowlisted Rust-only project tree, not `build/cap`, `rust/app`, a root ELF or a prebuilt R3 payload. `parity` keeps the R3 host and independent byte-for-byte replay. The 2601220 snapshot recorded 29 open entries and six incomplete families. For this revision inspect the actual whole-summary and lift reports. The battery scalar bridge invokes the original pointer-based function through a checked view and reuses the production Rust implementation; this does not retire the original pointer ABI. The isolated live/boot tests are not automatic CLI bindings. No waivers, manual attestations or production promotion.

@@ -122,7 +122,8 @@ internal fun MainActivity.categoryPage() {
         }
         f.bar(this, "gpu", "GPU", 0..100, 0, "%")
     }
-    note(if(restrictedCpu) "只保存此分类的 GPU 上限，不修改旧 CPU 配置。" else "分类向下选档。保存会一并设置这三个上限，不改中间簇和应用名单。")
+    if (downOnlyCpu && pSmart) card { row(this,"调节此分类","按已核实的 CPU / GPU 频域预览",icon="spark",enabled=!busy && !f.pending){go("ai_kin","应用分类","category:$id")} }
+    note(if(restrictedCpu) "本页只保存此分类的 GPU 上限，不修改 CPU 配置。" else "分类向下选档。保存会一并设置这三个上限，不改中间簇和应用名单。")
     val target = source.keys.associateWith { f.value(it) }
     f.finish(custom = {
         if (data.category === caps && data.categoryBasis == categoryBasis && f.canEdit) {

@@ -206,7 +206,14 @@ private fun MainActivity.chooseScene(packages: List<String>) {
     }
     val choices = availableBookScenes()
     val selected = choices.indexOfFirst { it.first == currentId }.takeIf { it >= 0 } ?: -1
-    choose("应用场景", choices.map { it.second }, selected) { index ->
+    val tune = pkgs.singleOrNull()?.takeIf { studioTarget(it) && currentId != "game" &&
+        current?.mode !in listOf("full", "keep", "soff") && !bookUi().multi }
+    val items = choices.map { it.second } + if (tune != null) listOf("AI 调节此应用") else emptyList()
+    choose("应用场景", items, selected) { index ->
+        if (index == choices.size && tune != null) {
+            if (studioReady && route == "apps") go("ai", "单应用调节", tune)
+            return@choose
+        }
         if (index !in choices.indices) return@choose
         commitBookScene(choices[index].first, pkgs)
     }

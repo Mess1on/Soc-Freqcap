@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // Adapted from src/adapt.c and rust/adaptive, © 2026 梦笙Mess1on & Ktwo.
 use crate::{config::Config, read::{Pressure, Root}, Sample};
+#[path = "battery.rs"]
+mod battery;
 
 #[derive(Default)]
 pub(crate) struct Thermal {
@@ -150,9 +152,9 @@ impl Adapt {
     pub fn tick(&mut self, c: &Config, now: i64, active: bool, p: Option<Pressure>, s: &mut Sample) {
         // R3 permanently disables TH_CAP and CHG_UNCAP. GPU protection
         // remains temperature-based in the consumer and never adds steps.
-        if active && c.batt && !s.charging && s.capacity >= 0 {
-            if s.capacity < c.low { s.battery_cut += c.low_cut; }
-            if s.capacity < c.crit { s.battery_cut += c.crit_cut; }
+        if active {
+            s.battery_cut = battery::sf_battery_step(s.capacity, i32::from(s.charging),
+                i32::from(c.batt), c.low, c.low_cut, c.crit, c.crit_cut);
         }
         if active && !c.smart && c.psi {
             s.avg10x100 = p.map_or(0, |v| v.avg);

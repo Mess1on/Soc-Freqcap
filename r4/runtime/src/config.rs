@@ -13,7 +13,7 @@ const PROFILE_IDS: [&str; 8] = ["balance","performance","powersave","fast","vide
 const LIMIT: usize = 256*1024;
 
 fn invalid(s:&str)->io::Error {io::Error::new(io::ErrorKind::InvalidData,s)}
-fn snapshot(path:&Path)->io::Result<String> {
+fn snapshot(path:&Path, strict:bool)->io::Result<String> {
     let before=stamp(path);
     let f=match open_read(path) {
         Ok(f)=>f, Err(e) if e.kind()==io::ErrorKind::NotFound && before==0=>return Ok(String::new()), Err(e)=>return Err(e),
@@ -23,8 +23,12 @@ fn snapshot(path:&Path)->io::Result<String> {
     let mut text=Vec::with_capacity(info.len() as usize);
     f.take((LIMIT+1) as u64).read_to_end(&mut text)?;
     if text.len()!=info.len() as usize || stamp(path)!=before {return Err(invalid("configuration changed during read"));}
-    text.iter_mut().filter(|c|**c==0).for_each(|c|*c=b'?');
-    Ok(String::from_utf8_lossy(&text).into_owned())
+    if !strict {
+        text.iter_mut().filter(|c| **c == 0).for_each(|c| *c = b'?');
+        return Ok(String::from_utf8_lossy(&text).into_owned());
+    }
+    if text.contains(&0) {return Err(invalid("NUL in configuration"));}
+    String::from_utf8(text).map_err(|_|invalid("invalid configuration encoding"))
 }
 fn atoi(s:&str)->i32 {
     let text=s.trim_start_matches(|c:char|c.is_ascii_whitespace());
@@ -113,6 +117,11 @@ pub struct Config {
     pub members:BTreeMap<String,usize>,
     pub stamp:u64,
 }
+pub(crate) fn kin_stamp(id: [u64; 9], balanced: bool) -> String {
+    let cat = if id[3] == 0 { id[7] } else { id[3] };
+    let defs = if balanced && id[5] != 0 { id[5] } else { id[4] };
+    format!("{:x}:{cat:x}:{defs:x}:{:x}:{:x}", id[0], id[1], id[2])
+}
 impl Config {
     pub fn parse(fields:Fields)->Self {
         let f=&fields;
@@ -138,8 +147,27 @@ impl Config {
     pub(crate) fn identity(p:&Paths)->[u64;9] {
         [p.config(),p.data.join("games.txt"),p.data.join("app_modes.conf"),p.data.join("app_categories.conf"),p.data.join("defaults/app_categories.conf"),p.data.join("defaults/app_categories_bal.conf"),p.data.join("ai_app_caps.conf"),p.module.join("app_categories.conf"),p.data.join("ai_app_caps_cap.conf")].map(|file|stamp(&file))
     }
-    pub fn load(p:&Paths)->io::Result<Self> {
-        let start=stamp(&p.config());
+    /// Format only an identity that was actually committed. In particular,
+    /// the status writer must not stat a replacement and call it loaded.
+    pub(crate) fn kin_loaded(&self, id: [u64;9]) -> Option<String> {
+        if self.stamp == 0 || self.stamp != id[0] || !self.valid_strategy() { return None; }
+        Some(kin_stamp(id, !self.smart && self.strength > 40))
+    }
+    pub(crate) fn learning_fields(&self) -> bool {
+        ["FSM_BATTERY_BIAS", "FSM_LEARN_PROGRESS", "FSM_LEARN_RATE"].iter()
+            .all(|k| self.fields.get(k).is_some())
+    }
+    pub(crate) fn overlay_stamp(&self, id: [u64;9]) -> u64 {
+        id[if self.smart {6} else {8}]
+    }
+    /// `export`, `probe` and the legacy active-mode query keep the frozen
+    /// lossy decoder. Neither their result nor a fresh stat proves a load.
+    pub(crate) fn cli_snapshot(p:&Paths)->io::Result<Self> { Self::read(p, false) }
+    pub fn load(p:&Paths)->io::Result<Self> { Self::read(p, true) }
+    fn read(p:&Paths, strict:bool)->io::Result<Self> {
+        let snapshot = |path:&Path| snapshot(path, strict);
+        let ids=Self::identity(p);
+        let start=ids[0];
         let bytes=snapshot(&p.config())?;
         let mut cfg=Self::parse(Fields::parse(&bytes));
         cfg.raw=bytes;
@@ -151,7 +179,8 @@ impl Config {
         let mut user=p.data.join("app_categories.conf");
         if !user.exists(){user=p.module.join("app_categories.conf");}
         cfg.categories(&snapshot(&defs)?,false);cfg.categories(&snapshot(&user)?,true);
-        if start!=stamp(&p.config()) {return Err(invalid("configuration changed"));}
+        let changed = if strict { ids != Self::identity(p) } else { start != stamp(&p.config()) };
+        if changed {return Err(invalid("configuration changed"));}
         Ok(cfg)
     }
     fn games(&mut self,raw:&str) {

@@ -66,6 +66,9 @@ impl Energy {
         let status = root.read(&format!("{BAT}/status"), 47).unwrap_or_default();
         let status = status.trim_end();
         s.charging = status.eq_ignore_ascii_case("charging") || status.eq_ignore_ascii_case("full");
+        s.battery_temp_deci_c = if s.charging {
+            root.num(&format!("{BAT}/temp")).unwrap_or(-1)
+        } else { -1 };
         s.capacity = root.num(&format!("{BAT}/capacity")).filter(|&v| v <= 100).map_or(-1, |v| v as i32);
         s.current_ma = root.read(&format!("{BAT}/current_now"), 63)
             .and_then(|v| v.trim().parse().ok()).and_then(|v| current(v, c.microamps)).unwrap_or(-1);

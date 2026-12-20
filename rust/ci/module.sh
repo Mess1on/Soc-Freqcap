@@ -1,24 +1,22 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 set -euo pipefail
-# Keep the GPL diagnostic as a separate executable. Never attach a probe here.
-ndkbin="$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin"
-"$ndkbin/aarch64-linux-android29-clang" -O2 -static -s -Wl,-z,max-page-size=16384 native/ktufps/{ktufps,fps_proc,fps_symbols,fps_trace,fps_bpf,fps_sample}.c -o candidate/ktufps
-node tools/fix_tls_align.js candidate/ktufps
-qemu-aarch64 candidate/ktufps --version | tee out/probe.txt
-cc -O2 native/ktufps/tests/test_ktufps.c native/ktufps/{fps_proc,fps_symbols,fps_sample}.c -o build/test-probe
-build/test-probe | tee -a out/probe.txt
+[[ ${GITHUB_ACTIONS:-} = true && ${RUNNER_OS:-} = Linux && $EUID != 0 ]]
+mkdir -p out build
+# The candidate is built outside this checkout; reference compilers never run here.
+bash r4/package/toolchain.sh
+python3 -B r4/package/cleanroom.py
 python3 src/test_module_detection.py | tee out/detection.txt
-bash src/test_install_merge.sh >out/migration.txt || { grep -F 'FAIL' out/migration.txt;exit 1; }
+bash src/test_install_merge.sh >out/migration.txt || { tail -30 out/migration.txt;exit 1; }
 tail -3 out/migration.txt
 bash src/test_watchdog.sh >out/watchdog.txt || { cat out/watchdog.txt;exit 1; }
 tail -3 out/watchdog.txt
-python3 rust/ci/bundle.py stage | tee out/stage.txt
-python3 rust/ci/installer.py | tee out/installer.txt
-sha256sum candidate/* | tee out/stage-sha256.txt
-python3 rust/ci/installer.py --r4 | tee out/r4/installer.txt
-sha256sum -c out/stage-sha256.txt | tee out/r4/unchanged-payload.txt
-# Isolated, explicitly labelled preview. Never overwrite the oracle or the lift report.
-bash r4/package/preview.sh
-sha256sum -c out/stage-sha256.txt | tee out/r4/unchanged-after-preview.txt
-
+if ! command -v rg >/dev/null; then sudo apt-get update -qq; sudo apt-get install -y -qq ripgrep; fi
+bash src/test_kin_protocol.sh | tee out/kin-protocol.txt
+bash src/test_ai_apply.sh | tee out/ai-apply.txt
+bash src/test_ai_context.sh | tee out/ai-context.txt
+node src/test_ui_parity.js | tee out/ui-parity.txt
+(cd server && python3 -B -m unittest -q) 2>&1 | tee out/backend.txt
+npm install --no-fund --no-audit --ignore-scripts --prefix "$RUNNER_TEMP/soc-web" jsdom@26.1.0
+export NODE_PATH="$RUNNER_TEMP/soc-web/node_modules"
+node src/test_cloud_ui.js | tee out/cloud-ui.txt

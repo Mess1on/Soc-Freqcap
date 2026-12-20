@@ -59,6 +59,30 @@ impl<'a> Root<'a> {
         digits.parse().ok()
     }
 
+    // Optional MSM headroom input. A non-MSM system has no such vote;
+    // a present but unreadable/ambiguous table is not evidence of safety.
+    pub fn vendor_caps(&self) -> Option<[i64; 16]> {
+        let mut limits = [0; 16];
+        for path in ["sys/module/msm_performance/parameters/cpu_max_freq",
+                     "sys/kernel/msm_performance/parameters/cpu_max_freq"] {
+            if matches!(self.0.join(path).symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+                continue;
+            }
+            let text = self.read(path, 1023)?;
+            let mut mask = 0_u32;
+            for pair in text.split_ascii_whitespace() {
+                let (cpu, vote) = pair.split_once(':')?;
+                if !cpu.bytes().chain(vote.bytes()).all(|b| b.is_ascii_digit()) { return None; }
+                let id = cpu.parse::<usize>().ok().filter(|&v| v < 16)?;
+                if mask & (1 << id) != 0 { return None; }
+                mask |= 1 << id;
+                limits[id] = i64::from(vote.parse::<u32>().ok()?);
+            }
+            return (mask != 0).then_some(limits);
+        }
+        Some(limits)
+    }
+
     pub fn adpf(&self) -> i32 {
         let read = || {
             let file = self.open("data/adb/soc_freqcap/adpf")?;

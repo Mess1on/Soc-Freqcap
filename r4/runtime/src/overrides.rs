@@ -32,6 +32,7 @@ const PROFILE_IDS: [&str; 8] = [
 pub struct Overrides {
     caps: BTreeMap<String, [i64; 3]>,
     profile_valid: bool,
+    pub(crate) verified: bool,
 }
 
 impl Overrides {
@@ -44,11 +45,18 @@ impl Overrides {
         c: &crate::config::Config,
         engine: &Engine,
     ) -> io::Result<Self> {
-        let caps = selected_caps_file(c)
-            .map(|name| read_caps(&p.data.join(name)))
-            .unwrap_or_default();
+        let rows = selected_caps_file(c).and_then(|name| {
+            let path = p.data.join(name);
+            if matches!(path.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound) {
+                Some(BTreeMap::new())
+            } else {
+                let bytes = read_stable(&path)?;
+                parse_caps(&bytes)
+            }
+        });
+        let verified = rows.is_some();
         let profile_valid = validate_profile(c, engine);
-        Ok(Self { caps, profile_valid })
+        Ok(Self { caps: rows.unwrap_or_default(), profile_valid, verified })
     }
 
     /// Return the exact package row in big/other/gpu order.  Package suffixes,
@@ -148,6 +156,7 @@ fn read_stable(path: &Path) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+#[cfg(test)]
 fn read_caps(path: &Path) -> BTreeMap<String, [i64; 3]> {
     let Some(bytes) = read_stable(path) else {
         return BTreeMap::new();
@@ -258,7 +267,7 @@ fn validate_profile(c: &Config, engine: &Engine) -> bool {
     profile_hardware_ok(c, &policies, gpu.as_ref())
 }
 
-fn profile_hardware_ok(c: &Config, policies: &[Policy], gpu: Option<&GpuSnapshot>) -> bool {
+pub(crate) fn profile_hardware_ok(c: &Config, policies: &[Policy], gpu: Option<&GpuSnapshot>) -> bool {
     // R3 profile_live is deliberately restricted to exactly one LITTLE and one
     // BIG policy.  Do not infer axes from policy numbering or from a missing
     // frequency table.

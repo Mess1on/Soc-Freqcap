@@ -21,7 +21,7 @@ internal fun MainActivity.tabSection(title: String, top: Int = 0, bottom: Int = 
 
 internal fun MainActivity.drawFeatures(){
     card {
-        row(this,"AI 调节","预览建议，确认后手动应用",icon="spark"){go("ai","AI 调节")}
+        row(this,"AI 调节","学习参数、智能策略、应用分类和性能配置",icon="spark"){go("ai","AI 调节")}
     }
     if(!ready) {
         card {

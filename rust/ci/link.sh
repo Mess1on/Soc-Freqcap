@@ -45,26 +45,6 @@ mkdir -p /data/local/tmp/sf-lookup
 cp games.txt /data/local/tmp/sf-lookup/games.txt
 cc "${flags[@]}" -DSF_TEST -Ibuild/cap '-DSF_DATADIR="/data/local/tmp/sf-lookup"' rust/ci/game_bench.c build/cap/{adapt,icon,appinfo}.c tools/props_fallback.c build/libpolicy.a "${libs[@]}" -o build/game_bench
 timeout 35 build/game_bench | tee out/game-bench.txt
-# NDK 30's static libc.a embeds another Rust std (duplicate rust_eh_personality).
-# Match the existing standalone toolchain instead of accepting duplicate symbols.
-ndk="$ANDROID_HOME/ndk/27.2.12479018"
-if [[ ! -d $ndk/toolchains ]]; then
-  manager=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | sort -V | tail -1)
-  test -x "$manager"
-  "$manager" --install 'ndk;27.2.12479018' >build/ndk-install.txt || { tail -20 build/ndk-install.txt; exit 1; }
-fi
-head -2 "$ndk/source.properties" | tee out/ndk.txt
-ndkbin="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
-cc="$ndkbin/aarch64-linux-android29-clang"
-rustup target add aarch64-linux-android
-cargo build --manifest-path "$M" --release --features daemon --target aarch64-linux-android
-mkdir candidate
-"$cc" -O2 -ffp-contract=off -static -D_GNU_SOURCE -include limits.h -fdata-sections -ffunction-sections -Wl,--gc-sections,-z,max-page-size=16384 build/cap/{socfreqd,adapt,icon,appinfo}.c rust/app/target/aarch64-linux-android/release/libpolicy.a -lz -lm -ldl -o build/socfreqd
-"$ndkbin/llvm-nm" build/socfreqd | grep -E ' [Tt] (main|sf_|rs_)' | tee out/linked-symbols.txt
-"$ndkbin/llvm-strip" build/socfreqd -o candidate/socfreqd
-node tools/fix_tls_align.js candidate/socfreqd
-export PATH="$ndkbin:$PATH"
-pwsh -File tools/check_loadable.ps1 candidate/socfreqd static | tee out/loader.txt
-sha256sum candidate/socfreqd | tee out/arm64.sha256
-if test -f rust/ci/arm.sh; then bash rust/ci/arm.sh; fi
+# No ARM build of the hybrid entry: the legacy graph ends on the host.
+bash r4/package/toolchain.sh
 bash r4/oracle/isolated.sh

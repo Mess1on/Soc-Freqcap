@@ -13,18 +13,44 @@ mod model;
 mod read;
 mod smart;
 
+pub use model::kin_curves;
 use config::Config;
 use read::{Pressure, Root};
 use std::path::{Path, PathBuf};
+
+/// One snapshot from the actual policy model, not a second config reader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Tuning {
+    pub bounds: bool,
+    pub learn: bool,
+    pub bias: i32,
+    pub progress: i32,
+    pub rate: i32,
+    pub weight: i32,
+    pub confidence: i32,
+    pub generation: u32,
+    pub note: &'static str,
+    pub low_battery: bool,
+    pub hot: bool,
+}
 
 /// Invalid observations use -1 except missing junction temperature (0).
 /// Percentages are suggestions, not authorization to change hardware state.
 /// On handback ignore the entire projection, including the zero sentinels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Sample {
+    /// Oldest source time in CLOCK_BOOTTIME milliseconds. None is not fresh.
+    pub measured_ms: Option<i64>,
+    pub tuning: Option<Tuning>,
+    /// The actual model's (policy, min kHz, max kHz) in LITTLE, BIG order.
+    pub domains: Option<[(u32, i64, i64); 2]>,
+    /// Per-core vendor ceilings. Zero means no vote, None means unverified.
+    pub vendor: Option<[i64; 16]>,
     pub temperature_milli: i32,
     pub capacity: i32,
     pub charging: bool,
+    /// Charging battery temperature in tenths of a degree Celsius, or -1.
+    pub battery_temp_deci_c: i64,
     pub thermal_steps: i32,
     pub battery_cut: i32,
     /// Nonpositive CPU delta; apply once to global, not explicit app, caps.
@@ -70,7 +96,9 @@ pub struct Sample {
 impl Default for Sample {
     fn default() -> Self {
         Self {
-            temperature_milli: 0, capacity: -1, charging: false, thermal_steps: 0,
+            measured_ms: None, tuning: None, domains: None, vendor: None,
+            temperature_milli: 0, capacity: -1, charging: false, battery_temp_deci_c: -1,
+            thermal_steps: 0,
             battery_cut: 0, delta: 0, raw_delta: 0, smart_cpu: [0; 4], smart_gpu: 0,
             smart_max_khz: [0; 16],
             fsm: 0, psi_steps: 0, stall: -1, psi_base: 0, psi_frozen: 0, avg10x100: 0,
@@ -83,6 +111,10 @@ impl Default for Sample {
 }
 
 impl Sample {
+    fn charging_hot(&self) -> bool {
+        self.charging && self.battery_temp_deci_c >= 415
+    }
+
     /// R3 eff_pct for one CPU target. Explicit app caps opt out of battery
     /// steps. The caller must still intersect the result with all hard caps.
     pub fn eff_pct(&self, base: i32, explicit: bool) -> i32 {
@@ -99,6 +131,7 @@ pub struct Monitor {
     last: i64,
     off: bool,
     last_c: i32,
+    thermal_ms: Option<i64>,
     thermal: adapt::Thermal,
     adapt: adapt::Adapt,
     energy: energy::Energy,
@@ -131,8 +164,13 @@ impl Monitor {
         let active = daily && !screen_off;
         let changed = self.config.as_ref() != Some(&c);
         let edge = self.config.as_ref().is_some_and(|prev| prev.smart != c.smart);
-        let live = changed || (active && (c.smart || c.th_protect > 0 || self.last_c >= c.th_high - 8));
+        if changed && self.config.as_ref().is_some_and(|old| !old.same_environment(&c)) {
+            self.smart.model.adopt();
+        }
+        let live = changed || (active && (fg_changed || self.off || c.smart || c.th_protect > 0 || self.last_c >= c.th_high - 8
+            || self.thermal_ms.is_none_or(|at| now_ms - at >= 5000)));
         s.temperature_milli = self.thermal.hottest(&fs, now, live);
+        if live { self.thermal_ms = Some(now_ms); }
         self.last_c = s.temperature_milli / 1000;
         let pressure = if active {
             s.skin_c = self.thermal.skin(&fs, now);
@@ -147,7 +185,14 @@ impl Monitor {
             now_ms, screen_off, daily, fg_changed, classified, changed,
             waking: self.off && !screen_off,
         };
+        self.smart.model.battery(&c, &s);
         if c.smart { self.smart.step(&fs, &c, input, &mut s); }
+        if active {
+            s.vendor = fs.vendor_caps();
+            if c.smart { s.domains = self.smart.domains(); }
+            s.measured_ms = if c.smart { self.smart.last_measurement() } else { self.thermal_ms };
+        }
+        if c.tuning_valid { s.tuning = Some(self.smart.model.snapshot(&c, &s)); }
         self.last = now_ms;
         self.off = screen_off;
         self.config = Some(c);

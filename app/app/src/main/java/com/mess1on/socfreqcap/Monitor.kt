@@ -112,6 +112,5 @@ internal fun MainActivity.drawMonitor(){
     section("游戏与帧率")
     card {
         row(this,"FAS",value=if(capOnly) (if(s["fas_mode"]=="1") "仅观察" else "已关闭") else if(s.inFas())"调频中" else if(s["fas_pending"]=="1")"待恢复" else "未确认接管",icon="game"){go("fas",if(capOnly)"FAS 帧率观察" else "FAS 帧感调频")}
-        row(this,"帧提交采样",icon="pulse"){go("fps","帧提交采样")}
     }
 }

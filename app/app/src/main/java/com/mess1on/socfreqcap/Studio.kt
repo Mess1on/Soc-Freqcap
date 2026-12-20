@@ -1,20 +1,18 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 package com.mess1on.socfreqcap
 
-import android.os.SystemClock
 import java.util.WeakHashMap
 
-// Only UI data, never a View, callback or Activity. Nothing from a sample is persisted.
+// Page-scoped. No Activity or sampled telemetry is persisted.
 internal class StudioState(val root: String?, val linked: Boolean, val strategy: String?, val cpuMode: CpuMode = CpuMode.LEGACY) {
     val gpuOnly get() = cpuMode != CpuMode.LEGACY
     val kin = KinSession()
-    var aiEntry: Any? = null
-    var fpsEntry: Any? = null
+    var aiEntry: Screen? = null
+    var scope = if (strategy == "cap") TuneScope.PROFILE else TuneScope.LEARN
+    var extra = false
     var pkg = ""
-    var fpsPkg = ""
     var filter = ""
     var shown = 24
-    var frame: StudioFrame? = null
     var current: StudioBase? = null
     var request: StudioRequest? = null
     var pending = false
@@ -22,18 +20,27 @@ internal class StudioState(val root: String?, val linked: Boolean, val strategy:
     var cloudDraft: StudioDraft? = null
     var message = ""
     var preset = 0
-    var custom = ""
     var goal = ""
+    var readAt = 0L
     val answers = IntArray(5)
     fun discard() {
         request = null; pending = false; draft = null; cloudDraft = null; message = ""
     }
-    fun target(value: String) {
-        if (pkg == value) return
-        discard(); current = null; pkg = value; answers.fill(0)
-        preset = 0; custom = ""; goal = ""
+    val hasRequest get() = request != null || pending || kin.request != null || kin.pending
+    fun selectScope(next: TuneScope) {
+        extra = false; scope = next; pkg = ""; current = null; discard(); answers.fill(0)
+        kin.clear(); kin.hardware = null; kin.hardwareMessage = ""; kin.target = when (next) {
+            TuneScope.STATE -> kinTarget("state:deep_idle")
+            TuneScope.CATEGORY -> kinTarget("category:video")
+            else -> null
+        }
     }
-    fun freshFrame(): StudioFrame? = frame?.takeIf { it.pkg == pkg && SystemClock.elapsedRealtime() - it.at in 0L until 300000L }
+    fun target(value: String) {
+        discard(); current = null; pkg = value; answers.fill(0); kin.clear()
+        kin.target = null; kin.hardware = null; kin.hardwareMessage = ""
+        extra = value.isNotEmpty() || strategy == "cap"
+        if (!extra) scope = TuneScope.LEARN
+    }
 }
 private val studios = WeakHashMap<MainActivity, StudioState>()
 internal val MainActivity.studio: StudioState get() {
@@ -46,36 +53,74 @@ internal val MainActivity.studioReady get() = ready && !demo && !busy
 internal fun MainActivity.studioName(pkg: String) = installed.firstOrNull { it.first == pkg }?.second
     ?.filterNot { it.isISOControl() || it.category == CharCategory.FORMAT }?.take(64)?.ifBlank { null } ?: pkg
 
+internal fun MainActivity.readScope(s: StudioState) {
+    if (!started || !studioReady || studio !== s || s.hasRequest || profileInFlight() || !status.kinEnabled(s.strategy)) return
+    when {
+        s.extra -> studioRead(s)
+        s.scope == TuneScope.PROFILE -> readSelectedProfile()
+        !pSmart || !status.learningMatches(conf) -> return
+        s.scope == TuneScope.LEARN -> studioRead(s)
+        else -> s.kin.target?.takeUnless { kinBlocked(it) }?.let { kinReadTarget(s.kin, it) }
+    }
+}
+
+internal fun MainActivity.refreshStudio(s: StudioState) {
+    if (studio !== s || !studioReady || s.hasRequest || profileInFlight()) return
+    s.discard(); s.current=null; s.kin.clear(); s.kin.hardware=null; invalidateProfile()
+    var newConfig: Fields = emptyMap()
+    fetch("读取本机配置", {
+        newConfig = fields(api("conf_get"))
+        check(newConfig["STRATEGY"] in listOf("cap","smart")) { "配置不完整" }
+        api("status")
+    }) { text ->
+        val frame=fields(text)
+        check(frame["alive"] in listOf("0","1")) { "守护未返回状态" }
+        if (studio !== s) return@fetch
+        if (newConfig != conf) undo=null
+        conf=newConfig; status=frame; render(false)
+        if (studio === s) readScope(s)
+    }
+}
+
 internal fun MainActivity.drawStudio() {
-    val s = studio
-    // Treat arguments as entry defaults. Returning from the picker must not undo a selection.
+    val s=studio
     when (route) {
-        "ai" -> {
+        "ai", "ai_kin" -> {
             if (s.aiEntry !== history.last()) {
-                s.aiEntry = history.last()
-                if (studioTarget(args)) s.target(args)
+                s.aiEntry=history.last()
+                invalidateProfile()
+                if (route=="ai_kin") {
+                    val t=kinTarget(args)
+                    s.selectScope(if(t?.kind=="category") TuneScope.CATEGORY else TuneScope.STATE)
+                    if(t!=null)s.kin.select(t)
+                } else if (studioTarget(args)) s.target(args)
+                else s.selectScope(if(pSmart) TuneScope.LEARN else TuneScope.PROFILE)
+                // Only a local read. Never send a tuning request on page entry.
+                val entry=s.aiEntry
+                main.post { if (started && studio===s && history.lastOrNull()===entry && studioReady) refreshStudio(s) }
             }
-            studioHome(s)
-        }
-        "fps" -> {
-            if (s.fpsEntry !== history.last()) {
-                s.fpsEntry = history.last()
-                if (studioTarget(args)) s.fpsPkg = args
+            kinCurrent(s)
+            when {
+                s.extra -> studioHome(s)
+                s.scope==TuneScope.LEARN -> studioHome(s)
+                s.scope==TuneScope.PROFILE -> profilePage()
+                else -> kinHome(s.kin)
             }
-            studioFrames(s)
+            if(!s.hasRequest && !profileInFlight()) card {
+                row(this, "调节单个应用", "只读取你选择的应用，不发送应用列表", icon="app", enabled=studioReady) {
+                    s.filter="";s.shown=24;go("ai_pick","选择应用")
+                }
+                if (s.strategy == "cap" && !s.extra) row(this,"固定模式 · 整机调节","不更改调度模式",icon="gpu",enabled=studioReady){
+                    invalidateProfile(); s.target(""); render(false); readScope(s)
+                }
+                row(this,"AI 调节额度", "免登录 · 北京时间零点重置",guestUsage.text(),"chart",enabled=!busy){go("quota","AI 调节额度")}
+            }
         }
         "quota" -> drawGuestQuota()
-        "ai_kin" -> {
-            if (s.kin.entry !== history.last()) {
-                s.kin.entry = history.last()
-                kinTarget(args)?.let { s.kin.select(it) }
-            }
-            kinHome(s.kin)
-        }
         "ai_profiles" -> profilePage()
         "ai_kin_review" -> kinReview(s.kin)
         "ai_kin_preview" -> kinPreview(s.kin)
-        "ai_pick" -> studioPicker(s, args == "fps")
+        "ai_pick" -> studioPicker(s)
         "ai_prompts" -> studioPrompts(s)
         "ai_survey" -> studioSurvey(s)
         "ai_review" -> studioReview(s)
@@ -85,57 +130,43 @@ internal fun MainActivity.drawStudio() {
 }
 
 private fun MainActivity.studioHome(s: StudioState) {
-    val base = s.current
-    val app = s.pkg.isNotEmpty()
-    val mode = base?.title ?: when (conf["STRATEGY"]) { "smart" -> "智能调度"; "cap" -> "固定限频"; else -> "未确认模式" }
-    if (downOnlyCpu) note("AI 仅调节 GPU。CPU Max 请在全局上限按簇设置；游戏和满血应用交还系统。")
-    else if (restrictedCpu) note("仅调节 GPU。旧 CPU 与学习参数保留但不用于限频；游戏和满血应用交还系统。")
-    if (!app) card {
-        row(this, "智能目标", if (restrictedCpu) "智能模式按负载状态或分类调节 GPU" else if (pSmart) "按负载状态或应用分类调节 CPU / GPU" else "状态与分类需智能模式，固定上限请用下方整机调节",
-            icon = "layers", enabled = !busy) { go("ai_kin", "智能目标") }
-        row(this, "性能画像", "八组独立预设 · 真实频点与 AI 方向建议", icon="sliders", enabled=!busy) { go("ai_profiles", "性能画像") }
+    val app=s.pkg.isNotBlank()
+    if (!s.extra && !pSmart) {
+        note("学习参数仅在智能调度下生效。不会自动切档。")
+        button("查看调度模式", !busy, true) { go("policy","调度模式") };return
     }
-    section("调节范围", mode)
-    card {
-        row(this, if (app) studioName(s.pkg) else "整台设备", if (app) s.pkg else "也可只调节一个应用", icon = if (app) "app" else "cpu", enabled = !busy) {
-            s.filter = ""; s.shown = 24; go("ai_pick", "调节范围", "ai")
-        }
-        if (!restrictedCpu || app || !pSmart) row(this, if (base == null) "读取当前配置" else "重新读取配置", "只在本机核对守护和可调参数", icon = "refresh", enabled = studioReady, tint = accent) { studioRead(s) }
-    }
-    if (restrictedCpu && !app && pSmart) {
-        note("整机调节请使用上方智能目标或性能画像；也可选择单个应用。")
-        card {
-            row(this, frequencyTitle, icon=if(downOnlyCpu)"cpu" else "gpu") { go("cfg_freq", frequencyTitle) }
-            row(this, "AI 调节额度", value=guestUsage.text(), icon="chart") { go("quota", "AI 调节额度") }
-            row(this, "帧提交采样", icon="pulse") { go("fps", "帧提交采样") }
-        }
+    if(!status.kinEnabled(s.strategy) || (!s.extra && !status.learningMatches(conf))) {
+        if (s.message.isNotBlank()) note(s.message)
+        note("当前只读。请确认配套模块正在亮屏常态，未处于温电保护或交权中。智能档还需启用学习，并等候守护加载已保存的参数。")
         return
     }
     if (s.message.isNotBlank()) note(s.message)
-    if (s.draft != null) button("查看参数预览", !busy) { go("ai_preview", "参数预览") }
-    if (s.request != null) button(if (s.pending) "检查并重试同一请求" else "查看待发送的数据", !busy) { go("ai_review", "发送前核对") }
-    if (base != null) {
-        section("当前参数", "本机快照")
-        card {
-            for ((k, limit) in base.allowed) {
-                val n = base.before.getValue(k)
-                val sub = if (k == HISTORY_KEY && n == -1 && base.weight != null) "当前 ${base.weight} / 1000" else ""
-                row(this, limit.title, sub, base.display(k, n))
-            }
-            row(this, "硬件与配置明细", icon = "info") { showText("本机配置", base.context.toString(2)) }
-        }
-    } else if (ready && !active) note("请先确认限频守护正在运行，并保持亮屏。")
-    if (!app && conf["STRATEGY"] == "smart") card {
-        row(this, "问答调优", "仅在本机计算，可与云端建议合并", icon = "sliders", enabled = !busy && !s.pending) { go("ai_survey", "问答调优") }
+    val base=s.current
+    if (app) section("单应用调节",studioName(s.pkg))
+    if (s.draft!=null) button("查看调节预览",!busy) {go("ai_preview","调节预览")}
+    if (s.request!=null) {
+        button(if(s.pending) "按原请求重试" else "查看待发送数据",!busy){go("ai_review","发送前核对")}
+        return
     }
-    section("云端建议")
+    if (base==null || s.extra) card {
+        row(this,if(base==null)"读取调节基线" else "刷新调节基线",if(app) s.pkg else "本机读取，不会提交参数",icon="refresh",enabled=studioReady) {studioRead(s)}
+    }
+    if (base!=null && s.extra) card {
+        for ((key,limit) in base.allowed) row(this,limit.title,value=base.display(key,base.before.getValue(key)))
+    }
+    goalCard(s)
+    button("AI 调节",studioReady && base!=null && guestUsage.canSend(false)){studioSample(s)}
+    if(!guestUsage.canSend(false))note("今日建议额度已用完。本地预览不受影响。")
+    else note("先采集本机负载，核对后再发送。建议需预览并确认才会写入。")
+    if (!s.extra && pSmart) {
+        section("问答调优", "仅在本机")
+        button(if(s.answers.any{it!=0}) "继续问答" else "开始问答",studioReady && base!=null,true){go("ai_survey","问答调优")}
+        note("可单独预览，也可以合并已有 AI 建议。你明确选择的答案优先。")
+    }
+}
+
+internal fun MainActivity.goalCard(s:StudioState) {
     card {
-        row(this, "调节目标", s.prompt(), icon = "spark", enabled = !busy && !s.pending) { go("ai_prompts", "调节目标") }
-        row(this, "AI 调节额度", "免登录 · 北京时间零点重置", guestUsage.text(), "chart", enabled = !busy) { go("quota", "AI 调节额度") }
-        row(this, "帧提交采样", "可选 · 与屏幕显示帧率不同", icon = "pulse", enabled = !busy) { go("fps", "帧提交采样", s.pkg) }
+        row(this, "调节目标", s.prompt(), if(s.goal.isBlank()) intentNames[s.preset] else "自定义", "spark", enabled=!busy && !s.pending && !s.kin.pending) { go("ai_prompts","调节目标") }
     }
-    if(!guestUsage.canSend(s.pending))note("今日 3 次免登录建议已用完。明天可继续使用，本机问答不消耗额度。")
-    else note("无需登录。先采样，再核对发送内容。云端只给建议，确认后才写入。")
-    button(if (app) "采样目标应用" else "采样整机负载", studioReady && base != null && !s.pending && guestUsage.canSend(false)) { studioSample(s) }
-    if (base == null) note("请先读取当前配置。")
 }

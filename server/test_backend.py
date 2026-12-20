@@ -391,6 +391,12 @@ class ServiceTest(unittest.TestCase):
             with self.subTest(keys=list(bad)):
                 self.reject_strategy(bad)
 
+    def test_removed_frame_probe_rejected_before_quota(self):
+        for reply in (self.tune('legacy', frameSubmitHz=90),
+                      self.contextual_tune(self.app_context(), {'cpuLoadPct': 30, 'frameSubmitHz': 60})):
+            self.assertEqual(reply[0], 400)
+        self.assertEqual(len(self.model.calls), 0)
+
     def test_v3_telemetry_only_allows_device_load_heat_and_battery(self):
         request = self.strategy_request()
         for sample in ({'current': {}}, {'current': {'FSM_ALPHA': 450}}, {'appCpuPct': 20}, {'frameSubmitHz': 90},

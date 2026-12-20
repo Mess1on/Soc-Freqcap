@@ -5,12 +5,12 @@ use sf_foreground::Observer;
 use sf_sensors::Monitor;
 use std::io;
 
-fn elapsed_ms()->i64 {
+pub(crate) fn elapsed_ms()->i64 {
     let mut v=libc::timespec{tv_sec:0,tv_nsec:0};
     // SAFETY: v is a writable timespec. BOOTTIME includes suspend like /proc/uptime.
     if unsafe{libc::clock_gettime(libc::CLOCK_BOOTTIME,&mut v)}==0 {
         v.tv_sec.saturating_mul(1000)+v.tv_nsec/1_000_000
-    } else {mono_ms()}
+    } else {0}
 }
 fn boot_window(p:&Paths,cfg:&Config,now:i64)->bool {
     if cfg.boot==0{return false;}
@@ -21,20 +21,19 @@ fn boot_window(p:&Paths,cfg:&Config,now:i64)->bool {
 }
 
 #[derive(Default)]
-struct Sampler {
+pub(crate) struct Sampler {
     foreground:Observer,
     scan:sf_foreground::Scan,
-    sensors:Monitor,
+    pub(crate) sensors:Monitor,
     previous:(Option<String>,Option<bool>),
     snapshot:Option<[u64;9]>,
     overrides:crate::overrides::Overrides,
 }
 impl Sampler {
-    fn observe(&mut self,p:&Paths,d:&mut Daemon)->io::Result<i32> {
+    pub(crate) fn observe(&mut self,p:&Paths,d:&mut Daemon)->io::Result<i32> {
         let now=mono_ms();
         let held=d.current_scene()==Scene::Game;
-        let identity=Config::identity(p);
-        let Some((c,device))=d.prepare(p) else {
+        let Some((c,device,identity))=d.prepare(p) else {
             self.snapshot=None;
             d.sampled(p,&Input{now,..Input::default()},false)?;
             return Ok(500);
@@ -85,8 +84,7 @@ impl Sampler {
             battery_cut:sample.battery_cut,smart_gpu:sample.smart_gpu,smart_cpu:sample.smart_cpu,
             dynamic_delta:sample.delta,exact_khz:sample.smart_max_khz};
         let mut input=Input{now:mono_ms(),screen:focus.screen_on,package:focus.package,confirmed,
-            source:focus.source,boot,camera:scan,frame,fsm:sample.fsm,battery:sample.capacity,
-            charging:sample.charging,psi_steps:sample.psi_steps};
+            source:focus.source,boot,camera:scan,frame,sample,overlay_valid:self.overrides.verified};
         if self.foreground.changed(&p.root){input.confirmed=false;input.screen=None;}
         d.sampled(p,&input,Config::identity(p)==identity)?;
         Ok(if off {1600} else if game {410} else {350})

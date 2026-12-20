@@ -6,9 +6,10 @@ use std::collections::BTreeMap;
 const STATES: [&str; 6] = ["DEEP", "LIGHT", "MOD", "HEAVY", "SUSTAIN", "GAME"];
 const TIERS: [&str; 4] = ["BIG", "MID2", "MID", "LITTLE"];
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Config {
     pub smart: bool,
+    pub tuning_valid: bool,
     pub interval: i64,
     pub cpu: [i32; 4],
     pub gpu: i32,
@@ -60,17 +61,57 @@ fn number(s: &str) -> i32 {
     s[..sign + n].parse().unwrap_or(0)
 }
 
+// Tolerant defaults are useful for the legacy controller, but must never
+// count as proof that a malformed or duplicate Kin preference was loaded.
+fn tuning_value(key: &str, value: &str) -> Option<bool> {
+    let (lo, hi) = match key {
+        "STRATEGY" => return Some(matches!(value, "cap" | "smart")),
+        "FSM_BOUNDS" | "FSM_LEARN" | "APP_PROFILE" => return Some(matches!(value, "0" | "1")),
+        "FSM_LEARN_PROGRESS" => (-1, 1000),
+        "FSM_BATTERY_BIAS" | "FSM_LEARN_RATE" => (0, 1000),
+        "CPU_PCT_LITTLE" | "CPU_PCT_BIG" | "GPU_PCT" => (1, 100),
+        _ => {
+            let cpu = key.strip_prefix("FSM_CPU_").and_then(|s| s.rsplit_once('_'))
+                .is_some_and(|(s, g)| STATES.contains(&s) && matches!(g, "BIG" | "OTHER"));
+            if !cpu && !key.strip_prefix("FSM_GPU_").is_some_and(|s| STATES.contains(&s)) {
+                return None;
+            }
+            if value.is_empty() || value == "0" { return Some(true); }
+            (if cpu { 10 } else { 1 }, 100)
+        }
+    };
+    let text = value.split('#').next().unwrap_or_default().trim();
+    Some(text.parse::<i32>().is_ok_and(|n| (lo..=hi).contains(&n) && text == n.to_string()))
+}
+
 impl Config {
+    /// Kin preferences only change the evidence weight and future learning
+    /// speed. They do not create evidence or a new observation environment.
+    pub fn same_environment(&self, next: &Self) -> bool {
+        let mut old = self.clone();
+        old.bias = next.bias;
+        old.progress = next.progress;
+        old.rate = next.rate;
+        old.tuning_valid = next.tuning_valid;
+        old.smart = next.smart;
+        old == *next
+    }
+
     pub fn parse(raw: &str) -> Option<Self> {
         if raw.len() > 256 * 1024 || raw.contains('\0') {
             return None;
         }
         let mut map = BTreeMap::new();
+        let mut tuning_valid = true;
+        let mut controls = std::collections::BTreeSet::new();
         for line in raw.split('\n') {
             let line = line.trim_start_matches(|c: char| c.is_ascii_whitespace());
             let Some((key, value)) = line.split_once('=') else { continue };
             if key.starts_with('#') || key.len() > 40 {
                 continue;
+            }
+            if let Some(valid) = tuning_value(key.trim_end(), value) {
+                tuning_valid &= valid && key == key.trim_end() && line.len() < 512 && controls.insert(key);
             }
             if key == "STRATEGY" && map.contains_key(key) {
                 map.insert(key, None); // authoritative: duplicates select fixed caps
@@ -97,6 +138,7 @@ impl Config {
         let temp_in = n("FSM_TEMP_IN", 40, 100, 54);
         let temp_out = n("FSM_TEMP_OUT", 35, 99, 48);
         Some(Self {
+            tuning_valid,
             smart: get("STRATEGY").is_some_and(|s| s.eq_ignore_ascii_case("smart")),
             interval: i64::from(n("INTERVAL", 2, 60, 5)),
             cpu: std::array::from_fn(|i| n(&format!("CPU_PCT_{}", TIERS[i]), 1, 100, [62, 67, 70, 80][i])),

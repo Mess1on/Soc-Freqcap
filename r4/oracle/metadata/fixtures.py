@@ -60,4 +60,17 @@ with (out/'metadata-inputs.jsonl').open('w') as u, (out/'inputs.jsonl').open('a'
                     print(json.dumps({'fn':'appinfo_'+verb,'args':[str(apk),init]}),file=u)
             if i in (0,4,5,8,12,16,20,24,28,32,36,37,38):
                 print(json.dumps({'name':f'meta-{verb}-{i:02d}','args':[verb,str(apk)]}),file=cmds)
-print('Metadata: 36 valid synthetic APKs, 3 negative paths; 858 caller-owned buffers')
+    # Match binary output as well as exit codes. Use a new APK, outside
+    # the frozen 858 buffer cases; declared icons bypass heuristic scoring.
+    path=root/'icon-batch.apk'
+    with zipfile.ZipFile(path,'x') as z:
+        put(z,'AndroidManifest.xml',axml('Sample','res/mipmap-xxhdpi/ic_launcher.png',True,False),8)
+        put(z,'res/mipmap-xxhdpi/ic_launcher.png',png(144,144,bytes(3000)),8)
+    for name,args,data in [
+        ('asset-icon-declared',['icon',str(path),'res/mipmap-xxhdpi/ic_launcher.png'],''),
+        ('asset-icon-detect',['icon',str(path)],''),
+        ('asset-icon-open-error',['icon',str(files[-3])],''),
+        ('asset-labels',['labels'],f'org.sample.one\t{path}\norg.sample.two\t{files[0]}\ninvalid\n'),
+        ('asset-score',['score'],'123\tres/mipmap-xxhdpi/ic_launcher.png\r\n'+('x'*300)+'\n8\tres/drawable/logo.png\n')]:
+        print(json.dumps(dict(name=name,args=args,stdin=data)),file=cmds)
+print('Metadata: 36 valid synthetic APKs, 3 negative paths; 858 caller-owned buffers; 5 CLI cases')
