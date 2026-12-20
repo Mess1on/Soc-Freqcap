@@ -3,12 +3,15 @@
 import hashlib, json, re, subprocess
 from pathlib import Path as P
 
-out=P('out/r4')
+import sys
+assert sys.argv[1:] in ([], ['--preview'])
+preview = sys.argv[1:] == ['--preview']
+out=P('out/r4/flash' if preview else 'out/r4')
 root=P('r4').resolve()
 # Only the production graph; the C reference, glue and test-only models
 # live outside this graph. A new local dependency needs an explicit audit.
 units={'runtime','device','core-crate','foreground','sensors','fas','resources','events','diagnostics'}
-workspace=json.loads(subprocess.check_output(['cargo','metadata','--format-version','1','--locked','--manifest-path','r4/runtime/Cargo.toml','--filter-platform','aarch64-linux-android']))
+workspace=json.loads(subprocess.check_output(['cargo','metadata','--format-version','1','--locked','--manifest-path','r4/runtime/Cargo.toml','--filter-platform','aarch64-linux-android']+(['--features','preview'] if preview else [])))
 local={};external={}
 for pkg in workspace['packages']:
     if pkg['source'] is not None:
@@ -22,9 +25,9 @@ for pkg in workspace['packages']:
     local[path.name]=pkg['name']
 assert set(local)==units and workspace['resolve']['root'] is not None
 
-link=P('build/r4-link.map').read_text()
+link=P('build/preview.map' if preview else 'build/r4-link.map').read_text()
 assert len(link)>1024 and 'socfreqd' in link and '.text' in link
-symbols=P('build/r4-symbols.txt').read_text().splitlines()
+symbols=P('build/preview-symbols.txt' if preview else 'build/r4-symbols.txt').read_text().splitlines()
 assert symbols and any(s.endswith(' T main') for s in symbols)
 forbidden=re.compile(r'^(?:sf_(?:boot|begin|cli|daily|finish|sample|game|screen|stamp|stopping|failed|grace|reloaded|load_overrides|version_text|status_path)|rs_\w+|adapt_\w+|appinfo_\w+|icon_from_apk|icon_score_stdin|thermal_type_ok|batt_cut_pct)$')
 conflicts=[s for s in symbols if s.split() and forbidden.fullmatch(s.split()[-1])]

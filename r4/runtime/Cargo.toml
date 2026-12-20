@@ -15,6 +15,10 @@ sf-foreground = { path = "../foreground" }
 sf-fas = { path = "../fas" }
 policy_core = { package = "socfreqd-r4-policy-core", path = "../core-crate" }
 
+[features]
+# The default build retains the frozen R3 version string for exact replay.
+preview = []
+
 [profile.release]
 panic = "abort"
 lto = true

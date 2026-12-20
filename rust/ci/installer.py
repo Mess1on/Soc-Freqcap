@@ -7,7 +7,8 @@ import sys, json
 
 # The R4 variant lives only in a disposable installation, never in the
 # release payload. Test the exact ELF passed to the independent loader gate.
-assert sys.argv[1:] in ([], ['--r4'])
+assert sys.argv[1:] in ([], ['--r4'], ['--preview'])
+preview = sys.argv[1:] == ['--preview']
 r4 = bool(sys.argv[1:])
 assert os.environ.get('GITHUB_ACTIONS') == 'true' and os.geteuid() != 0
 lab = Path('out/r4')
@@ -17,7 +18,9 @@ def verified(path, want):
     elf(b)
     return b
 if r4:
-    tested = verified(lab/'socfreqd-preview', (lab/'preview.sha256').read_text().split()[0])
+    if preview:
+        lab=lab/'flash'
+    tested = verified(lab/('socfreqd' if preview else 'socfreqd-preview'), (lab/'preview.sha256').read_text().split()[0])
     assert b'sched_high_perf_cluster_freq_cap' not in tested
     assert all(key in tested for key in (b'cpu_downonly=1',b'min_control=system',b'cpu_frequency_limits',b'cap_events=',b'soc-walt.saved'))
     assert tested != Path('candidate/socfreqd').read_bytes()
@@ -44,10 +47,15 @@ with tempfile.TemporaryDirectory() as tmp:
     apk=b'PK\x03\x04simulation-only'
     def prepare():
         if mod.exists():shutil.rmtree(mod)
-        with zipfile.ZipFile('candidate/payload.bin') as z:z.extractall(mod)
+        with zipfile.ZipFile('candidate/r4-preview.bin' if preview else 'candidate/payload.bin') as z:z.extractall(mod)
         # Only the disposable copy is rewritten. No device or production path is run.
-        assert (mod/'socfreqd').read_bytes() == Path('candidate/socfreqd').read_bytes()
-        if r4: (mod/'socfreqd').write_bytes(tested)
+        if preview:
+            assert (mod/'socfreqd').read_bytes()==tested
+            assert 'versionCode=2601220' in (mod/'module.prop').read_text().splitlines()
+            assert 'socfreqd 2.6 R4 Preview' in (mod/'customize.sh').read_text()
+        else:
+            assert (mod/'socfreqd').read_bytes() == Path('candidate/socfreqd').read_bytes()
+            if r4: (mod/'socfreqd').write_bytes(tested)
         (mod/'socfreqd').rename(mod/'arm.elf');(mod/'arm.elf').chmod(0o755)
         assert (mod/'arm.elf').read_bytes() == tested
         (mod/'socfreqd').write_text('#!/bin/sh\n[ "$1" = version ] || exit 80\nexec qemu-aarch64 "${0%/*}/arm.elf" version\n')
