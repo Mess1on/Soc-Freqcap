@@ -8,6 +8,7 @@ struct sf_down_state {
   unsigned mask, errors;
   const char *why;
   dev_t dev;ino_t ino;
+  struct sf_fqm_vote fqm;
 };
 static struct sf_down_state sf_down[MAX_POLICY];
 static unsigned long long sf_cpu_writes, sf_wakes, sf_checks, sf_seen_base, sf_lost_base;
@@ -52,19 +53,24 @@ static void sf_enforce(int i,long now){
   if(rc!=CAP_READY){d->stable=0;d->why=cur<want?"lower":"pending";return;}
   if(cur<=want){d->why=cur<want?"lower":"matched";d->errors=0;d->stable=0;return;}
   if(rs_down_action(cur,lo,want,p->hw_min,p->hw_max)!=1){d->why="floor";d->stable=0;return;}
-  if(now<g_cpu_reacquire_at || now<d->retry){d->why="pending";return;}
+  if(now<g_cpu_reacquire_at){d->stable=0;d->why="pending";return;}
+  if(now<d->retry){d->why="pending";return;}
   struct stat st;
   if(lstat(f,&st) || !S_ISREG(st.st_mode) || !st.st_ino || !(st.st_mode&0222)){
-    d->why="locked";d->retry=now+3000;return;
+    d->stable=0;d->why="locked";d->retry=now+3000;return;
   }
   int ours=cpu_cap_owned(p,cur);
   /* A lower platform vote can hide an independent QoS request. Do not
    * mistake a transition for the permanent restore point. */
   if(!ours && cur!=p->hw_max){
-    if(!d->stable || d->observed!=cur || now-d->stable>6500 || d->dev!=st.st_dev || d->ino!=st.st_ino){
+    struct sf_fqm_vote vote={0};
+    int busy=sf_snapshot_busy(p,cur,now,&vote);
+    if(!d->stable || d->observed!=cur || now<d->stable || now-d->stable>6500 ||
+       d->dev!=st.st_dev || d->ino!=st.st_ino || d->fqm.req!=vote.req ||
+       d->fqm.stamp!=vote.stamp || d->fqm.cluster!=vote.cluster || d->fqm.members!=vote.members){
       d->stable=now;d->observed=cur;d->dev=st.st_dev;d->ino=st.st_ino;
+      d->fqm=vote;
     }
-    int busy=cpu_snapshot_busy(p,cur,now);
     if(busy || now-d->stable<200){
       d->why="pending";
       if(now-d->stable<200)sf_recheck(d->stable+210);
