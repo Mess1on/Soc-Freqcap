@@ -46,7 +46,7 @@ internal fun MainActivity.fasPage() {
         card {
             f.flag(this, "FAS_ENABLED", "仅观察帧率", "游戏始终交还系统。采样有额外开销，关闭不影响游戏识别。")
             row(this, "当前状态", value = label, icon = "pulse")
-            row(this, "参与游戏", "单独排除，不改游戏名单", icon = "game") { go("cfg_games", "参与游戏") }
+            row(this, "参与游戏", "单独排除，不改游戏名单", icon = "game", link = true) { go("cfg_games", "参与游戏") }
         }
         f.finish(batch = if (f.on("FAS_ENABLED")) f.patch + ("FAS_OBSERVE" to "1") else f.patch)
         return
@@ -60,8 +60,8 @@ internal fun MainActivity.fasPage() {
     f.finish()
     section("参与范围")
     card {
-        row(this, "参与游戏", "单独排除，不改游戏名单", icon = "game") { go("cfg_games", "参与游戏") }
-        row(this, "高级调节", "仅观察、帧率余量与保护线", policyData.hint("cfg_fas"), "sliders") { go("cfg_fas", "高级调节") }
+        row(this, "参与游戏", "单独排除，不改游戏名单", icon = "game", link = true) { go("cfg_games", "参与游戏") }
+        row(this, "高级调节", "仅观察、帧率余量与保护线", policyData.hint("cfg_fas"), "sliders", link = true) { go("cfg_fas", "高级调节") }
     }
     note("FAS 获得调频授权时，暂停该游戏的线程分配。仅观察不会接管线程。")
 }

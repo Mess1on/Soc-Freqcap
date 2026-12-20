@@ -37,12 +37,18 @@ internal class AppIcons(context: Context, lowRam: Boolean) {
     @Volatile private var closed = false
     @Volatile private var revision = 0L
     private var scan = 0L
+    // 包名不变时，Compose 仍要在目录刷新后重新请求图标。
+    val generation: Long get() = revision
 
-    fun clear() {
+    private fun invalidateImages() {
         revision++
-        scan++
         requests.reset()
         icons.evictAll()
+    }
+
+    fun clear() {
+        scan++
+        invalidateImages()
         launchers = emptyMap()
     }
 
@@ -82,6 +88,7 @@ internal class AppIcons(context: Context, lowRam: Boolean) {
             val rows = localBookRows(list)
             handler.post {
                 if (!closed && version == scan) {
+                    invalidateImages()
                     launchers = found
                     done(rows)
                 }

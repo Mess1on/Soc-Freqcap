@@ -9,7 +9,10 @@ import android.provider.Settings
 import android.view.Gravity
 import android.view.View
 import android.widget.ImageView
-import android.widget.LinearLayout
+import androidx.compose.ui.graphics.asImageBitmap
+import com.mess1on.socfreqcap.coui.Document
+import com.mess1on.socfreqcap.coui.Entry
+import com.mess1on.socfreqcap.coui.Picture
 
 internal fun MainActivity.readLogs(){
     val tab=source
@@ -36,6 +39,7 @@ private fun MainActivity.logsPage(){
     }
     section("最近记录",if(ready)"每个来源至多 180 行" else "")
     if(logs.isBlank() || !ready)note("尚无日志。") else card {
+        if(emitCoui(Document(logs.takeLast(30000))))return@card
         val v=label(logs.takeLast(30000),12,ink).apply{
             typeface=Typeface.MONOSPACE;setTextIsSelectable(true);setLineSpacing(dp(3).toFloat(),1f);setPadding(dp(15),dp(16),dp(15),dp(16))
         };addView(v,lp())
@@ -45,7 +49,9 @@ private fun MainActivity.appearance(){
     val scheme=listOf("auto","light","dark");val labels=listOf("跟随系统","浅色","深色")
     val at=scheme.indexOf(prefs.getString("scheme","auto")).coerceAtLeast(0)
     val accents=listOf("海湾蓝","松石绿","鸢尾紫")
-    section("色彩")
+    section("界面风格")
+    stylePicker()
+    section("色彩与背景")
     card {
         row(this,"显示模式",value=labels[at],icon="sun"){
             choose("显示模式",labels,at){prefs.edit().putString("scheme",scheme[it]).apply();redress()}
@@ -54,16 +60,10 @@ private fun MainActivity.appearance(){
         row(this,"强调色",value=accents[idx],icon="spark",tint=accent){
             choose("强调色",accents,idx){prefs.edit().putInt("color",it).apply();redress()}
         }
+        row(this,"自定义背景","本机图片 · 取景与模糊",paper.state?.style?.target?.title?:"默认","photo", link = true){paper.open()}
     }
-    section("背景")
+    section("动效")
     card {
-        row(this,"自定义背景","本机图片 · 取景与模糊",paper.state?.style?.target?.title?:"默认","photo"){paper.open()}
-    }
-    section("材质与动效")
-    card {
-        toggle(this,"液态玻璃",if(isLowRam())"低内存设备已使用实色底栏" else "滚动时折射底栏下方的内容",glass,!isLowRam()){
-            prefs.edit().putBoolean("glass",it).apply();redress()
-        }
         toggle(this,"界面动效","底栏滑行、内容过渡与面板动画",prefs.getBoolean("motion",true)){
             applyMotion(it)
             render()
@@ -102,7 +102,7 @@ private fun MainActivity.manage(){
     val s=status;val paused=s["paused"]=="1";val safe=s["safemode"]=="1"
     section("运行状态",if(connected)s.summary() else "未连接")
     card {
-        row(this,"模块位置",rootDir?:"未连接",icon="cpu")
+        row(this,"模块位置",rootDir?:"未连接",icon=if(coui)"folder" else "cpu")
         row(this,"重新检测",icon="refresh"){requestConnection()}
         if(BuildConfig.SOC_PREVIEW && !demo)row(this,"断开并预览","不停止守护，不撤销 Root 授权",icon="moon",enabled=!busy){resetPreview()}
     }
@@ -120,13 +120,13 @@ private fun MainActivity.manage(){
     }
     section("配置")
     card {
-        undo?.let{(old,expected)->row(this,"撤销上次配置",old.keys.joinToString("、"),icon="clock",enabled=ready){
+        undo?.let{(old,expected)->row(this,"撤销上次配置",old.keys.joinToString("、"),icon=if(coui)"undo" else "clock",enabled=ready){
             if(!expected.all{conf[it.key]==it.value})toast("设置已经改变，无法撤销")else ask("撤销上次设置？","只恢复列出的手动参数，不恢复已被清理的 AI 覆盖。","恢复"){save(old){undo=null}}
         }}
-        row(this,"导出配置","复制手动参数，不包含名单",enabled=ready,icon="log"){
+        row(this,"导出配置","复制手动参数，不包含名单",enabled=ready,icon=if(coui)"copy" else "log"){
             fetch("读取配置",{api("conf_export")}){showText("导出配置",it)}
         }
-        row(this,"导入配置",enabled=ready,icon="layers"){
+        row(this,"导入配置",enabled=ready,icon=if(coui)"import" else "layers"){
             input("导入配置","每行一项 KEY=VALUE") {raw->
                 val lines=raw.lines().map{it.trim()}.filter{it.isNotEmpty()&&!it.startsWith('#')&&!it.startsWith("gov_locked=")}
                 val keys=lines.map{it.substringBefore('=')}
@@ -144,7 +144,7 @@ private fun MainActivity.manage(){
                 }
             }
         }
-        row(this,"恢复默认配置",icon="power",enabled=ready,tint=danger){
+        row(this,"恢复默认配置",icon=if(coui)"reset" else "power",enabled=ready,tint=danger){
             ask("恢复默认配置？","这会重置手动策略、分应用档位、分类和深睡名单，并清除 AI 覆盖等记录，不能撤销。不会自动解除暂停或安全模式。","恢复默认"){
                 mutate("恢复默认","reset_all"){policyData.drafts.clear();policyData.clearCategories()}
             }
@@ -159,7 +159,10 @@ internal fun MainActivity.drawSettings(){
         "access"->accessPage()
         "manage"->manage()
         "about"->{
+            val appName=getString(R.string.app_name)
+            val versionText="v${BuildConfig.VERSION_NAME} · ${BuildConfig.VERSION_CODE}"
             card {
+                if(emitCoui(Entry(title=appName,summary=versionText,pkg=packageName)))return@card
                 gravity=Gravity.CENTER_HORIZONTAL
                 setPadding(dp(16),dp(14),dp(16),dp(14))
                 if(pagePaper==null)background=round(mix(surface,accent,if(dark).16f else .09f),24)
@@ -167,52 +170,56 @@ internal fun MainActivity.drawSettings(){
                     setImageResource(R.mipmap.ic_launcher_round)
                     importantForAccessibility=View.IMPORTANT_FOR_ACCESSIBILITY_NO
                 },lp(dp(48),dp(48)))
-                addView(label(getString(R.string.app_name),22,ink,true).apply{
+                addView(label(appName,22,ink,true).apply{
                     gravity=Gravity.CENTER;setTypeface(Typeface.DEFAULT,Typeface.BOLD)
                 },lp().apply{topMargin=dp(4)})
-                addView(label("v${BuildConfig.VERSION_NAME} · ${BuildConfig.VERSION_CODE}",14,muted).apply{
+                addView(label(versionText,14,muted).apply{
                     gravity=Gravity.CENTER
                 },lp().apply{topMargin=dp(4)})
             }
-            tabSection("应用设置")
+            section("应用设置")
             card {
-                row(this,"设置","常规偏好与权限",icon="gear"){go("settings","设置")}
-                row(this,"主题设置","配色、壁纸与动效",icon="sun"){go("theme","主题设置")}
+                row(this,"设置","常规偏好与权限",icon="gear", link = true){go("settings","设置")}
+                row(this,"主题设置","配色、壁纸与动效",icon="sun", link = true){go("theme","主题设置")}
             }
-            tabSection("版本")
+            section("版本")
             card {
                 row(this,"系统版本",value="Android ${Build.VERSION.RELEASE}")
                 row(this,"模块信息",value=if(connected)status["ver"].orEmpty() else "未连接",enabled=connected){
                     fetch("读取模块信息",{callAbout()}){showText("模块信息",it)}
                 }
             }
-            tabSection("项目与支持")
+            section("项目与支持")
             card {
                 row(this,"项目仓库","梦笙 Mess1on & Ktwo",icon="link"){
                     runCatching{startActivity(Intent(Intent.ACTION_VIEW,Uri.parse("https://github.com/Mess1on/Soc-Freqcap")))}.onFailure{toast("未找到浏览器")}
                 }
-                row(this,"支持作者",icon="star"){go("support","支持作者")}
+                row(this,"支持作者",icon=if(coui)"heart" else "star", link = true){go("support","支持作者")}
             }
             note("控制台不包含守护。模块安装、升级、停用和卸载均由模块管理器完成。")
         }
         "support"->{
             for((name,src) in listOf("微信" to R.drawable.reward_wechat,"支付宝" to R.drawable.reward_alipay)){
-                section(name);card{addView(ImageView(this@drawSettings).apply{setImageResource(src);contentDescription="$name 收款码";scaleType=ImageView.ScaleType.FIT_CENTER},lp(-1,dp(244)).apply{topMargin=dp(12);bottomMargin=dp(12)})}
+                section(name)
+                if(coui){
+                    val bitmap=android.graphics.BitmapFactory.decodeResource(resources,src)
+                    if(bitmap!=null)emitCoui(Picture(bitmap.asImageBitmap(),"$name 收款码",244))
+                }else card{addView(ImageView(this@drawSettings).apply{setImageResource(src);contentDescription="$name 收款码";scaleType=ImageView.ScaleType.FIT_CENTER},lp(-1,dp(244)).apply{topMargin=dp(12);bottomMargin=dp(12)})}
             }
         }
         "settings"->{
             section("外观")
             card {
-                row(this,"主题设置",value=if(dark)"深色" else "浅色",icon="sun"){go("theme","主题设置")}
-                row(this,"自定义背景",if(paper.state==null)"未设置" else "已设置",icon="photo"){paper.open()}
+                row(this,"主题设置",value=if(dark)"深色" else "浅色",icon="sun", link = true){go("theme","主题设置")}
+                row(this,"自定义背景",if(paper.state==null)"未设置" else "已设置",icon="photo", link = true){paper.open()}
             }
             section("常规与权限")
             card {
-                row(this,"游戏识别",icon="shield"){go("access","游戏识别")}
-                row(this,"后台与休眠",icon="moon"){go("sleep","后台与休眠")}
-                row(this,"AI 调节额度",value=guestUsage.text(),icon="chart"){go("quota","AI 调节额度")}
-                row(this,"守护与配置","运行控制、备份和恢复",icon="sliders"){go("manage","守护管理")}
-                row(this,"运行日志",icon="log"){go("logs","运行日志")}
+                row(this,"游戏识别",icon="shield", link = true){go("access","游戏识别")}
+                row(this,"后台与休眠",icon="moon", link = true){go("sleep","后台与休眠")}
+                row(this,"AI 调节额度",value=guestUsage.text(),icon="chart", link = true){go("quota","AI 调节额度")}
+                row(this,"守护与配置","运行控制、备份和恢复",icon=if(coui)"power" else "sliders", link = true){go("manage","守护管理")}
+                row(this,"运行日志",icon="log", link = true){go("logs","运行日志")}
             }
         }
     }

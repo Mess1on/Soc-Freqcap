@@ -13,4 +13,4 @@ dependencyResolutionManagement {
     }
 }
 rootProject.name = 'SocFreqcapApp'
-include ':app'
+include ':app', ':couiui'

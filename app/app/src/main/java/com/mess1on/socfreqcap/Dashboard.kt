@@ -41,7 +41,7 @@ private class Tide(private val ui:MainActivity):View(ui){
         waves.forEachIndexed{i,path->pen.strokeWidth=if(i==11)ui.dp(1).toFloat() else max(1f,resources.displayMetrics.density*.42f);pen.alpha=if(i==11)255 else (80+80*sin(i*.16).pow(2.0)).toInt();c.drawPath(path,pen)}
     }
 }
-private class Trace(val ui:MainActivity):View(ui){
+internal class Trace(val ui:MainActivity):View(ui){
     private val values=FloatArray(40)
     private var n=0
     fun update(valuesIn:Collection<Float>,peak:Float){
@@ -79,6 +79,24 @@ internal fun MainActivity.restrictedCpuCard(bindings:MutableList<(List<Domain>)-
     val down=downOnlyCpu
     section("CPU 系统读数", if(down) "Max 只降 · MHz" else "只读 · MHz")
     val metrics=listOf("Max","Min","Cur")
+    // COUI 使用同一份域与目标信息，避免向不可见的旧布局填充读数。
+    if(coui){
+        card {
+            val cpuRows=readings.filter { it.source!="GPU" }
+            if(cpuRows.isEmpty())bodyText(this,"未读到 CPU 频率簇，请刷新。",13)
+            cpuRows.forEach { domain ->
+                val values=metrics.zip(domain.cpuMHz).joinToString("   ") { (name,v) -> "$name $v" }
+                val detail=if(down)values+"\n"+domain.cpuTargetSummary() else values
+                row(this,domain.name+" · "+domain.source,detail,icon="cpu",
+                    tint=if(domain.result in listOf("floor","locked","rejected"))danger else ink)
+            }
+            val cpu=status.cpuSummary();val walt=status.waltSummary()
+            row(this,"CPU / WALT","CPU $cpu\nWALT $walt"+if(down)" · 事件 "+status.capEventBackend() else "",
+                tint=if(cpu=="交权待确认" || walt=="等待恢复")danger else ink)
+            if(down && route in listOf("home","readback"))row(this,"设置 CPU Max","按簇选择频点或百分比",icon="cpu",link=true){go("cfg_freq",frequencyTitle)}
+        }
+        return
+    }
     val cells=mutableListOf<Pair<Int,List<TextView>>>()
     val targets=mutableMapOf<Int,TextView>()
     val state=label("",13,muted,true)
@@ -131,8 +149,14 @@ internal fun MainActivity.restrictedCpuCard(bindings:MutableList<(List<Domain>)-
     bindings?.add(update)
 }
 
-internal fun MainActivity.drawHome(){
-    // A ScrollView can pass an unspecified height. Resize the artwork after measuring content.
+/** 两种风格共用原版波纹主卡。轮询只改读数，不重建图形或替换点击处理。 */
+internal class OverviewHero(
+    val frame: FrameLayout, val state: TextView, val badge: TextView,
+    val track: TextView, val peak: TextView, val detail: TextView,
+)
+
+internal fun MainActivity.overviewHero(): OverviewHero {
+    // 滚动容器可能不限定高度；先量内容，再让背景填满主卡。
     val frame=object: FrameLayout(this) {
         override fun onMeasure(w:Int,h:Int){
             super.onMeasure(w,h)
@@ -170,7 +194,13 @@ internal fun MainActivity.drawHome(){
         top.post { val rect=Rect();jump.getHitRect(rect);rect.inset(-dp(5),-dp(9));top.touchDelegate=TouchDelegate(rect,jump) }
     }
     frame.foreground=pressed(radius=30)
-    page.addView(frame,lp().apply{bottomMargin=dp(10)})
+    return OverviewHero(frame,state,jump,track,peak,detail)
+}
+
+internal fun MainActivity.drawHome(){
+    val hero=overviewHero()
+    val state=hero.state;val peak=hero.peak;val detail=hero.detail
+    page.addView(hero.frame,lp().apply{bottomMargin=dp(10)})
     if(demo) button("连接本机模块 · 申请 Root", !busy) { requestConnection() }
     if(!demo&&!connected){
         note(currentError.ifBlank{"正在检查模块连接…"})
@@ -239,7 +269,7 @@ internal fun MainActivity.drawHome(){
         sampleInfo.text=when{demo->"示例曲线";historyHz.isEmpty()->"等待有效采样";else->"${historyHz.size} 个采样点"}
         chart.contentDescription="CPU 最高频率，${sampleInfo.text}，当前 ${peak.text} GHz"
         val updated=readings
-        chart.update(historyHz,(updated.firstOrNull{it.source!="GPU"}?.maxKHz?:0L)/1e6f)
+        chart.update(historyHz,updated.traceCeilingGHz())
         notes.forEach {it(updated)}
     };refreshReadings?.invoke()
 }

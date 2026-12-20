@@ -30,25 +30,32 @@ internal fun MainActivity.fasGames() {
         row(this, if (games == null) "扫描游戏" else "重新扫描", "主用户已启用且列为游戏的应用", icon = "refresh", enabled = supported && pWritable) {
             data.count = 32; scanGames()
         }
-        row(this, "管理游戏名单", icon = "app") { go("apps", "应用") }
+        row(this, "管理游戏名单", icon = "app", link = true) { go("apps", "应用") }
     }
     if (games == null) return
     note("关闭即排除，仅改变该游戏的参与标记。总开关关闭时也可预先设置。")
     if (games.isEmpty()) return note("没有可参与的游戏，可在「功能 → 应用策略」补录。")
     val labels = installed.toMap()
     card {
-        games.entries.take(data.count).forEach { (pkg, value) ->
+        (if (coui) games.entries else games.entries.take(data.count)).forEach { (pkg, value) ->
             val name = labels[pkg].orEmpty().ifEmpty { pkg }
-            toggle(this, name, if (name == pkg) "" else pkg, value == "1", pWritable && pCap && supported) { checked ->
+            val summary = if (name == pkg) "" else pkg
+            val enabled = pWritable && pCap && supported
+            val change: (Boolean) -> Unit = { checked ->
                 if (pWritable && pCap && fasSupported && data.games === games && route == "cfg_games") {
                     val target = if (checked) "1" else "0"
                     data.games = null
                     mutate("更新参与状态", "fas_game", pkg, target) { scanGames(pkg to target) }
                 } else render()
             }
+            if (coui && emitCoui(com.mess1on.socfreqcap.coui.Entry(
+                    name, summary, pkg = pkg, checked = value == "1", enabled = enabled,
+                    toggle = { if (enabled && !busy) change(it) },
+                ))) return@forEach
+            toggle(this, name, summary, value == "1", enabled, change)
         }
     }
-    if (data.count < games.size) button("显示更多", !busy, true) { data.count += 32; render() }
+    if (!coui && data.count < games.size) button("显示更多", !busy, true) { data.count += 32; render() }
 }
 
 private val legacyCategories = linkedMapOf("video" to "视频", "social" to "社交", "reading" to "阅读")
@@ -104,11 +111,11 @@ internal fun MainActivity.categoryPage() {
             allowed.forEach { (cat, name) ->
                 val values = caps.categoryValues(cat, restrictedCpu)
                 val line = values?.values?.joinToString(" / ") { if (it == "0") "不限" else "$it%" }
-                row(this, name, line ?: "未读到完整上限，请刷新", data.hint("cat:$cat"), "app", enabled = values != null) {
+                row(this, name, line ?: "未读到完整上限，请刷新", data.hint("cat:$cat"), "app", enabled = values != null, link = true) {
                     go("cfg_category", "${name}分类", cat)
                 }
             }
-            row(this, "设置应用分类", icon = "app") { go("apps", "应用") }
+            row(this, "设置应用分类", icon = "app", link = true) { go("apps", "应用") }
         }
         return
     }

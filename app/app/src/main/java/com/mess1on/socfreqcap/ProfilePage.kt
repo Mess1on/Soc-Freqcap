@@ -112,7 +112,7 @@ internal fun MainActivity.profilePage() {
     if (!ready || demo) note("只读预览 · 连接配套模块后可读取画像。")
     else button(if (b == null) "读取${name} · 真实频点" else "重新读取${name}", profileReady, b != null) { loadProfile(s) }
     if (b == null) {
-        if (restrictedCpu) card { row(this, frequencyTitle, "不依赖画像授权", icon = if (downOnlyCpu) "cpu" else "gpu") { go("cfg_freq", frequencyTitle) } }
+        if (restrictedCpu) card { row(this, frequencyTitle, "不依赖画像授权", icon = if (downOnlyCpu) "cpu" else "gpu", link = true) { go("cfg_freq", frequencyTitle) } }
         else note("每组画像只保存 CPU / GPU 的额外上限，不更改调度模式。旧模块只能浏览频表。")
         val hw = kinHardware(emptyMap(), status)
         section("本机频表", "只读")
@@ -219,13 +219,15 @@ private fun MainActivity.profilePreview(s: ProfileSession, b: ProfileInput, chan
         }
         if (change == null) return@sheet bodyText(box, "没有可安全执行的更改，不会写入。")
         bodyText(box, detail)
-        box.addView(actionLabel(if (switching) "确认切换" else "确认并应用") {
+        val label = if (switching) "确认切换" else "确认并应用"
+        val commit: () -> Unit = applyChange@{
             dialog.dismiss()
-            if (!current(s, b)) return@actionLabel
+            if (!current(s, b)) return@applyChange
             ask("提交$title？", "$detail\n保持原调度模式，实际运行仍受原上限与系统保护约束。", "提交") {
                 if (current(s, b)) profileCommit(s, change, restoring)
             }
-        }, lp())
+        }
+        if (coui) button(label, action = commit) else box.addView(actionLabel(label, action = commit), lp())
     }
 }
 

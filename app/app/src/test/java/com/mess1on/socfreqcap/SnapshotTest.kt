@@ -215,6 +215,35 @@ cap_event_gpu_writes=1""")
         val s=fields("alive=1\nstat_idle_ms=600000\nstat_idle_uah=10000")
         assertNull((s+("stat_idle_ms" to "599999")).standby("idle"));assertEquals(60.0,s.standby("idle")!!,.01);assertNull((s+("stat_meter" to "0")).standby("idle"))
     }
+    @Test fun traceKeepsRealPrecisionEvenWhenTheCardRounds() {
+        val a = fields("corehz_0=1996800\ncorehz_6=1017600")
+        val b = fields("corehz_0=2000000\ncorehz_6=1017600")
+        assertEquals(a.peak(), b.peak())
+        val points = listOf(a,a,b).map { it.peakKHz() / 1e6f }
+        val plotted = curve(points, 4.32f)
+        assertEquals(plotted[0], plotted[1])
+        assertTrue(plotted[2] > plotted[1])
+        assertEquals(0L, fields("corehz_0=0\ncorehz_1=-1\ncpucur_0=1996800\ncorehz_2=99999999").peakKHz())
+    }
+    @Test fun restrictedTraceUsesOnlyValidPolicyCur() {
+        for (s in listOf(system, down)) {
+            val a = s + mapOf("corehz_6" to "4500000", "cpu_cur_khz_6" to "1996800")
+            val b = a + ("cpu_cur_khz_6" to "2000000")
+            assertEquals(a.peak(), b.peak())
+            assertEquals(1996800L, a.peakKHz())
+            assertEquals(2000000L, b.peakKHz())
+            assertEquals(1324800L, (a + ("cpu_cur_khz_6" to "4608001")).peakKHz())
+            assertEquals(0L, (a - "cpu_cur_khz_6" - "cpu_cur_khz_0").peakKHz())
+        }
+    }
+    @Test fun traceUsesHardwareCpuPeakAcrossUnorderedDomains() {
+        val cpu = Domain("little", 1200000, 3532800, "policy0")
+        val prime = Domain("prime", 1958400, 4320000, "policy6")
+        val gpu = Domain("GPU", 900000, 5200000, "GPU")
+        assertEquals(4.32f, listOf(cpu,gpu,prime).traceCeilingGHz(), .00001f)
+        assertEquals(0f, listOf(gpu).traceCeilingGHz(), 0f)
+        assertEquals(0f, emptyList<Domain>().traceCeilingGHz(), 0f)
+    }
     @Test fun chartUsesBoundedWindow(){assertEquals(40,curve(List(75){1f},4f).size);assertEquals(listOf(.5f,1f),curve(listOf(1f,2.5f),2f))}
     @Test fun chartRejectsBadInput(){assertTrue(curve(listOf(Float.NaN),1f).isEmpty());assertTrue(curve(listOf(3f),0f).isEmpty())}
     @Test fun applicationTargets(){assertTrue(studioTarget("com.example.app"));for(s in listOf("", "a;date", "a.b c", "a.b\n", "a.b'", "a."+"b".repeat(160)))assertFalse(studioTarget(s))}

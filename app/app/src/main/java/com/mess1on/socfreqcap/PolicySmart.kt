@@ -15,7 +15,7 @@ internal fun MainActivity.smartPage() {
     val current = if (active && status["strat"] == "1" && status["state"] == "normal")
         status.number("fsm").toInt() else -1
     card {
-        row(this, "智能目标", "状态、应用分类与性能画像", icon = "spark", enabled = !busy) { go("ai_kin", "智能目标") }
+        row(this, "智能目标", "状态、应用分类与性能画像", icon = "spark", enabled = !busy, link = true) { go("ai_kin", "智能目标") }
     }
     kinHardwareCard()
     section("六态上限", if (restrictedCpu) "仅 GPU" else if (bounds) "CPU 频阶包络" else "按百分比")
@@ -25,17 +25,17 @@ internal fun MainActivity.smartPage() {
             val cpu = if (bounds && !override) "CPU 自动" else "CPU ${percent("FSM_CPU_${id}_BIG")} / ${percent("FSM_CPU_${id}_OTHER")}"
             val gpu = percent("FSM_GPU_$id").let { if (it == "0%") "内置" else it }
             val tag = data.hint("state:$id").ifEmpty { if (index == current) "当前" else "" }
-            row(this, name, if (restrictedCpu) "GPU $gpu" else "$cpu · GPU $gpu", tag, tint = if (index == current) accent else ink) {
+            row(this, name, if (restrictedCpu) "GPU $gpu" else "$cpu · GPU $gpu", tag, tint = if (index == current) accent else ink, link = true) {
                 go("cfg_state", name, id)
             }
         }
     }
     section("智能设置")
     card {
-        if (!restrictedCpu) row(this, "曲线与学习", "省电偏向、学习速度", data.hint("cfg_learn"), "spark") { go("cfg_learn", "曲线与学习") }
-        row(this, "智能温控", "压频与恢复温度", data.hint("cfg_temp"), "temp") { go("cfg_temp", "温度与负载") }
-        row(this, "分类上限", icon = "app") { go("categories", "分类上限") }
-        row(this, "智能监控", icon = "chart") { go("monitor", "智能监控") }
+        if (!restrictedCpu) row(this, "曲线与学习", "省电偏向、学习速度", data.hint("cfg_learn"), "spark", link = true) { go("cfg_learn", "曲线与学习") }
+        row(this, "智能温控", "压频与恢复温度", data.hint("cfg_temp"), "temp", link = true) { go("cfg_temp", "温度与负载") }
+        row(this, "分类上限", icon = "app", link = true) { go("categories", "分类上限") }
+        row(this, "智能监控", icon = "chart", link = true) { go("monitor", "智能监控") }
     }
     note("名单游戏仍交还系统调度。六态中的游戏档不等于接管名单游戏。")
 }
@@ -51,7 +51,7 @@ internal fun MainActivity.statePage() {
     val gpu = "FSM_GPU_$id"
     val target = kinTargets.firstOrNull { it.suffix == id }
     if (target != null) card {
-        row(this, "调节${target.name}", if(restrictedCpu) "仅调整 GPU 上限，预览后提交" else "按真实频点核对 CPU 和 GPU 上限，预览后提交", icon = "spark", enabled = !busy && !f.pending) {
+        row(this, "调节${target.name}", if(restrictedCpu) "仅调整 GPU 上限，预览后提交" else "按真实频点核对 CPU 和 GPU 上限，预览后提交", icon = "spark", enabled = !busy && !f.pending, link = true) {
             go("ai_kin", "智能目标", target.key)
         }
         if (f.pending) bodyText(this, "请先保存或撤销本页更改。")
@@ -65,7 +65,7 @@ internal fun MainActivity.statePage() {
     val override=bounds && status["kin_protocol"]=="3" && id!="GAME"
     section("CPU 上限", if(override)"0 跟随曲线" else if (bounds) "曲线控制" else "百分比档")
     if (bounds && !override) {
-        card { row(this, "跟随智能曲线", "关闭 CPU 频阶包络后，可编辑此档的百分比。", icon = "spark") { go("cfg_learn", "曲线与学习") } }
+        card { row(this, "跟随智能曲线", "关闭 CPU 频阶包络后，可编辑此档的百分比。", icon = "spark", link = true) { go("cfg_learn", "曲线与学习") } }
     } else {
         card {
             f.bar(this, big, "超大核", 0..100, 0, "%", if (f.value(big).isBlank()) "未单设，沿用内置值" else "")

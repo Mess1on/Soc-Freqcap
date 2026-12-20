@@ -3,6 +3,8 @@ package com.mess1on.socfreqcap
 
 import android.view.Gravity
 import android.widget.LinearLayout
+import com.mess1on.socfreqcap.coui.Element
+import com.mess1on.socfreqcap.coui.Entry
 import java.util.WeakHashMap
 
 // Main-thread state only. The index stores data, never an Activity, View or AppBook key.
@@ -143,18 +145,31 @@ private fun MainActivity.sceneText(entry: AppEntry?): String {
     }
 }
 
-/** A compact native-icon row.  PackageManager is only consulted while drawing
- * already-read local data; failures fall back to a deterministic glyph. */
-private fun MainActivity.bookAppRow(
-    box: LinearLayout,
-    pkg: String,
-    title: String,
-    sub: String,
-    trailing: String,
-    enabled: Boolean = true,
-    selected: Boolean = false,
-    onClick: (() -> Unit)? = null
+/** One set of labels and actions for the page, search results and liquid rows. */
+private class BookItem(
+    val pkg: String,
+    val title: String,
+    val trailing: String = "",
+    val enabled: Boolean = true,
+    val selected: Boolean = false,
+    val onClick: (() -> Unit)? = null
 ) {
+    fun entry() = Entry(
+        title = title, summary = pkg,
+        value = trailing, pkg = pkg, selected = selected, enabled = enabled,
+        link = onClick != null && enabled, click = onClick
+    )
+}
+
+private fun MainActivity.bookAppRow(box: LinearLayout, item: BookItem) {
+    if (emitCoui(item.entry())) return
+    val pkg = item.pkg
+    val title = item.title
+    val sub = pkg
+    val trailing = item.trailing
+    val enabled = item.enabled
+    val selected = item.selected
+    val onClick = item.onClick
     line(box, 64)
     val r = horizontal().apply {
         minimumHeight = dp(68)
@@ -275,17 +290,17 @@ private fun MainActivity.drawLocalApps(b: BookUi) {
         when {
             local.isEmpty() && b.local.loading -> bodyText(this, "正在读取桌面应用…")
             local.isEmpty() -> bodyText(this, "未读取到应用，请在系统设置中检查本应用获取应用列表的权限，然后刷新。")
-            rows.isEmpty() -> bodyText(this, "没有匹配的应用，点右上角搜索可清除筛选。")
+            rows.isEmpty() -> bodyText(this, "没有匹配的应用，请清除筛选后重试。")
             else -> {
                 val shown=rows.bookPage(b.limit)
-                for (item in shown) bookAppRow(this, item.pkg, item.label, item.pkg, "")
+                for (item in shown) bookAppRow(this, BookItem(item.pkg, item.label))
                 if (rows.size > shown.size) row(this, "加载更多", value="${shown.size} / ${rows.size}") {
                     b.limit += 30; render()
                 }
             }
         }
     }
-    card { row(this, "深度睡眠", "查看白名单与休眠设置", icon="moon") { go("sleep", "深度睡眠") } }
+    card { row(this, "深度睡眠", "查看白名单与休眠设置", icon="moon", link = true) { go("sleep", "深度睡眠") } }
 }
 
 private fun MainActivity.drawAppsBook() {
@@ -310,13 +325,13 @@ private fun MainActivity.drawAppsBook() {
             bookConfig("CAMERA_HOLD_PCT").toIntOrNull()?.coerceIn(40, 100) ?: 85,
             40..100, 1, "%", bookWriteEnabled()
         ) { commitBookConfig("CAMERA_HOLD_PCT", it.toString()) }
-        row(this, "深度睡眠", "息屏空闲与通知白名单", icon = "moon", action = { go("sleep", "深度睡眠") })
+        row(this, "深度睡眠", "息屏空闲与通知白名单", icon = "moon", link = true, action = { go("sleep", "深度睡眠") })
     }
 
     val groups=listOf("all" to "全部应用","mode" to "手动档位")+availableBookScenes()
     section("应用", if(demo)"示例" else if (installed.isEmpty()) "按需读取" else "${installed.size} 个已读取")
     card {
-        row(this,"按场景筛选",b.query.ifBlank { "按右上角搜索应用名或包名" },groups.firstOrNull{it.first==b.group}?.second.orEmpty(),"layers"){
+        row(this,"按场景筛选",b.query.ifBlank { "可搜索应用名或包名" },groups.firstOrNull{it.first==b.group}?.second.orEmpty(),if(coui)"filter" else "layers"){
             choose("筛选场景",groups.map{it.second},groups.indexOfFirst{it.first==b.group}){i->b.group=groups[i].first;b.limit=30;render()}
         }
         row(
@@ -332,7 +347,7 @@ private fun MainActivity.drawAppsBook() {
             if (b.multi) "退出多选" else "多选应用",
             if (b.multi) "已选 ${b.selected.size} 个" else "批量设置同一场景",
             value = if (b.multi && b.selected.isNotEmpty()) b.selected.size.toString() else "",
-            icon = "layers",
+            icon = if (coui) "select" else "layers",
             enabled = canChange(b, "apps"),
             action = {
                 b.multi = !b.multi
@@ -346,25 +361,7 @@ private fun MainActivity.drawAppsBook() {
         if (shown.isEmpty()) {
             bodyText(this,if (b.query.isEmpty()) "暂无已设置场景。读取应用后可选择单个或多个应用。" else "没有匹配的应用")
         } else {
-            shown.forEach { item ->
-                val pkg = item.pkg
-                val selected = b.selected.contains(pkg)
-                bookAppRow(
-                    this,
-                    pkg,
-                    item.label,
-                    pkg,
-                    if (selected && b.multi) "已选" else sceneText(item.entry),
-                    enabled = bookWriteEnabled() && b.fresh=="apps",
-                    selected = selected,
-                    onClick = {
-                        if (b.multi) {
-                            if (!b.selected.add(pkg)) b.selected.remove(pkg)
-                            render()
-                        } else chooseScene(listOf(pkg))
-                    }
-                )
-            }
+            shown.forEach { item -> bookAppRow(this, sceneBookItem(b, item)) }
             if (filtered.size > shown.size) row(this,"加载更多",value="${shown.size} / ${filtered.size}"){b.limit += 30;render()}
         }
     }
@@ -423,6 +420,47 @@ internal fun MainActivity.readBook() {
     }
 }
 
+private fun MainActivity.sceneBookItem(b: BookUi, item: BookRow<AppEntry>): BookItem {
+    val pkg = item.pkg
+    val selected = pkg in b.selected
+    val trailing = if (selected && b.multi) "已选" else sceneText(item.entry)
+    return BookItem(pkg, item.label, trailing, canChange(b, "apps"), selected) {
+        if (b.multi) {
+            if (!b.selected.add(pkg)) b.selected.remove(pkg)
+            render()
+        } else chooseScene(listOf(pkg))
+    }
+}
+
+private fun MainActivity.whiteBookItem(item: BookRow<Nothing>): BookItem {
+    val pkg = item.pkg
+    val name = item.label
+    return BookItem(pkg, name, "移除", enabled = bookWriteEnabled()) {
+        ask("移除白名单", "$name\n$pkg\n\n移除后，深睡可能限制该应用后台活动。", "移除") {
+            mutate("移除白名单", "ds_white_del", pkg)
+        }
+    }
+}
+
+/** UI thread only. Read the published catalogue; never scan, paginate or change the page query. */
+internal fun MainActivity.couiBookSearch(query: String): List<Element> {
+    val b = books[appsState]?.takeIf { it.session === link && it.preview == demo } ?: return emptyList()
+    return when (route) {
+        "white" -> {
+            val white = if (demo) previewWhite else appsState.whitelist
+            b.index.white(white, installed, b.labels, b.builtin, query).map { whiteBookItem(it).entry() }
+        }
+        "apps" -> if (ready) {
+            b.index.apps(appsState.entries, installed, b.labels, query, b.group).map { sceneBookItem(b, it).entry() }
+        } else {
+            b.index.apps(emptyList(), b.local.rows.orEmpty(), emptyMap(), query, "all").map {
+                BookItem(it.pkg, it.label).entry()
+            }
+        }
+        else -> emptyList()
+    }
+}
+
 internal fun MainActivity.searchBook() {
     if (route != "apps" && route != "white") return
     val b = bookUi()
@@ -467,7 +505,7 @@ private fun MainActivity.drawSleepBook() {
             if (canChange(b, "sleep")) mutate("切换深睡", "ds_set", "enable", if (checked) "1" else "0")
             else render()
         }
-        row(this, "永久白名单", value = if (d.isEmpty()) "—" else "$count 项", icon = "shield") {
+        row(this, "永久白名单", value = if (d.isEmpty()) "—" else "$count 项", icon = "shield", link = true) {
             go("white", "深睡白名单")
         }
         row(this, "刷新状态", icon = "refresh", enabled = ready && !busy) { readBook() }
@@ -514,15 +552,7 @@ private fun MainActivity.drawWhiteBook() {
     card {
         if (shown.isEmpty()) {
             bodyText(this,if (b.whiteQuery.isEmpty()) "暂无白名单项" else "没有匹配的应用")
-        } else shown.forEach { item ->
-            val pkg = item.pkg
-            val name = item.label
-            bookAppRow(this, pkg, name, pkg, "移除", enabled = bookWriteEnabled(), onClick = {
-                ask("移除白名单", "$name\n$pkg\n\n移除后，深睡可能限制该应用后台活动。", "移除") {
-                    mutate("移除白名单", "ds_white_del", pkg)
-                }
-            })
-        }
+        } else shown.forEach { item -> bookAppRow(this, whiteBookItem(item)) }
         if (filtered.size > shown.size) {
             row(this, "加载更多", "已显示 ${shown.size}/${filtered.size}", action = { b.whiteLimit += 30; render() })
         }

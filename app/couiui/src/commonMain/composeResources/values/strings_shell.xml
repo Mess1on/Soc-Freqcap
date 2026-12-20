@@ -1,0 +1,20 @@
+<resources>
+    <string name="shell_home">Home</string>
+    <string name="shell_features">Features</string>
+    <string name="shell_apps">Apps</string>
+    <string name="shell_about">About</string>
+    <string name="shell_refresh">Refresh</string>
+    <string name="shell_studio">AI tuning</string>
+    <string name="shell_search">Search apps or packages</string>
+    <string name="shell_settings_search">Search settings</string>
+    <string name="shell_empty">No matches</string>
+    <string name="shell_wait">Working…</string>
+    <string name="shell_peak">Peak CPU frequency</string>
+    <string name="shell_trace">Frequency history</string>
+    <string name="shell_sample_count">%1$d samples</string>
+    <string name="shell_sample_one">1 sample</string>
+    <string name="shell_wait_samples">Waiting for samples</string>
+    <string name="shell_environment">SoC %1$s · Battery %2$s</string>
+    <string name="shell_back">Back</string>
+    <string name="shell_monitor">Live monitor</string>
+</resources>

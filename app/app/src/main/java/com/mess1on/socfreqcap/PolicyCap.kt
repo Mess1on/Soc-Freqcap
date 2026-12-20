@@ -9,8 +9,8 @@ private val capFields = linkedMapOf(
 internal fun MainActivity.capPage() {
     if (restrictedCpu) {
         card {
-            row(this,frequencyTitle,"选择频点或百分比",policyData.hint("cfg_freq"),if(downOnlyCpu)"cpu" else "gpu"){go("cfg_freq",frequencyTitle)}
-            row(this,"场景与交权","熄屏策略、名单游戏与满血应用",icon="game"){go("cfg_limits","场景与交权")}
+            row(this,frequencyTitle,"选择频点或百分比",policyData.hint("cfg_freq"),if(downOnlyCpu)"cpu" else "gpu", link = true){go("cfg_freq",frequencyTitle)}
+            row(this,"场景与交权","熄屏策略、名单游戏与满血应用",icon="game", link = true){go("cfg_limits","场景与交权")}
         }
         restrictedCpuCard()
         return
@@ -60,7 +60,7 @@ internal fun MainActivity.capPage() {
         else->f.patch
     }
     f.finish(batch=patch,after={policyData.clearCategories()})
-    card {row(this,"场景与核心控制",if(capOnly) "熄屏策略与游戏交权" else "GPU Boost、熄屏策略和核心状态",icon="cpu"){go("cfg_limits","场景与核心控制")}}
+    card {row(this,"场景与核心控制",if(capOnly) "熄屏策略与游戏交权" else "GPU Boost、熄屏策略和核心状态",icon="cpu", link = true){go("cfg_limits","场景与核心控制")}}
 }
 
 internal fun MainActivity.limitsPage() {
@@ -71,8 +71,8 @@ internal fun MainActivity.limitsPage() {
         toggle(this,"熄屏保持封顶","关闭后交还系统",f.value("SCREEN_POLICY","cap")!="uncap",f.canEdit && "SCREEN_POLICY" in conf){
             f.put("SCREEN_POLICY",if(it)"cap" else "uncap","cap");render()
         }
-        if(restrictedCpu)row(this,"游戏与满血应用",if(downOnlyCpu)"仅撤回模块持有的 CPU / GPU 上限" else "撤回日常 GPU 上限，交还系统调度",icon="game"){go("apps","应用")}
-        else row(this,"名单游戏","默认撤回日常限频，保留温控",icon="game"){go("fas","FAS 帧感调频")}
+        if(restrictedCpu)row(this,"游戏与满血应用",if(downOnlyCpu)"仅撤回模块持有的 CPU / GPU 上限" else "撤回日常 GPU 上限，交还系统调度",icon="game", link = true){go("apps","应用")}
+        else row(this,"名单游戏","默认撤回日常限频，保留温控",icon="game", link = true){go("fas","FAS 帧感调频")}
     }
     if (capOnly) {
         note(if (downOnlyCpu) "仅下压 CPU Max 和 GPU 上限。CPU Min、WALT 与调速器归系统。" else if (restrictedCpu) "熄屏策略仅用于 GPU。CPU Max、Min、Cur 与 WALT 只读。" else "仅管理 CPU / GPU 上限。最低频率、Boost、核心在线状态和调速器由系统管理。")
@@ -125,7 +125,7 @@ internal fun MainActivity.threadPage() {
         val state = status["ta_state"].orEmpty()
         val why = status["ta_why"].orEmpty()
         row(this, "守护回读", if (state.isEmpty()) "尚未上报" else "$state${if (why.isEmpty()) "" else " · $why"}", icon = "info")
-        row(this, "高级调节", "扫描间隔与四类线程角色", icon = "sliders") { go("cfg_threads", "线程高级调节") }
+        row(this, "高级调节", "扫描间隔与四类线程角色", icon = "sliders", link = true) { go("cfg_threads", "线程高级调节") }
     }
     section("分配原则")
     card {

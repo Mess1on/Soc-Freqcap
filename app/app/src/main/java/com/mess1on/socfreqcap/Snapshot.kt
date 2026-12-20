@@ -217,16 +217,24 @@ internal fun Fields.domains():List<Domain> {
         competitor = readback.competitor
     ) else cpu
 }
-internal fun Fields.peak():String {
+/** Keep chart samples in kHz. On R2/R3 only policy Cur is live, never Max or Goal. */
+internal fun Fields.peakKHz():Long {
     var top=0L
     val system=restrictedCpu()
     val key=if(system) "cpu_cur_khz_" else "corehz_"
     for((k,v) in this) if(k.numbered(key)) {
-        val hz=if(system) policyKHz(k,number("cpu_${k.removePrefix(key)}")) else v.toLongOrNull() ?: continue
-        if(hz>top)top=hz
+        val khz=if(system) policyKHz(k,number("cpu_${k.removePrefix(key)}")) else v.toLongOrNull() ?: continue
+        if(khz in 1L..10_000_000L && khz>top)top=khz
     }
+    return top
+}
+internal fun Fields.peak():String {
+    val top=peakKHz()
     return if(top>0) String.format(Locale.ROOT,"%.2f",top/1e6) else "—"
 }
+
+internal fun List<Domain>.traceCeilingGHz(): Float =
+    (maxOfOrNull { if (it.source != "GPU") it.maxKHz else 0L } ?: 0L).coerceAtLeast(0L) / 1e6f
 
 /** Report only the backend selected by the live daemon, never a compiled capability. */
 internal fun Fields.capEventBackend():String = when {

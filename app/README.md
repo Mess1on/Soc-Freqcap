@@ -14,7 +14,9 @@
 
 ## 原生界面
 
-Android Views 与 Canvas 绘制菜单、曲线、底部面板和液态玻璃导航，不载入 HTML，不需要 WebView 或 JavaScript 桥。旧版模块目录中的 `webroot/api.sh` 只是一个兼容的后端路径。
+「设置 → 外观」可切换两套独立渲染器。液态玻璃使用 Android Views 与原生硬件图层；COUI 17 使用 `:couiui`、`COUITheme`、`NavDisplay`、`Scaffold`、官方分组控件、联动搜索和弹层，依赖 [suqi8/coui 2.3.0](https://github.com/suqi8/coui)。业务状态和配置授权共用。Android 13 以下、低内存或不支持运行时着色器时回退到不透明材质。中英文资源位于 `couiui/src/commonMain/composeResources/`。外部信息和动态业务文案可能保留原语言。
+
+不载入 HTML，不需要 WebView 或 JavaScript 桥。旧版模块目录中的 `webroot/api.sh` 只是一个兼容的后端路径。项目级界面约定见 [AGENTS.md](../AGENTS.md)。
 
 | 方形 | 圆形 |
 |:--:|:--:|
@@ -25,7 +27,7 @@ Android Views 与 Canvas 绘制菜单、曲线、底部面板和液态玻璃导�
 - 默认构建的应用包名是 `com.mess1on.socfreqcap`，启动时会尝试连接已安装的模块。未连接时不能写入配置。独立测试包保留原有应用 ID 和本地设置，首次进入只读预览，点击刷新并确认后才申请 Root。连接失败时显示错误，打开 App 不会直接启动或恢复守护。
 - 连接后两个客户端操作的是**同一份模块配置**。请避免并发修改；卸载预览版不会撤销已写入的参数。「设置 → 守护与配置」支持导出手动参数，不含各类独立名单和 AI 覆盖。预览版的无障碍服务禁用，避免两个服务同时工作。
 - 「概览」显示实时最高核频率、最近 40 个有效样本和各域上限的节点读回。上限不是实时频率。支持浅色、深色、三种强调色和关闭玻璃效果。
-- 「策略」管理固定限频、六态智能、线程分配、内核调优、FAS 和场景上限。「应用」管理应用场景与深睡白名单。功能是否生效以模块、设备能力和运行状态为准。
+- 底部四页为首页、功能、应用、关于。R3 下由「功能 → 调度模式」选择策略；超限只降、不抬升，CPU Min、WALT 和调速器由系统管理。FAS 仅观察帧率，不显示旧线程分配或内核调优入口。旧守护的可见能力与 R3 不同。主题入口为「关于 → 主题设置」。
 - AI 调节免登录，沿用安装随机标识，每天 3 次有效建议，北京时间零点重置。采样、发送前核对和写入确认是独立操作。底层仍由已安装的模块负责调度；APK 不包含安装器、守护或 OTA。
 
 ## 自定义背景
@@ -36,13 +38,13 @@ Android Views 与 Canvas 绘制菜单、曲线、底部面板和液态玻璃导�
 
 ## 构建
 
-服务器使用 JDK 17、Android SDK 36、Build Tools 35、Gradle 8.13、AGP 8.13.2、Kotlin 2.1.0。无需 NDK。在当前目录执行（Windows 用 `gradlew.bat`）：
+当前工程使用 JDK 21、Android SDK 37、Build Tools 36/37、Gradle 9.6.1、AGP 9.3.1、Kotlin 2.4.10 与 Compose Multiplatform 1.11.1。无需 NDK。在当前目录执行（Windows 用 `gradlew.bat`）：
 
 ```sh
 # 正式包名，不指定 socPreview
-sh gradlew --no-daemon :app:testReleaseUnitTest :app:exportApk
+sh gradlew --no-daemon :app:testDebugUnitTest :app:exportApk
 # 可选：生成可与正式包共存的同渠道测试版
-sh gradlew --no-daemon -PsocPreview=true :app:testReleaseUnitTest :app:exportApk
+sh gradlew --no-daemon -PsocPreview=true :app:testDebugUnitTest :app:exportApk
 ```
 
 `:app:exportApk` 向仓库根目录导出 `Soc-Freqcap-<versionCode>.apk`。正式构建从本地 `keystore.properties` 读取既有签名设置，缺失时导出 `-unsigned.apk`，不能直接安装。独立测试包导出为 `-preview.apk`，使用构建环境的测试证书。仅同包名、同签名的版本可以直接覆盖升级。请勿提交签名材料。可用 `-PsocApiBase=` 禁用云服务。

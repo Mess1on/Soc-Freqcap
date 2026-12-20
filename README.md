@@ -1,5 +1,7 @@
 # Soc 智能限频
 
+> **本地合并版**：以 [main 434c683d](https://github.com/Mess1on/Soc-Freqcap/commit/434c683d6cf205eac6548c27ba8bd8ff30df49ad) 为基准，包含 PR #2。下文上游记录的 preview 签名、CI 测试与构建机配置仅供参考。本地交付使用原签正式包 `com.mess1on.socfreqcap` 2.6.11（26016）及 COUI/液态玻璃双风格，见 [客户端说明](app/README.md)。模块需管理器安装、重启后生效。不要把源码 ZIP 当作刷机包，也不要将根目录旧 ELF 当成 R3；交付使用从 `rust/ci` 生成并重新编译的静态 ELF。
+
 [![CI](https://github.com/Mess1on/Soc-Freqcap/actions/workflows/soc-rust.yml/badge.svg?branch=rust%2Fsocfreqd-b41d)](https://github.com/Mess1on/Soc-Freqcap/actions/workflows/soc-rust.yml)
 [![Platform](https://img.shields.io/badge/Android-arm64--v8a-3ddc84)](#兼容性)
 [![Root](https://img.shields.io/badge/Root-KernelSU%20%7C%20Magisk%20%7C%20APatch-orange)](#安装)

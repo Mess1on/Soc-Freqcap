@@ -21,7 +21,7 @@ internal fun MainActivity.tabSection(title: String, top: Int = 0, bottom: Int = 
 
 internal fun MainActivity.drawFeatures(){
     card {
-        row(this,"AI 调节","预览建议，确认后手动应用",icon="spark"){go("ai","AI 调节")}
+        row(this,"AI 调节","预览建议，确认后手动应用",icon="spark",link=true){go("ai","AI 调节")}
     }
     if(!ready) {
         card {
@@ -34,14 +34,18 @@ internal fun MainActivity.drawFeatures(){
     val groups=featureGroups(conf["STRATEGY"],capOnly,restrictedCpu,status.systemCpu(),frequencyTitle,policyData.hint("cfg_freq"))
     val columns=TabLayout.columns(config.screenWidthDp,config.fontScale)
     for((index,group) in groups.withIndex()){
-        tabSection(group.name,if(index==0)4 else 16,8)
-        if(columns==1){
-            // One column on small windows or large text; retain full names and hints.
-            val list=column().apply {background=round(cardTint,20);clipToOutline=true}
-            group.items.forEach { item ->
-                row(list,item.title,item.detail,icon=item.icon){go(item.route,item.title)}
+        if(coui)section(group.name) else tabSection(group.name,if(index==0)4 else 16,8)
+        if(coui || columns==1){
+            card {
+                group.items.forEach { item ->
+                    val icon=when {
+                        coui && item.route=="energy" -> "energy"
+                        coui && item.route=="threads" -> "threads"
+                        else -> item.icon
+                    }
+                    row(this,item.title,item.detail,icon=icon,link=true){go(item.route,item.title)}
+                }
             }
-            page.addView(list,lp())
             continue
         }
         for((line,pair) in group.items.chunked(2).withIndex()){
@@ -57,8 +61,8 @@ internal fun MainActivity.drawFeatures(){
 }
 
 private fun MainActivity.featureTile(item:Feature):LinearLayout {
-    val tile=column().apply {
-        background=round(cardTint,20);clipToOutline=true;foreground=pressed(radius=20)
+    val tile=LiquidGroup(this).apply {
+        foreground=pressed(radius=24)
         setPadding(dp(14),dp(12),dp(14),dp(12))
         isFocusable=true;contentDescription="${item.title}，${item.detail}"
         setOnClickListener { go(item.route,item.title) }

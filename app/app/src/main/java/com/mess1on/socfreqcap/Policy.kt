@@ -78,7 +78,7 @@ private fun MainActivity.policyHome() {
         fun mode(id: String, title: String, text: String, mark: String) {
             val chosen = selected == id
             row(this, title, text, if (chosen) "已选" else "", mark,
-                enabled = chosen || (pWritable && "STRATEGY" in conf), tint = if (chosen) accent else ink,
+                enabled = chosen || (pWritable && "STRATEGY" in conf), tint = if (chosen) accent else ink, marked = chosen,
                 action = if (chosen) null else ({
                     val detail = if (downOnlyCpu) "CPU Max 与 GPU 上限只降不升。Min、WALT 和调速器归系统；游戏与满血应用仅撤回模块持有的限制。"
                     else if (restrictedCpu) "只调整 GPU 上限。CPU 和 WALT 只读；名单游戏和满血应用交还系统。"
@@ -96,17 +96,17 @@ private fun MainActivity.policyHome() {
     }
     section("频率管理", status.strategy())
     card {
-        row(this,frequencyTitle,"按硬件频点或百分比选择",policyData.hint("cfg_freq"),if(status.systemCpu())"gpu" else "cpu"){go("cfg_freq",frequencyTitle)}
-        if(restrictedCpu)row(this,"游戏与满血应用","交还系统调度 · 管理应用场景",icon="game"){go("apps","应用")}
-        row(this,"性能画像",if(restrictedCpu)"仅调节 GPU 额外上限" else "单独编辑、预览和启用",icon="layers"){go("ai_profiles","性能画像")}
+        row(this,frequencyTitle,"按硬件频点或百分比选择",policyData.hint("cfg_freq"),if(status.systemCpu())"gpu" else "cpu", link = true){go("cfg_freq",frequencyTitle)}
+        if(restrictedCpu)row(this,"游戏与满血应用","交还系统调度 · 管理应用场景",icon="game", link = true){go("apps","应用")}
+        row(this,"性能画像",if(restrictedCpu)"仅调节 GPU 额外上限" else "单独编辑、预览和启用",icon="layers", link = true){go("ai_profiles","性能画像")}
     }
     if(restrictedCpu)restrictedCpuCard()
     // All tools are reachable directly from 功能. Keep the active mode's next step here.
     card {
-        if (pSmart) row(this, "智能策略", "六态与智能设置", icon = "layers") { go("smart", "智能策略") }
-        else row(this, "限频策略", if (capOnly) "频率上限、熄屏与交权" else "性能强度、分簇与核心控制", icon = "sliders") { go("cap", "限频策略") }
-        if (capOnly && !restrictedCpu) row(this, "CPU / WALT", "只跟随已确认的 CPU 上限", status.waltSummary(), "cpu") { go("readback", "上限明细") }
-        else row(this, "上限明细", icon = "chart") { go("readback", "上限明细") }
+        if (pSmart) row(this, "智能策略", "六态与智能设置", icon = "layers", link = true) { go("smart", "智能策略") }
+        else row(this, "限频策略", if (capOnly) "频率上限、熄屏与交权" else "性能强度、分簇与核心控制", icon = "sliders", link = true) { go("cap", "限频策略") }
+        if (capOnly && !restrictedCpu) row(this, "CPU / WALT", "只跟随已确认的 CPU 上限", status.waltSummary(), "cpu", link = true) { go("readback", "上限明细") }
+        else row(this, "上限明细", icon = "chart", link = true) { go("readback", "上限明细") }
     }
 }
 
@@ -148,6 +148,10 @@ internal class PolicyForm(
     }
     fun pick(box: LinearLayout, k: String, title: String, options: List<String>, default: Int = 0, hint: String = "") {
         val i = n(k, default)
+        if (i in options.indices && a.emitCoui(com.mess1on.socfreqcap.coui.Entry(
+                title, hint, enabled = canEdit && k in source, options = options, index = i,
+                pick = { if (canEdit && it in options.indices && k in source) stage(k, it, default) },
+            ))) return
         a.row(box, title, hint, options.getOrNull(i) ?: "未知", enabled = canEdit && k in source) {
             a.choose(title, options, i) { if (it in options.indices) stage(k, it, default) }
         }

@@ -79,7 +79,7 @@ internal fun MainActivity.drawMonitor(){
                 row(this,"请求 → 目标",value=mhz(read.requestedHz)+" → "+mhz(read.targetHz))
             }
             if(read.competitor)bodyText(this,"检测到 powerd_freqcap 正在运行，请检查是否同时接管 GPU。",13,muted)
-            if(restrictedCpu)row(this,"设置 GPU 上限","游戏与满血应用交还系统",icon="sliders"){go("cfg_freq",frequencyTitle,"GPU")}
+            if(restrictedCpu)row(this,"设置 GPU 上限","游戏与满血应用交还系统",icon="sliders", link = true){go("cfg_freq",frequencyTitle,"GPU")}
         }
         if (capOnly && !restrictedCpu) card {
             row(this, "WALT CAP", "不切换调速器，不改变节点权限", s.waltSummary(), "cpu")
@@ -101,17 +101,18 @@ internal fun MainActivity.drawMonitor(){
         row(this,"实时最高频率",value=if(peak!="—")peak+" GHz" else "—",icon="gauge")
         row(this,"前台应用",s["fg"]?.takeUnless{it=="-"}?:"暂无识别结果",icon="app")
         row(this,"六态判定",value=if(live)names.getOrNull(s.number("fsm").toInt())?:"待确认" else "未生效",icon="layers")
-        row(this,"上限明细",icon="sliders"){go("readback","上限明细")}
+        row(this,"上限明细",icon="sliders", link = true){go("readback","上限明细")}
     }
     section("传感器")
     card {
-        row(this,"SoC 温度",value=s.unitValue("temp"," °C"));row(this,"电量",value=s.unitValue("batt","%"))
+        row(this,"SoC 温度",value=s.unitValue("temp"," °C"),icon=if(coui)"temp" else "")
+        row(this,"电量",value=s.unitValue("batt","%"),icon=if(coui)"battery" else "")
         row(this,"电流",value=s["cur"]?.takeUnless{it=="-1"}?.plus(" mA")?:"—")
         if(live)for((k,t,u) in listOf(Triple("smart_cpu","CPU 占用","%"),Triple("smart_gpu","GPU 占用","%"),Triple("smart_temp","决策温度"," °C"),Triple("alpha","省电倾向"," / 1000"),Triple("acnf","学习置信度","")))row(this,t,value=s.unitValue(k,u))
     }
     section("游戏与帧率")
     card {
-        row(this,"FAS",value=if(capOnly) (if(s["fas_mode"]=="1") "仅观察" else "已关闭") else if(s.inFas())"调频中" else if(s["fas_pending"]=="1")"待恢复" else "未确认接管",icon="game"){go("fas",if(capOnly)"FAS 帧率观察" else "FAS 帧感调频")}
-        row(this,"帧提交采样",icon="pulse"){go("fps","帧提交采样")}
+        row(this,"FAS",value=if(capOnly) (if(s["fas_mode"]=="1") "仅观察" else "已关闭") else if(s.inFas())"调频中" else if(s["fas_pending"]=="1")"待恢复" else "未确认接管",icon="game", link = true){go("fas",if(capOnly)"FAS 帧率观察" else "FAS 帧感调频")}
+        row(this,"帧提交采样",icon="pulse", link = true){go("fps","帧提交采样")}
     }
 }

@@ -16,7 +16,7 @@ internal fun MainActivity.frequencyPage(){
     val gpu=st.gpuReadback()
     section("全局上限",if(smart)"智能调度" else "固定限频")
     if(!ready||demo)note("当前只读，连接已安装的模块后可选择频点。")
-    else if(linked)card { row(this,"先处理固定策略草稿","保存或撤销后再回来选择频点",icon="sliders"){go("cap","限频策略")} }
+    else if(linked)card { row(this,"先处理固定策略草稿","保存或撤销后再回来选择频点",icon="sliders", link = true){go("cap","限频策略")} }
     else if(!matching)note("模式尚未载入，请刷新。")
     if(downOnlyCpu){
         note("CPU 分簇设置 Max，GPU 独立设置。按硬件峰值比例向下选档；当前上限相等或更低时不抬升，即使之前由模块压低。Min、WALT 和调速器归系统。")
@@ -80,9 +80,9 @@ internal fun MainActivity.frequencyPage(){
     note("保存后核对配置，再用右上角刷新查看守护读回。具体档位受实际频表、下限和其它策略影响。")
     if(restrictedCpu)restrictedCpuCard()
     card {
-        if(restrictedCpu)row(this,"游戏与满血应用","交还系统调度 · 管理场景",icon="game"){go("apps","应用")}
-        row(this,"智能目标",if(restrictedCpu)"按非游戏状态或分类调整 GPU" else "按非游戏状态或分类调整",icon="spark"){go("ai_kin","智能目标")}
-        row(this,"性能画像","独立保存精确频点",icon="layers"){go("ai_profiles","性能画像")}
-        row(this,"读回明细",icon="chart"){go("readback","上限明细")}
+        if(restrictedCpu)row(this,"游戏与满血应用","交还系统调度 · 管理场景",icon="game", link = true){go("apps","应用")}
+        row(this,"智能目标",if(restrictedCpu)"按非游戏状态或分类调整 GPU" else "按非游戏状态或分类调整",icon="spark", link = true){go("ai_kin","智能目标")}
+        row(this,"性能画像","独立保存精确频点",icon="layers", link = true){go("ai_profiles","性能画像")}
+        row(this,"读回明细",icon="chart", link = true){go("readback","上限明细")}
     }
 }

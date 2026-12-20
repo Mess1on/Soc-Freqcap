@@ -92,12 +92,12 @@ private fun MainActivity.studioHome(s: StudioState) {
     else if (restrictedCpu) note("仅调节 GPU。旧 CPU 与学习参数保留但不用于限频；游戏和满血应用交还系统。")
     if (!app) card {
         row(this, "智能目标", if (restrictedCpu) "智能模式按负载状态或分类调节 GPU" else if (pSmart) "按负载状态或应用分类调节 CPU / GPU" else "状态与分类需智能模式，固定上限请用下方整机调节",
-            icon = "layers", enabled = !busy) { go("ai_kin", "智能目标") }
-        row(this, "性能画像", "八组独立预设 · 真实频点与 AI 方向建议", icon="sliders", enabled=!busy) { go("ai_profiles", "性能画像") }
+            icon = "layers", enabled = !busy, link = true) { go("ai_kin", "智能目标") }
+        row(this, "性能画像", "八组独立预设 · 真实频点与 AI 方向建议", icon="sliders", enabled=!busy, link = true) { go("ai_profiles", "性能画像") }
     }
     section("调节范围", mode)
     card {
-        row(this, if (app) studioName(s.pkg) else "整台设备", if (app) s.pkg else "也可只调节一个应用", icon = if (app) "app" else "cpu", enabled = !busy) {
+        row(this, if (app) studioName(s.pkg) else "整台设备", if (app) s.pkg else "也可只调节一个应用", icon = if (app) "app" else "cpu", enabled = !busy, link = true) {
             s.filter = ""; s.shown = 24; go("ai_pick", "调节范围", "ai")
         }
         if (!restrictedCpu || app || !pSmart) row(this, if (base == null) "读取当前配置" else "重新读取配置", "只在本机核对守护和可调参数", icon = "refresh", enabled = studioReady, tint = accent) { studioRead(s) }
@@ -105,9 +105,9 @@ private fun MainActivity.studioHome(s: StudioState) {
     if (restrictedCpu && !app && pSmart) {
         note("整机调节请使用上方智能目标或性能画像；也可选择单个应用。")
         card {
-            row(this, frequencyTitle, icon=if(downOnlyCpu)"cpu" else "gpu") { go("cfg_freq", frequencyTitle) }
-            row(this, "AI 调节额度", value=guestUsage.text(), icon="chart") { go("quota", "AI 调节额度") }
-            row(this, "帧提交采样", icon="pulse") { go("fps", "帧提交采样") }
+            row(this, frequencyTitle, icon=if(downOnlyCpu)"cpu" else "gpu", link = true) { go("cfg_freq", frequencyTitle) }
+            row(this, "AI 调节额度", value=guestUsage.text(), icon="chart", link = true) { go("quota", "AI 调节额度") }
+            row(this, "帧提交采样", icon="pulse", link = true) { go("fps", "帧提交采样") }
         }
         return
     }
@@ -126,13 +126,13 @@ private fun MainActivity.studioHome(s: StudioState) {
         }
     } else if (ready && !active) note("请先确认限频守护正在运行，并保持亮屏。")
     if (!app && conf["STRATEGY"] == "smart") card {
-        row(this, "问答调优", "仅在本机计算，可与云端建议合并", icon = "sliders", enabled = !busy && !s.pending) { go("ai_survey", "问答调优") }
+        row(this, "问答调优", "仅在本机计算，可与云端建议合并", icon = "sliders", enabled = !busy && !s.pending, link = true) { go("ai_survey", "问答调优") }
     }
     section("云端建议")
     card {
-        row(this, "调节目标", s.prompt(), icon = "spark", enabled = !busy && !s.pending) { go("ai_prompts", "调节目标") }
-        row(this, "AI 调节额度", "免登录 · 北京时间零点重置", guestUsage.text(), "chart", enabled = !busy) { go("quota", "AI 调节额度") }
-        row(this, "帧提交采样", "可选 · 与屏幕显示帧率不同", icon = "pulse", enabled = !busy) { go("fps", "帧提交采样", s.pkg) }
+        row(this, "调节目标", s.prompt(), icon = "spark", enabled = !busy && !s.pending, link = true) { go("ai_prompts", "调节目标") }
+        row(this, "AI 调节额度", "免登录 · 北京时间零点重置", guestUsage.text(), "chart", enabled = !busy, link = true) { go("quota", "AI 调节额度") }
+        row(this, "帧提交采样", "可选 · 与屏幕显示帧率不同", icon = "pulse", enabled = !busy, link = true) { go("fps", "帧提交采样", s.pkg) }
     }
     if(!guestUsage.canSend(s.pending))note("今日 3 次免登录建议已用完。明天可继续使用，本机问答不消耗额度。")
     else note("无需登录。先采样，再核对发送内容。云端只给建议，确认后才写入。")

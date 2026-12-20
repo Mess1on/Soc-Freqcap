@@ -1,19 +1,19 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 package com.mess1on.socfreqcap
 
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
 import android.view.Gravity
 import android.view.View
 import android.widget.*
+import androidx.compose.ui.graphics.asImageBitmap
+import com.mess1on.socfreqcap.coui.Picture
 
 internal fun MainActivity.drawWallpaper(){
     val editor=paper
     val current=editor.draft
     val available=editor.busyLabel.isEmpty()
-    val display=resources.displayMetrics
-    val style=current?.style?:PaperStyle()
-    val usesPage=style.target!=PaperTarget.HERO
-    val usesHero=style.target!=PaperTarget.PAGES
     if(editor.problem.isNotEmpty())note(editor.problem)
     if(current==null){
         if(!available)note(editor.busyLabel+"…")
@@ -31,13 +31,48 @@ internal fun MainActivity.drawWallpaper(){
         editor.changed -> "尚未应用"
         else -> "已应用"
     })
+    val target = current.style.target
+    if (coui && emitCoui(wallpaperPreview(current, hero = target == PaperTarget.HERO))) {
+        if (target == PaperTarget.BOTH) emitCoui(wallpaperPreview(current, hero = true))
+        note("${current.picture.width} × ${current.picture.height}")
+        button("更换图片", available, true) { editor.pick() }
+    } else {
+        liquidWallpaperPreview(current, available)
+    }
+    wallpaperOptions(current, available)
+}
+
+/** Render only the draft into a bounded thumbnail; saving remains an explicit action. */
+private fun MainActivity.wallpaperPreview(current: Paper, hero: Boolean): Picture {
+    val display = resources.displayMetrics
+    val aspect = if (hero) (resources.configuration.screenWidthDp - 36).coerceIn(180, 620) / 213f
+        else display.widthPixels.toFloat() / display.heightPixels.coerceAtLeast(1)
+    val w = (640 * aspect).toInt().coerceIn(1, 640)
+    val h = (640 / aspect).toInt().coerceIn(1, 640)
+    val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+    PaperSurface(current, if (hero) accent else bg, hero).apply {
+        setBounds(0, 0, w, h)
+        draw(Canvas(bitmap))
+    }
+    return Picture(
+        image = bitmap.asImageBitmap(), description = if (hero) PaperTarget.HERO.title else PaperTarget.PAGES.title,
+        height = 212, crop = false
+    )
+}
+
+private fun MainActivity.liquidWallpaperPreview(current: Paper, available: Boolean) {
+    val editor = paper
+    val display = resources.displayMetrics
+    val style = current.style
+    val usesPage = style.target != PaperTarget.HERO
+    val usesHero = style.target != PaperTarget.PAGES
     // Preserve the actual window and hero aspect ratios, without scaling the real UI or user text.
     val demo=horizontal().apply{gravity=Gravity.CENTER;setPadding(0,dp(2),0,dp(6))}
     val th=dp(212)
     val tw=(th*display.widthPixels.toFloat()/display.heightPixels).toInt().coerceIn(dp(76),dp(140))
     val mini=FrameLayout(this).apply{
         background=round(bg,17);clipToOutline=true
-        if(usesPage)addView(PaperView(this@drawWallpaper,false).also{it.show(current)},FrameLayout.LayoutParams(-1,-1))
+        if(usesPage)addView(PaperView(this@liquidWallpaperPreview,false).also{it.show(current)},FrameLayout.LayoutParams(-1,-1))
     }
     val mw=tw-dp(14)
     val controls=column().apply{setPadding(dp(7),dp(13),dp(7),dp(10))}
@@ -70,6 +105,14 @@ internal fun MainActivity.drawWallpaper(){
     actions.addView(actionLabel("应用背景",false,available&&editor.changed){editor.apply()},lp().apply{topMargin=dp(9)})
     demo.addView(actions,lp(0,-2,1f).apply{marginStart=dp(18)})
     page.addView(demo,lp().apply{bottomMargin=dp(10)})
+}
+
+private fun MainActivity.wallpaperOptions(current: Paper, available: Boolean) {
+    val editor = paper
+    val display = resources.displayMetrics
+    val style = current.style
+    val usesPage = style.target != PaperTarget.HERO
+    val usesHero = style.target != PaperTarget.PAGES
     card {
         row(this,"应用范围",value=style.target.title,icon="layers",enabled=available){
             choose("应用范围",PaperTarget.entries.map{it.title},style.target.ordinal){editor.update(style.copy(target=PaperTarget.entries[it]))}

@@ -69,7 +69,7 @@ internal fun MainActivity.kinHome(s: KinSession) {
             "layers", enabled = !busy && !s.pending) { kinPick(s, "state") }
         row(this, "应用分类", "视频、社交、阅读、新闻和音频", t?.takeIf { it.kind == "category" }?.name.orEmpty(),
             "app", enabled = !busy && !s.pending) { kinPick(s, "category") }
-        row(this, "性能画像", "按实际频点编辑 · 保存与启用分开", icon = "sliders", enabled = !busy && !s.pending) {
+        row(this, "性能画像", "按实际频点编辑 · 保存与启用分开", icon = "sliders", enabled = !busy && !s.pending, link = true) {
             go("ai_profiles", "性能画像")
         }
     }

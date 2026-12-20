@@ -9,6 +9,11 @@ import android.text.TextUtils
 import android.view.*
 import android.widget.*
 import kotlin.math.roundToInt
+import com.mess1on.socfreqcap.coui.Action
+import com.mess1on.socfreqcap.coui.Caption
+import com.mess1on.socfreqcap.coui.Entry
+import com.mess1on.socfreqcap.coui.RangeRow
+import com.mess1on.socfreqcap.coui.Section
 
 internal fun MainActivity.dp(v:Float)=(v*resources.displayMetrics.density).roundToInt()
 internal fun MainActivity.dp(v:Int)=dp(v.toFloat())
@@ -45,20 +50,75 @@ internal fun MainActivity.iconButton(name:String,description:String,action:()->U
     foreground=pressed(radius=24)
 }
 internal fun MainActivity.section(title:String,note:String=""){
-    val r=horizontal().apply{setPadding(dp(6),dp(11),dp(6),dp(9))}
+    if(emitCoui(Section(title,note)))return
+    val r=horizontal().apply{setPadding(dp(5),dp(14),dp(5),dp(8))}
     if(pagePaper!=null){
         r.background=round(alphaOf(bg,.87f),14)
         r.setPadding(dp(12),dp(8),dp(12),dp(8))
     }
     page.addView(r,lp().apply{if(pagePaper!=null)bottomMargin=dp(8)})
-    r.addView(label(title,15,readableInk,true).apply{if(Build.VERSION.SDK_INT>=28)isAccessibilityHeading=true},lp(0,-2,1f))
+    r.addView(label(title,15,if(coui)readableInk else accent,true).apply{if(Build.VERSION.SDK_INT>=28)isAccessibilityHeading=true},lp(0,-2,1f))
     if(note.isNotEmpty())r.addView(label(note,12,readableInk).apply{maxWidth=resources.displayMetrics.widthPixels*2/5;gravity=Gravity.END})
 }
+/** 只用于液态分组。描边在内容和按压反馈之后绘制，不占用 foreground 或触摸区域。 */
+internal class LiquidGroup(ui: MainActivity) : LinearLayout(ui) {
+    private val spec = ui.style
+    private val density = resources.displayMetrics.density
+    private val radius = 24f * density
+    private val stroke = (.85f * density).coerceAtLeast(1f)
+    private val bounds = RectF()
+    private val edge = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = stroke
+    }
+    private val light = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = density
+    }
+
+    init {
+        orientation = VERTICAL
+        background = ui.round(ui.cardTint, 24)
+        clipToOutline = true
+        setPadding(0, ui.dp(3), 0, ui.dp(3))
+        elevation = if (spec.dark) 3f * density else 2f * density
+        if (Build.VERSION.SDK_INT >= 28) {
+            outlineAmbientShadowColor = spec.shadowTint
+            outlineSpotShadowColor = spec.shadowTint
+        }
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        if (w <= 0 || h <= 0) return
+        // 色带只随尺寸重建，长列表滚动和底栏采样不分配新位图。
+        edge.shader = LinearGradient(0f, 0f, 0f, h.toFloat(), spec.edgeLight, spec.edgeShade, Shader.TileMode.CLAMP)
+        light.shader = LinearGradient(0f, 0f, 0f, 18f * density,
+            spec.innerGlow, alphaOf(spec.innerGlow, 0f), Shader.TileMode.CLAMP)
+    }
+
+    override fun onDrawForeground(canvas: Canvas) {
+        super.onDrawForeground(canvas)
+        if (width <= 0 || height <= 0) return
+        val inset = stroke / 2f
+        val r = minOf(radius, minOf(width, height) * .5f)
+        bounds.set(inset, inset, width - inset, height - inset)
+        canvas.drawRoundRect(bounds, r - inset, r - inset, edge)
+        val rim = stroke + density / 2f
+        bounds.set(rim, rim, width - rim, height - rim)
+        if (r > rim) canvas.drawRoundRect(bounds, r - rim, r - rim, light)
+    }
+}
+
 internal fun MainActivity.card(block:LinearLayout.()->Unit){
-    val box=column().apply {background=round(cardTint,24);clipToOutline=true;setPadding(0,dp(3),0,dp(3));block()}
-    page.addView(box,lp().apply{bottomMargin=dp(12)})
+    if(couiHost?.group(block)==true)return
+    val box=LiquidGroup(this).apply(block)
+    // 允许系统阴影延伸到页面留白；分组自身仍按圆角裁切子内容。
+    page.clipChildren=false
+    page.addView(box,lp().apply{bottomMargin=dp(10)})
 }
 internal fun MainActivity.note(text:String){
+    if(emitCoui(Caption(text)))return
     val covered=pagePaper!=null
     page.addView(label(text,13,readableInk).apply{
         if(covered){background=round(alphaOf(bg,.88f),16);setPadding(dp(12),dp(9),dp(12),dp(9))}
@@ -67,6 +127,7 @@ internal fun MainActivity.note(text:String){
     },lp().apply{if(covered)bottomMargin=dp(12)})
 }
 internal fun MainActivity.bodyText(box:LinearLayout,text:String,size:Int=15,color:Int=muted){
+    if(emitCoui(Entry(title=text,danger=color==danger)))return
     box.addView(label(text,size,color).apply{setLineSpacing(dp(3).toFloat(),1f);setPadding(dp(18),dp(12),dp(18),dp(12))},lp())
 }
 private fun MainActivity.tileColor(icon:String):Int = when(icon){
@@ -76,13 +137,15 @@ private fun MainActivity.tileColor(icon:String):Int = when(icon){
     else->accent
 }
 internal fun MainActivity.line(box:LinearLayout,inset:Int=19){
+    if(coui)return
     if(box.childCount>0)box.addView(View(this).apply {setBackgroundColor(alphaOf(ink,if(dark).1f else .074f))},lp(-1,dp(.5f).coerceAtLeast(1)).apply{marginStart=dp(inset);marginEnd=dp(18)})
 }
 private fun MainActivity.captions(t:String,s:String,fg:Int)=column().apply{
     addView(label(t,16,fg,true),lp())
     if(s.isNotEmpty())addView(label(s,13,muted).apply{setLineSpacing(dp(2).toFloat(),1f)},lp().apply{topMargin=dp(4)})
 }
-internal fun MainActivity.row(box:LinearLayout,title:String,sub:String="",value:String="",icon:String="",enabled:Boolean=true,tint:Int=ink,action:(()->Unit)?=null){
+internal fun MainActivity.row(box:LinearLayout,title:String,sub:String="",value:String="",icon:String="",enabled:Boolean=true,tint:Int=ink,link:Boolean=false,marked:Boolean?=null,action:(()->Unit)?=null){
+    if(emitCoui(Entry(title,sub,value,icon,enabled,tint==danger,link,click=action,mark=marked!=null,checked=marked==true)))return
     line(box,if(icon.isEmpty())19 else 64)
     val r=horizontal().apply {
         minimumHeight=dp(if(sub.isEmpty())56 else 70);isEnabled=enabled;alpha=if(enabled)1f else .57f
@@ -101,15 +164,18 @@ internal fun MainActivity.row(box:LinearLayout,title:String,sub:String="",value:
     box.addView(r,lp())
 }
 internal fun MainActivity.toggle(box:LinearLayout,title:String,sub:String,checked:Boolean,enabled:Boolean=true,change:(Boolean)->Unit){
+    if(emitCoui(Entry(title,sub,enabled=enabled,toggle={ if(enabled && !busy)change(it) },checked=checked)))return
     line(box)
     val r=horizontal().apply {minimumHeight=dp(58);alpha=if(enabled)1f else .56f;setPadding(dp(18),dp(9),dp(17),dp(9))}
     r.addView(captions(title,sub,ink),lp(0,-2,1f).apply{marginEnd=dp(12)})
-    val sw=Switch(this).apply{
+    val sw=styleSwitch().apply{
         isChecked=checked;isEnabled=enabled;contentDescription=title;showText=false
-        switchMinWidth=dp(49);thumbDrawable=round(Color.WHITE,14).apply{setSize(dp(25),dp(25))}
-        trackDrawable=StateListDrawable().apply{
-            fun track(color:Int)=round(color,16).apply{setSize(dp(50),dp(29))}
-            addState(intArrayOf(android.R.attr.state_checked),track(accent));addState(intArrayOf(),track(mix(surface,ink,.23f)))
+        if(!glass){
+            switchMinWidth=dp(49);thumbDrawable=round(Color.WHITE,14).apply{setSize(dp(25),dp(25))}
+            trackDrawable=StateListDrawable().apply{
+                fun track(color:Int)=round(color,16).apply{setSize(dp(50),dp(29))}
+                addState(intArrayOf(android.R.attr.state_checked),track(accent));addState(intArrayOf(),track(mix(surface,ink,.23f)))
+            }
         }
         setOnCheckedChangeListener { button,newValue ->
             if(isEnabled && !busy)change(newValue)
@@ -121,14 +187,16 @@ internal fun MainActivity.toggle(box:LinearLayout,title:String,sub:String,checke
     box.addView(r,lp())
 }
 internal fun MainActivity.slider(box:LinearLayout,title:String,sub:String,value:Int,range:IntRange,step:Int=1,unit:String="",enabled:Boolean=true,change:(Int)->Unit){
+    if(emitCoui(RangeRow(title,sub,value,range,step,unit,enabled){ if(enabled && !busy)change(it) }))return
     line(box)
     val r=column().apply{setPadding(dp(18),dp(14),dp(18),dp(3));alpha=if(enabled)1f else .58f}
     val h=horizontal();h.addView(label(title,15,ink,true),lp(0,-2,1f))
     val valText=label("$value$unit",15,accent,true);h.addView(valText,lp(-2,-2));r.addView(h,lp())
     if(sub.isNotEmpty())r.addView(label(sub,13,muted),lp().apply{topMargin=dp(5)})
-    val seek=SeekBar(this).apply {
+    val seek=styleSeek().apply {
         max=((range.last-range.first)/step).coerceAtLeast(1);progress=((value-range.first)/step).coerceIn(0,max)
-        isEnabled=enabled;contentDescription=title;progressTintList=ColorStateList.valueOf(accent);thumbTintList=ColorStateList.valueOf(accent)
+        isEnabled=enabled;contentDescription=title
+        if(!glass){progressTintList=ColorStateList.valueOf(accent);thumbTintList=ColorStateList.valueOf(accent)}
         setOnSeekBarChangeListener(object:SeekBar.OnSeekBarChangeListener{
             var held=false
             override fun onProgressChanged(s:SeekBar,p:Int,fromUser:Boolean){
@@ -149,6 +217,7 @@ internal fun MainActivity.actionLabel(title:String,secondary:Boolean=false,enabl
         setOnClickListener{if(isEnabled)action()};setPadding(dp(12),dp(9),dp(12),dp(9))
     }
 internal fun MainActivity.button(title:String,enabled:Boolean=true,secondary:Boolean=false,action:()->Unit){
+    if(emitCoui(Action(title,enabled,secondary,action)))return
     page.addView(actionLabel(title,secondary,enabled,action),lp().apply{topMargin=dp(4);bottomMargin=dp(7)})
 }
 
