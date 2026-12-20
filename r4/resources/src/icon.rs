@@ -80,13 +80,20 @@ pub fn score_name(name: &[u8]) -> i32 {
     }
 }
 
-pub fn png_dim(head: &[u8]) -> Option<(i32, i32)> {
+/// Read the two fields written by R3 after an intact PNG signature and IHDR.
+/// Zero or negative dimensions are metadata, not a valid image. Use `png_dim`
+/// for selection; the raw fields are observable even when the C API returns 0.
+pub fn png_raw_dim(head: &[u8]) -> Option<(i32, i32)> {
     if !head.starts_with(b"\x89PNG\r\n\x1a\n") || head.get(12..16)? != b"IHDR" {
         return None;
     }
     let w = i32::from_be_bytes(head.get(16..20)?.try_into().ok()?);
     let h = i32::from_be_bytes(head.get(20..24)?.try_into().ok()?);
-    (w > 0 && h > 0).then_some((w, h))
+    Some((w, h))
+}
+
+pub fn png_dim(head: &[u8]) -> Option<(i32, i32)> {
+    png_raw_dim(head).filter(|&(w,h)| w > 0 && h > 0)
 }
 
 pub fn webp_dim(head: &[u8]) -> Option<(i32, i32)> {

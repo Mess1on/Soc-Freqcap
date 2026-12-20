@@ -114,3 +114,6 @@ PY
 # This is a supplementary state-machine check, not a closure of the official
 # registry or proof that production sf-sensors implements every legacy API.
 CC=/usr/bin/cc bash r4/oracle/adapt/check.sh
+# ABI results below include output buffers. This supplements but never
+# overwrites the official export ledger produced by rust-anything.
+CC=/usr/bin/cc bash r4/oracle/resources/check.sh

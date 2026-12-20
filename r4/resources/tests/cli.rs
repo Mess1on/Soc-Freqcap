@@ -199,6 +199,13 @@ fn pixel_scores_and_webp_formats() {
     let score = |n| score_pixels(b"res/a.png", &png(n, n));
     assert_eq!(png_dim(&png(64, 192)), Some((64, 192)));
     assert_eq!(png_dim(&png(64, 64)[..23]), None);
+    assert_eq!(sf_resources::png_raw_dim(&png(64, 64)[..23]), None);
+    for (w,h) in [(0,1),(1,0),(0,0)] {
+        let bytes = png(w,h);
+        assert_eq!(sf_resources::png_raw_dim(&bytes), Some((w as i32, h as i32)));
+        assert!(png_dim(&bytes).is_none());
+        assert_eq!(score_pixels(b"res/icon.png", &bytes), -1);
+    }
     assert_eq!(score(192), score(64));
     assert!(score(192) < score(144));
     assert_eq!((score(47), score(48), score(512), score(513)), (-1, 4, 1, -1));
