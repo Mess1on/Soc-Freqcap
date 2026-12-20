@@ -16,6 +16,7 @@ pub mod export;
 pub mod policy;
 pub mod lifecycle;
 pub mod daemon;
+mod service;
 pub const VERSION: &str = "2.6 R3 Down Only";
 
 pub fn mono_ms() -> i64 {
@@ -116,7 +117,16 @@ fn active(p:&Paths,kin:bool)->Option<String> {
 /// Recognized CLI calls return the legacy exit code, including missing data.
 /// Unported commands are delegated by the *migration front door* only.
 pub fn dispatch(p:&Paths,args:&[OsString])->Option<i32> {
-    let cmd=args.first()?.as_bytes();
+    let cmd=args.first().map_or(b"start".as_slice(),|a|a.as_bytes());
+    if matches!(cmd,b"start"|b"stop"|b"uninstall"|b"restart") {
+        let result=match cmd {
+            b"stop"=>lifecycle::request_stop(p,false),
+            b"uninstall"=>lifecycle::request_stop(p,true),
+            b"restart"=>lifecycle::restart(p),
+            _=>service::run(p),
+        };
+        return Some(match result {Ok(())=>0, Err(e)=>{eprintln!("socfreqd: {e}");1}});
+    }
     if matches!(cmd,b"label"|b"labels"|b"icon"|b"iconpath"|b"score") {return sf_resources::dispatch(args);}
     if matches!(cmd,b"gpu_boost_info"|b"ktune_info") {
         let argv=args.iter().map(|v|String::from_utf8_lossy(v.as_bytes()).into_owned()).collect::<Vec<_>>();

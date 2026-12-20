@@ -25,15 +25,15 @@ if sys.argv[1]=='project':setup()
 if sys.argv[1]=='wire':
     # Both the runtime and the generated migration door import the same crates.
     # The scalar itself is also called by the Rust implementation of `cores`.
-    cmds=['version','ai-context-version','status','ai-active-mode','icon','iconpath','label','labels','score','cores','monotonic','probe_min','cap-probe','export','probe']
+    cmds=['version','ai-context-version','status','ai-active-mode','icon','iconpath','label','labels','score','cores','monotonic','probe_min','cap-probe','export','probe','gpu_boost_info','ktune_info','stop','uninstall','restart','start']
     all_cmds=tomllib.loads((root/'rust/obligations-source.toml').read_text())['commands']
-    assert set(cmds)<=set(all_cmds)
+    assert len(cmds)==len(set(cmds))==21 and set(cmds)==set(all_cmds)
     cli('app','front-door',root,'--command',','.join(all_cmds))
     # The normal build/replay is mandatory after installing the function body;
     # `--no-check` on scaffold generation avoids running generated TODO code.
     cli('app','wire',root,'core-load-rs',*[v for cmd in cmds for v in ('--command',cmd)],'--no-check')
     d=root/'rust/app';u=d/'src/units/core_load.rs';assert 'unimplemented!' in u.read_text()
-    for name in ('runtime','core-crate','resources','events','device','diagnostics','foreground','sensors'):
+    for name in ('runtime','core-crate','resources','events','device','diagnostics','foreground','sensors','fas'):
         shutil.copytree(P('r4')/name,root/'rust'/name,ignore=shutil.ignore_patterns('target','.git'))
     cargo=d/'Cargo.toml';s=cargo.read_text();assert s.count('[dependencies]')==1
     cargo.write_text(s.replace('[dependencies]','[dependencies]\nsocfreqd-runtime = {path="../runtime"}'))

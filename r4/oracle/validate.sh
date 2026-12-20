@@ -5,7 +5,7 @@ set -euo pipefail
 mkdir -p out/r4
 # Independently lint/test each crate, collecting all failures in one run.
 err=0
-for module in resources device events diagnostics foreground sensors runtime; do
+for module in resources device events diagnostics foreground sensors fas runtime; do
  m="r4/$module/Cargo.toml"
  cargo test --manifest-path "$m" 2>&1 | tee "out/r4/$module-tests.txt" || err=1
  cargo clippy --manifest-path "$m" --all-targets -- -D warnings 2>&1 | tee "out/r4/$module-clippy.txt" || err=1

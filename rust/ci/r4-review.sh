@@ -26,7 +26,13 @@ $ra obligations --help >"$out/obligations-help.txt"
 $ra app lift --help >"$out/lift-help.txt"
 $ra rules "$root" >"$out/rules.txt"
 $ra analyze "$root" --lang c --whole-app --json >"$out/plan.json"
-$ra app record "$root" --name socfreqd --inputs "$out/inputs.jsonl" --no-traps --timeout 5 -- ./original | tee "$out/record.txt"
+cat r4/appcases.jsonl >>"$out/inputs.jsonl"
+# The only varying values here are elapsed seconds and process accounting.
+# Check actual times separately in cli_diff.py; do not normalize goals or event counts.
+$ra app record "$root" --name socfreqd --inputs "$out/inputs.jsonl" --no-traps --timeout 8 \
+  --normalize 'uptime=(?m)^[0-9]{3,12}$' --normalize 'duration=ms=[0-9]+' \
+  --normalize 'cpu_time=task_us=[0-9]+' --normalize 'switches=vcsw=[0-9]+' \
+  -- ./original | tee "$out/record.txt"
 $ra app replay "$root" | tee "$out/original.txt"
 $ra obligations "$root" --evidence --json >"$out/obligations.json"
 rc=0; $ra obligations "$root" --check --json >"$out/check.json" 2>"$out/check.err" || rc=$?

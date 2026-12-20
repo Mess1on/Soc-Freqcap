@@ -133,7 +133,8 @@ pub struct Daemon {
     scene:Scene,
     e:Engine,
     events:Watch,
-    stamp:Option<[u64;7]>,
+    fas:sf_fas::Observer,
+    stamp:Option<[u64;8]>,
     cfg:Config,
     started:i64,
     tick:u64,
@@ -149,22 +150,23 @@ pub struct Daemon {
 impl Daemon {
     pub fn claim(paths:&Paths)->io::Result<Self>{
         let owner=Owner::acquire(paths)?;
+        if paths.root == std::path::Path::new("/") {owner.register()?;}
         let mut engine=Engine::new(&paths.root)?;
         let pending=engine.recover()?;
         let cfg=Config::load(paths)?;
         let started=mono_ms();
         Ok(Self {owner,selector:Selector::default(),scene:Scene::Recovery,e:engine,
-            events:Watch::new(paths.root==std::path::Path::new("/")),stamp:None,cfg,started,tick:0,
+            events:Watch::new(paths.root==std::path::Path::new("/")),fas:sf_fas::Observer::default(),stamp:None,cfg,started,tick:0,
             retry_handoff:!pending.is_empty(),gpu:Report::default(),gpu_request:0,cpu:[Report::default();16],
             failures:0,cpu_after:[0;16],errors:[0;16],last_epoch:0})
     }
     /// A partial read cannot unlock the previous scene or reset pending state.
     fn reload(&mut self,p:&Paths)->bool {
-        let stamps=|| [p.config(),p.data.join("games.txt"),p.data.join("app_modes.conf"),p.data.join("app_categories.conf"),p.data.join("defaults/app_categories.conf"),p.data.join("defaults/app_categories_bal.conf"),p.data.join("ai_app_caps.conf")].map(|file|crate::stamp(&file));
+        let stamps=|| Config::identity(p);
         let before=stamps();
         if before[0]!=0 && self.stamp==Some(before) {self.failures=0;return true;}
         if let Ok(cfg)=Config::load(p) {
-            if stamps()==before && before[0]!=0 {
+            if stamps()==before && before[0]!=0 && cfg.valid_strategy() {
                 self.cfg=cfg;self.stamp=Some(before);self.failures=0;
                 self.cpu_after=[0;16];self.errors=[0;16];return true;
             }
@@ -185,12 +187,19 @@ impl Daemon {
     }
     fn permitted(&self,p:&Paths)->bool {
         self.owner.alive() && !lifecycle::stopping() && !lifecycle::blocked(p) &&
-        !p.data.join("pause").try_exists().unwrap_or(true) && self.cfg.fields.get("STRATEGY").is_none_or(|s|matches!(s,"cap"|"smart"))
+        !lifecycle::paused(p) && self.cfg.valid_strategy() && self.stamp==Some(Config::identity(p))
     }
-    pub fn step(&mut self,p:&Paths,input:&Input)->io::Result<String>{
+    pub(crate) fn prepare(&mut self,p:&Paths)->Option<&Config> {
+        (self.reload(p) && self.permitted(p)).then_some(&self.cfg)
+    }
+    pub(crate) fn stopping(&self)->bool {self.owner.should_stop()}
+    pub(crate) fn current_scene(&self)->Scene {self.scene}
+    pub(crate) fn device(&self)->&Engine {&self.e}
+    pub(crate) fn sampled(&mut self,p:&Paths,input:&Input,valid:bool)->io::Result<String>{
         if !self.owner.alive(){return Err(io::ErrorKind::AlreadyExists.into());}
-        let loaded=self.reload(p);
-        let next=if !self.permitted(p) || !loaded {Scene::Recovery}else{self.selector.classify(&self.cfg,input)};
+        let loaded=valid && self.permitted(p);
+        if valid && !loaded {self.failures=self.failures.saturating_add(1);}
+        let next=if !loaded {Scene::Recovery}else{self.selector.classify(&self.cfg,input)};
         self.commit_step(p,input,loaded,next)
     }
     fn commit_step(&mut self,p:&Paths,input:&Input,loaded:bool,next:Scene)->io::Result<String>{
@@ -208,7 +217,15 @@ impl Daemon {
             self.scene=Scene::Recovery;
             self.release()?;return Err(err);
         }
-        let text=self.status(input)?;
+        let game=if loaded && input.screen==Some(true) && self.scene==Scene::Game && input.confirmed && self.e.pending().is_empty() {
+            input.package.as_deref().filter(|s|self.cfg.is_game(s) && self.cfg.mode(s)!=Mode::Full)
+        }else{None};
+        let frame=self.fas.step(&p.root,self.cfg.raw(),game,input.now);
+        let mut text=self.status(input)?;
+        text.push_str(&frame.status);
+        if let Some(summary)=frame.history {
+            lifecycle::write_atomic(&p.runtime,"fas.last",summary.as_bytes())?;
+        }
         self.owner.publish(&text)?;Ok(text)
     }
     fn evaluate(&mut self,p:&Paths,input:&Input)->io::Result<()> {

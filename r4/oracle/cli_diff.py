@@ -43,3 +43,27 @@ with tempfile.TemporaryDirectory() as tmp:
         compare('icon',apk,'res/mipmap-xxhdpi/ic_launcher.png')
         compare('labels',stdin=f'com.demo\t{apk}\n'.encode())
 print('PASS',count,'R3/R4 command processes;',len(corpus),'resource names; exact stdout + stderr + exit')
+
+# Do not normalize the real elapsed time or accept placeholders. The native
+# replay only masks the three volatile counters after this numerical check.
+import re, time, difflib
+for program in (ref,new):
+    with tempfile.TemporaryDirectory() as cwd:
+        a=time.monotonic()
+        value=subprocess.check_output([program,'monotonic'],timeout=3,cwd=cwd)
+        assert int(a)<=int(value)<=int(time.monotonic()),value
+        a=time.monotonic()
+        raw=subprocess.check_output([program,'cap-probe','poll','1'],timeout=6,cwd=cwd)
+        seconds=time.monotonic()-a
+        match=re.fullmatch(rb'requested=poll backend=poll errno=0 ms=(\d+) seen=0 lost=0 mask=0 event_wakes=0 checks=\d+ poll_changes=\d+ task_us=(\d+) vcsw=(\d+)\n',raw)
+        assert match and 0.95<=seconds<=5 and 999<=int(match[1])<=int(seconds*1000)+3,raw
+        print('PASS',program.name,raw.decode().strip())
+# Keep protocol mismatches visible even before they join the strict corpus.
+for cmd in ('export','probe','gpu_boost_info','ktune_info','cores'):
+    def observe(prog):
+        with tempfile.TemporaryDirectory() as cwd:
+            return subprocess.run([prog,cmd],cwd=cwd,timeout=4,capture_output=True)
+    a=observe(ref);b=observe(new)
+    print('protocol',cmd,'same' if (a.returncode,a.stdout,a.stderr)==(b.returncode,b.stdout,b.stderr) else 'different')
+    if a.stdout!=b.stdout:
+        print('\n'.join(difflib.unified_diff(a.stdout.decode().splitlines(),b.stdout.decode().splitlines(),n=0))[:2400])
