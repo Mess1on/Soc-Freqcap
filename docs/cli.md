@@ -99,8 +99,8 @@ CPU 封顶 ±5%（四簇同步）、重启守护、暂停/恢复、停掉并还�
 ### 发新版要改的地方
 
 1. 同步 `module.prop`、原生守护和 App 的版本；`versionCode` 必须递增。
-2. 将同次构建的模块 ZIP 放入 `releases/`，更新 `update.json` 的 `zipUrl`、版本名和版本号。
-3. 更新 `CHANGELOG.md`，将源码、模块 ZIP 和更新清单一起提交。将同版 ZIP 和配套 APK 上传至 GitHub Releases，核对附件哈希；不要把独立 APK 提交到源码根目录。
+2. 将同次构建的模块 ZIP 和配套 APK 上传至 GitHub Releases，核对附件哈希；更新 `update.json` 的 `zipUrl`（指向 Release 附件）、版本名和版本号。
+3. 更新 `CHANGELOG.md`，将源码和更新清单一起提交。不要把模块 ZIP 或独立 APK 提交到源码树。
 
 ### 清单地址的选择
 

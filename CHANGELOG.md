@@ -2,7 +2,7 @@
 
 ## V2.6 Beta4 ｜ versionCode 26004
 
-**下载：[夸克网盘](https://pan.quark.cn/s/d5b3b91c03e2) · [模块 ZIP](https://github.com/Mess1on/Soc-Freqcap/raw/main/releases/Soc-Freqcap_V2.6_Beta4.zip) · [独立 App](https://github.com/Mess1on/Soc-Freqcap/releases/download/v2.6-beta4/Soc._V2.6_Beta4.apk)**
+**下载：[夸克网盘](https://pan.quark.cn/s/d5b3b91c03e2) · [模块 ZIP](https://github.com/Mess1on/Soc-Freqcap/releases/download/v2.6-beta4/Soc._V2.6_Beta4.zip) · [独立 App](https://github.com/Mess1on/Soc-Freqcap/releases/download/v2.6-beta4/Soc._V2.6_Beta4.apk)**
 
 - 分簇调节和应用分类改用 MHz 对照硬件最高频与所选频点，另列当前上限。预览按全局 CPU 最近档、分类和 GPU 向下选档；无频表时标注估算，缺少回读时不拿目标值代替。
 - 修复首次接管可能把临时 CPU 上限记成游戏恢复值的问题。核对调频域成员的 MSM 请求；提供频率请求监控的设备还要核对 sysfs 独立请求。无法确认时暂缓，不强行清除已有低上限。线程分配页的开关卡与高级调节卡之间恢复 12px 间距。
@@ -26,7 +26,7 @@
 
 ## V2.6 Beta3 ｜ versionCode 26003
 
-**V2.6 Beta3 下载：[夸克网盘](https://pan.quark.cn/s/de5805a9b272) · [GitHub 模块 ZIP](https://github.com/Mess1on/Soc-Freqcap/raw/main/releases/Soc-Freqcap_V2.6_Beta3.zip)**
+**V2.6 Beta3 下载：[夸克网盘](https://pan.quark.cn/s/de5805a9b272) · [GitHub 模块 ZIP](https://github.com/Mess1on/Soc-Freqcap/releases/download/v2.6-beta3/Soc._V2.6_Beta3.zip)**
 
 - 恢复管理器云更新。未带更新入口的本地测试包请先手动安装一次 GitHub 发布 ZIP。
 
@@ -66,14 +66,14 @@
 - 深度睡眠恢复为 Beta5 原脚本，保留原有 Doze 时序、消息和媒体保护与唤醒统计。
 - 修复滑条容器缺失时的样式异常和弹层圆角露黑；刷模块自动安装配套 App。
 
-安装包：[模块 ZIP](releases/Soc-Freqcap_V2.5.zip) · [控制端 APK](https://github.com/Mess1on/Soc-Freqcap/releases/download/v2.5/Soc-Freqcap_V2.5.apk)。两者请一起更新。
+安装包：[模块 ZIP](https://github.com/Mess1on/Soc-Freqcap/releases/download/v2.5/Soc-Freqcap_V2.5.zip) · [控制端 APK](https://github.com/Mess1on/Soc-Freqcap/releases/download/v2.5/Soc-Freqcap_V2.5.apk)。两者请一起更新。
 
 ## V2.5 Beta9 ｜ versionCode 25019
 
 - 日用内核调优恢复统一的 CPU 升／降频间隔预设，不依赖芯片表；SM8750/WALT 按实际节点识别。只保留「关闭／均衡／省电」，默认省电。
 - 移除底层 GPU 数值和按频率域自定义入口；保留 GPU Boost 开关。旧自定义档自动按省电使用，其他限频设置不变。
 
-安装包：[模块 ZIP](releases/Soc-Freqcap_V2.5_Beta9.zip) · [控制端 APK](https://github.com/Mess1on/Soc-Freqcap/releases/download/v2.5-beta9/Soc-Freqcap_V2.5_Beta9.apk)。
+安装包：[模块 ZIP](https://github.com/Mess1on/Soc-Freqcap/releases/download/v2.5-beta9/Soc-Freqcap_V2.5_Beta9.zip) · [控制端 APK](https://github.com/Mess1on/Soc-Freqcap/releases/download/v2.5-beta9/Soc-Freqcap_V2.5_Beta9.apk)。
 
 - **省电不再靠压更低**：保留现有 SoC 预设和 CPU/GPU 百分比。固定封顶不再把厂商瞬时低帽写回模块目标，也不反复写相同值；非决策温度采样降为约 15 秒一次，热控和智能模式的有效采样节奏不变。
 - **前台留余量**：内核预设仅调整升降频节奏，不再写前台任务组 `uclamp.max`；智能模式看到单核持续高负载时不因整机均值低而停在空闲档。可选辅助调速器默认关闭，低载稳定才最多收一个频点（10% 以内），高载、无效样本或换前台即撤。
