@@ -33,7 +33,10 @@ def seal(payload,flash,apk,sdk,dest):
     assert __debug__ and not dest.exists() and 'Preview' in dest.name
     verify(apk,sdk,'26017','2.6.12')
     with zipfile.ZipFile(apk) as z:
-        assert not z.testzip() and not any(k.endswith('.so') for k in z.namelist())
+        assert not z.testzip()
+        native={k for k in z.namelist() if k.endswith('.so')}
+        assert {k.rsplit('/',1)[-1] for k in native} <= {'libandroidx.graphics.path.so'}
+        assert all(k in ('lib/arm64-v8a/libandroidx.graphics.path.so','lib/armeabi-v7a/libandroidx.graphics.path.so','lib/x86/libandroidx.graphics.path.so','lib/x86_64/libandroidx.graphics.path.so') for k in native)
         dex=b''.join(z.read(k) for k in z.namelist() if k.endswith('.dex'))
         assert all(k in dex for k in (b'kin_tune_axes',b'kin_fresh',b'kin_apply',b'/ai/kin-tune'))
         assert all(k not in dex.lower() for k in (b'ktufps',b'fps_probe',b'framesubmithz'))

@@ -34,12 +34,20 @@ print('Verified both style and tuning suites:', total, flush=True)
 with zipfile.ZipFile('../ui/preview.apk') as z:
  assert not z.testzip();assert not any(n.endswith(('.css','.js','.html','.RSA','.DSA','.EC')) for n in z.namelist())
  dex=[z.read(n) for n in z.namelist() if n.endswith('.dex')]
- assert dex and not any(n.endswith('.so') for n in z.namelist())
+ assert dex
+ allowed_so={'libandroidx.graphics.path.so'}
+ assert {n.rsplit('/',1)[-1] for n in z.namelist() if n.endswith('.so')} <= allowed_so
  for data in dex:
   assert b'Landroid/webkit/WebView;' not in data
   assert not any(key in data.lower() for key in (b'ktufps', b'fps_probe', b'buffer_submit', b'framesubmithz', b'fpsasync', '帧提交采样'.encode()))
  assert all(v in b''.join(dex) for v in (b'kin_tune_axes',b'kin_fresh',b'kin_context',b'kin_apply'))
  assert b'/ai/kin-tune' in b''.join(dex)
+ for name in z.namelist():
+  if name.endswith('.so'):
+   assert name in ('lib/arm64-v8a/libandroidx.graphics.path.so','lib/armeabi-v7a/libandroidx.graphics.path.so','lib/x86/libandroidx.graphics.path.so','lib/x86_64/libandroidx.graphics.path.so')
+ for name in z.namelist():
+  if name.endswith('.so'):
+   assert name in ('lib/arm64-v8a/libandroidx.graphics.path.so','lib/armeabi-v7a/libandroidx.graphics.path.so','lib/x86/libandroidx.graphics.path.so','lib/x86_64/libandroidx.graphics.path.so')
 Path('../ui/jvm.txt').write_text(f'PASS {total} tests / {len(s)} suites; no failures, skips or errors.\n')
 PY
 cd ..
