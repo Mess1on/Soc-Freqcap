@@ -168,7 +168,7 @@ pub fn restart(p:&Paths)->io::Result<()> {
     use std::process::{Command,Stdio};
     use std::os::unix::process::CommandExt;
     if p.root!=Path::new("/") || blocked(p) {return Err(fail("restart unavailable"));}
-    let exe=fs::current_exe()?;
+    let exe=std::env::current_exe()?;
     let st=exe.symlink_metadata()?;
     if !st.is_file() || st.mode()&0o022!=0 || !super::same_object(&st,&fs::metadata("/proc/self/exe")?) {
         return Err(fail("unexpected executable"));

@@ -17,6 +17,8 @@ pub mod policy;
 pub mod lifecycle;
 pub mod daemon;
 mod service;
+#[cfg(test)]
+mod integration;
 pub const VERSION: &str = "2.6 R3 Down Only";
 
 pub fn mono_ms() -> i64 {
