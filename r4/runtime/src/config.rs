@@ -108,6 +108,14 @@ pub struct Config {
     pub interval:i32,
     pub grace:i32,
     pub boot:i32,
+    pub soff_interval:i32,
+    pub idle_interval:i32,
+    pub idle_current_ma:i32,
+    pub idle_hold:i32,
+    pub quiet_night:bool,
+    pub quiet_night_s:i32,
+    pub quiet_start:i32,
+    pub quiet_end:i32,
     pub profile:[i64;3],
     pub profile_id:String,
     pub app_profile:bool,
@@ -134,9 +142,18 @@ impl Config {
         let interval=f.number("INTERVAL",2,60,5);
         let grace=f.number("GAME_GRACE_SEC",interval,300,30);
         let boot=f.number("BOOT_FULL_S",0,600,60);
+        let soff_interval=f.number("SOFF_INTERVAL",5,300,15);
+        let idle_interval=f.number("IDLE_INTERVAL",10,300,30);
+        let idle_current_ma=f.number("IDLE_CURRENT_MA",20,2000,250);
+        let idle_hold=f.number("IDLE_HOLD_CYCLE",1,10,2);
+        let quiet_night=f.on("QUIET_NIGHT",true);
+        let quiet_night_s=f.number("QUIET_NIGHT_S",60,1800,300);
+        let quiet_start=f.number("QUIET_NIGHT_START",0,23,0);
+        let quiet_end=f.number("QUIET_NIGHT_END",0,23,7);
         let app_profile=f.on("APP_PROFILE",true);
         let (profile_id,profile)=profile(f,app_profile).unwrap_or_default();
-        Self {raw:String::new(),fields,strength,smart,cpu,fixed,gpu,fixed_gpu,interval,grace,boot,app_profile,
+        Self {raw:String::new(),fields,strength,smart,cpu,fixed,gpu,fixed_gpu,interval,grace,boot,
+              soff_interval,idle_interval,idle_current_ma,idle_hold,quiet_night,quiet_night_s,quiet_start,quiet_end,app_profile,
               games:BTreeSet::new(),modes:BTreeMap::new(),profile,profile_id,
               cat:[44,55,50,0,100,100].map(|n|([n;4],0)),members:BTreeMap::new(),stamp:0}
     }
@@ -145,7 +162,9 @@ impl Config {
         !self.fields.contains("STRATEGY") || matches!(self.fields.get("STRATEGY"),Some("cap"|"smart"))
     }
     pub(crate) fn identity(p:&Paths)->[u64;9] {
-        [p.config(),p.data.join("games.txt"),p.data.join("app_modes.conf"),p.data.join("app_categories.conf"),p.data.join("defaults/app_categories.conf"),p.data.join("defaults/app_categories_bal.conf"),p.data.join("ai_app_caps.conf"),p.module.join("app_categories.conf"),p.data.join("ai_app_caps_cap.conf")].map(|file|stamp(&file))
+        let mut ids=[p.config(),p.data.join("games.txt"),p.data.join("app_modes.conf"),p.data.join("app_categories.conf"),p.data.join("defaults/app_categories.conf"),p.data.join("defaults/app_categories_bal.conf"),p.data.join("ai_app_caps.conf"),p.module.join("app_categories.conf"),p.data.join("ai_app_caps_cap.conf")].map(|file|stamp(&file));
+        if p.data.join(".scene.pending").try_exists().unwrap_or(true) {ids[0]=0;}
+        ids
     }
     /// Format only an identity that was actually committed. In particular,
     /// the status writer must not stat a replacement and call it loaded.
@@ -168,6 +187,7 @@ impl Config {
         let snapshot = |path:&Path| snapshot(path, strict);
         let ids=Self::identity(p);
         let start=ids[0];
+        if p.data.join(".scene.pending").try_exists().unwrap_or(true) {return Err(invalid("scene transaction in progress"));}
         let bytes=snapshot(&p.config())?;
         let mut cfg=Self::parse(Fields::parse(&bytes));
         cfg.raw=bytes;
@@ -179,7 +199,7 @@ impl Config {
         let mut user=p.data.join("app_categories.conf");
         if !user.exists(){user=p.module.join("app_categories.conf");}
         cfg.categories(&snapshot(&defs)?,false);cfg.categories(&snapshot(&user)?,true);
-        let changed = if strict { ids != Self::identity(p) } else { start != stamp(&p.config()) };
+        let changed = if strict { ids != Self::identity(p) } else { start != stamp(&p.config()) || p.data.join(".scene.pending").exists() };
         if changed {return Err(invalid("configuration changed"));}
         Ok(cfg)
     }

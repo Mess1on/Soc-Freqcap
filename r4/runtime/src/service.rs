@@ -27,6 +27,8 @@ pub(crate) struct Sampler {
     pub(crate) sensors:Monitor,
     previous:(Option<String>,Option<bool>),
     snapshot:Option<[u64;9]>,
+    idle_cycles:i32,
+    parsed:Option<sf_sensors::Prepared>,
     overrides:crate::overrides::Overrides,
 }
 impl Sampler {
@@ -43,6 +45,8 @@ impl Sampler {
         if self.snapshot!=Some(identity) {
             self.foreground.invalidate();
             self.overrides=crate::overrides::Overrides::load(p,c,device)?;
+            self.idle_cycles=0;
+            self.parsed=sf_sensors::Prepared::parse(c.raw());
             self.snapshot=Some(identity);
         }
         self.foreground.set_acc(c.fields.on("FG_ACC",true));
@@ -71,7 +75,7 @@ impl Sampler {
         let daily=eligible && !scan;
         let category=if daily {c.category(name)} else {None};
         self.sensors.set_classified(category.is_some());
-        let sample=self.sensors.step(&p.root,c.raw(),ts,off,daily,changed);
+        let sample=self.sensors.step_prepared(&p.root,self.parsed.as_ref(),ts,off,daily,changed);
         let mut ai=[0;3];
         if daily && mode==Mode::Global && !camera && !focus.overlay {
             let row=self.overrides.limits(name);
@@ -91,9 +95,31 @@ impl Sampler {
         let mut input=Input{now:mono_ms(),screen:focus.screen_on,package:focus.package,confirmed,
             source:focus.source,boot,camera:scan,frame,sample,overlay_valid:self.overrides.verified && !focus.overlay};
         if self.foreground.changed(&p.root){input.confirmed=false;input.screen=None;}
+        let delay=if input.screen==Some(false) {
+            let light=sample.stat_power=="off" && (0..i64::from(c.idle_current_ma)).contains(&sample.current_ma);
+            self.idle_cycles=if light {self.idle_cycles.saturating_add(1)}else{0};
+            off_period(c,self.idle_cycles,local_hour())*1000
+        }else{self.idle_cycles=0;if game {410}else{350}};
         d.sampled(p,&input,Config::identity(p)==identity)?;
-        Ok(if off {1600} else if game {410} else {350})
+        Ok(if d.current_scene()==Scene::Recovery {500}else{delay})
     }
+}
+
+fn local_hour()->Option<i32>{
+    // Android's localtime_r uses the system timezone even on env_clear restart.
+    let mut tm=std::mem::MaybeUninit::<libc::tm>::uninit();
+    // SAFETY: the time pointer and output live until return. Only read on success.
+    unsafe {
+        let t=libc::time(std::ptr::null_mut());
+        if t<0 || libc::localtime_r(&t,tm.as_mut_ptr()).is_null(){return None;}
+        Some(tm.assume_init().tm_hour)
+    }
+}
+fn off_period(c:&Config,cycles:i32,hour:Option<i32>)->i32 {
+    let base=if cycles>=c.idle_hold {c.idle_interval}else{c.soff_interval};
+    let (start,end)=(c.quiet_start,c.quiet_end);
+    let night=hour.is_some_and(|h| if start>end {h>=start || h<end}else{(start..end).contains(&h)});
+    if c.quiet_night && night {base.max(c.quiet_night_s)}else{base}
 }
 
 pub(crate) fn run(p:&Paths)->io::Result<()> {
@@ -105,7 +131,18 @@ pub(crate) fn run(p:&Paths)->io::Result<()> {
         if daemon.device().topology()?.is_empty(){return Err(io::ErrorKind::NotFound.into());}
         while !daemon.stopping(){
             let delay=sampler.observe(p,&mut daemon)?;
-            if !daemon.stopping(){daemon.idle_once(p,delay)?;}
+            // Long patrols only defer full sampling. Poll the cheap stop,
+            // power and config signals separately. BOOTTIME includes suspend.
+            let deadline=elapsed_ms().saturating_add(i64::from(delay));
+            let mut left=delay;
+            while !daemon.stopping() {
+                let part=left.min(1600);
+                daemon.idle_once(p,part)?;
+                if delay<=1600 || daemon.stopping() || daemon.patrol_due(p)
+                    || !sampler.foreground.still_dark(&p.root,mono_ms()) {break;}
+                left=(deadline-elapsed_ms()).clamp(0,i64::from(left-part)) as i32;
+                if left==0 {break;}
+            }
         }
         Ok(())
     })();
@@ -118,6 +155,19 @@ pub(crate) fn run(p:&Paths)->io::Result<()> {
 mod tests {
     use super::*;
     use crate::config::Fields;
+    #[test]
+    fn every_night_window_and_idle_boundary(){
+        let mut c=Config::parse(Fields::parse("SOFF_INTERVAL=45\nIDLE_INTERVAL=90\nQUIET_NIGHT_S=600\n"));
+        for start in 0..24 {for end in 0..24 {for hour in 0..24 {
+            c.quiet_start=start;c.quiet_end=end;
+            let night=(hour+24-start)%24 < (end+24-start)%24;
+            for n in 0..=3 {
+                let base=if n>=2 {90}else{45};
+                assert_eq!(off_period(&c,n,Some(hour)),if night {600}else{base});
+                assert_eq!(off_period(&c,n,None),base);
+            }
+        }}}
+    }
     #[test]
     fn service_marker_controls_boot_window(){
         let root=std::env::temp_dir().join(format!("soc-boot-{}",std::process::id()));

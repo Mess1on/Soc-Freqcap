@@ -81,6 +81,13 @@ impl Observer {
         self.previous.as_ref() != Some(&Snapshot::read(&root, !self.ignore_acc))
     }
 
+    /// No foreground lookup or hardware writes. A missing or changing panel
+    /// must trigger a fresh foreground sample, not authorize a sleeping cap.
+    pub fn still_dark(&mut self,root:&Path,now:i64)->bool {
+        let Ok(root)=Root::new(root) else {return false;};
+        self.root==Some(root.id) && !self.screen.changed(&root) && self.screen.sample(&root,now,false)==Some(false)
+    }
+
     pub fn sample(&mut self, root: &Path, now_ms: i64, force: bool) -> Focus {
         self.sample_with_game(root, now_ms, force, |_| false)
     }

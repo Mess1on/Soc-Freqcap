@@ -173,7 +173,8 @@ impl Config {
             back: i64::from(n("PSI_BACK", 5, 600, 15)),
             up: n("ADAPT_UP_MAX", 0, 100, 15),
             down: n("ADAPT_DOWN_MAX", 0, 100, 30),
-            batt: yes("BATT_STEP"),
+            // Keep the factory opt-out. AUTO_BATT also gates legacy fixed caps.
+            batt: yes("BATT_STEP") && on("AUTO_BATT"),
             auto_batt: on("AUTO_BATT"),
             low,
             crit: if crit >= low { (low - 5).max(1) } else { crit },

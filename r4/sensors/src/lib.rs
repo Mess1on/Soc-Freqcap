@@ -123,6 +123,14 @@ impl Sample {
     }
 }
 
+/// Parsed once per accepted config generation. No sampled values or
+/// permissions are cached. The caller must invalidate on any input change.
+#[derive(Clone)]
+pub struct Prepared(Config);
+impl Prepared {
+    pub fn parse(raw:&str)->Option<Self> {Config::parse(raw).map(Self)}
+}
+
 /// One instance per daemon. Replacing the root starts an independent session.
 #[derive(Default)]
 pub struct Monitor {
@@ -150,8 +158,13 @@ impl Monitor {
     /// `daily=false` is game/full/handback, not an inference from GPU load.
     pub fn step(&mut self, root: &Path, cfg: &str, now_ms: i64, screen_off: bool,
                 daily: bool, fg_changed: bool) -> Sample {
+        self.step_prepared(root,Prepared::parse(cfg).as_ref(),now_ms,screen_off,daily,fg_changed)
+    }
+
+    pub fn step_prepared(&mut self, root:&Path, prepared:Option<&Prepared>, now_ms:i64,
+                         screen_off:bool, daily:bool, fg_changed:bool)->Sample {
         let mut s = Sample::default();
-        let (Some(fs), Some(c)) = (Root::new(root), Config::parse(cfg)) else {
+        let (Some(fs), Some(Prepared(c))) = (Root::new(root), prepared) else {
             *self = Self::default();
             return s;
         };
@@ -162,9 +175,9 @@ impl Monitor {
         if now_ms < 0 { return s; }
         let now = now_ms / 1000;
         let active = daily && !screen_off;
-        let changed = self.config.as_ref() != Some(&c);
+        let changed = self.config.as_ref() != Some(c);
         let edge = self.config.as_ref().is_some_and(|prev| prev.smart != c.smart);
-        if changed && self.config.as_ref().is_some_and(|old| !old.same_environment(&c)) {
+        if changed && self.config.as_ref().is_some_and(|old| !old.same_environment(c)) {
             self.smart.model.adopt();
         }
         let live = changed || (active && (fg_changed || self.off || c.smart || c.th_protect > 0 || self.last_c >= c.th_high - 8
@@ -178,24 +191,24 @@ impl Monitor {
             fs.read("proc/pressure/cpu", 1024).and_then(|v| Pressure::parse(&v))
         } else { None };
         s.psi_pct = pressure.map_or(-1, Pressure::percent);
-        self.energy.tick(&fs, &c, now_ms, screen_off, daily, &mut s);
-        self.adapt.tick(&c, now, active, pressure, &mut s);
+        self.energy.tick(&fs, c, now_ms, screen_off, daily, &mut s);
+        self.adapt.tick(c, now, active, pressure, &mut s);
         if edge { self.smart.strategy(c.smart); }
         let input = smart::Context {
             now_ms, screen_off, daily, fg_changed, classified, changed,
             waking: self.off && !screen_off,
         };
-        self.smart.model.battery(&c, &s);
-        if c.smart { self.smart.step(&fs, &c, input, &mut s); }
+        self.smart.model.battery(c, &s);
+        if c.smart { self.smart.step(&fs, c, input, &mut s); }
         if active {
             s.vendor = fs.vendor_caps();
             if c.smart { s.domains = self.smart.domains(); }
             s.measured_ms = if c.smart { self.smart.last_measurement() } else { self.thermal_ms };
         }
-        if c.tuning_valid { s.tuning = Some(self.smart.model.snapshot(&c, &s)); }
+        if c.tuning_valid { s.tuning = Some(self.smart.model.snapshot(c, &s)); }
         self.last = now_ms;
         self.off = screen_off;
-        self.config = Some(c);
+        if changed { self.config = Some(c.clone()); }
         s
     }
 }

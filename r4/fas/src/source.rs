@@ -36,7 +36,9 @@ fn open(parent: &File, name: &str, directory: bool) -> io::Result<File> {
     use std::os::fd::{AsRawFd, FromRawFd};
     let name = std::ffi::CString::new(name)?;
     let mut flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_NOFOLLOW;
-    if directory { flags |= libc::O_DIRECTORY; }
+    // Only traverse parent directories, never enumerate them. Android app
+    // sandboxes can search their ancestors without permission to list them.
+    if directory { flags |= libc::O_DIRECTORY | libc::O_PATH; }
     // SAFETY: a valid pinned directory, NUL-terminated component and read-only flags.
     let fd = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) };
     if fd < 0 { return Err(io::Error::last_os_error()); }

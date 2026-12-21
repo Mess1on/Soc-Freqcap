@@ -75,7 +75,8 @@ fn r3_downonly_then_game_and_full()->io::Result<()>{
         m.check("1900800","2112000","600000000");
         m.put(&format!("{C}/policy0/scaling_max_freq"),"1536000")?;
         let off=m.tick(&mut d,scene,900)?;
-        assert!(off.contains("state=game\n") && off.contains("cap_events=off\n"));
+        let expected=if scene=="dev.game" {"state=game\nreason=game\n"} else {"state=full\nreason=app_full\n"};
+        assert!(off.contains(expected) && off.contains("cap_events=off\n"));
         m.check("1536000","4608000","900000000");
         m.put(&format!("{C}/policy0/scaling_max_freq"),"1900800")?;
         assert!(d.finish()?.is_empty());
@@ -387,6 +388,83 @@ fn real_handoff_preempts_transient_hold() -> io::Result<()> {
         contains_all(&d.sampled(&m.0, &input, true)?, &[&format!("reason={reason}")]);
         m.check("3628800", "4608000", "900000000");
         assert!(d.finish()?.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn screen_policy_matrix_uses_real_observer() -> io::Result<()> {
+    for policy in ["cap", "uncap"] {
+        for mode in ["global", "keep", "soff", "full", "game"] {
+            let m=Mirror::kin()?;
+            fs::write(m.0.config(),format!("{CONF}SCREEN_POLICY={policy}\n"))?;
+            let pkg=if mode=="game" {"dev.game"}else{"dev.daily"};
+            m.put("proc/33/cmdline",pkg)?;
+            m.put(WM,&format!("mCurrentFocus=Window{{1 u0 {pkg}/.Main}}\n"))?;
+            m.put("data/adb/soc_freqcap/app_modes.conf",&format!("dev.daily={mode}\n"))?;
+            let mut d=Daemon::claim(&m.0)?;
+            let mut s=crate::service::Sampler::default();
+            let lit=m.observe(&mut d,&mut s)?;
+            if mode=="game" { contains_all(&lit,&["state=game","reason=game","soff_game=0","game_pkg=dev.game"]); }
+            if mode=="full" { contains_all(&lit,&["state=full","reason=app_full"]); }
+            m.put("sys/class/backlight/panel0-backlight/brightness","0\n")?;
+            m.put("dev/soc_freqcap/dumpsys_power","mWakefulness=Asleep\n")?;
+            for _ in 0..2 {
+                let off=m.observe(&mut d,&mut s)?;
+                contains_all(&off,&["screen=off","fg=-","game_pkg=-","kin_fresh=0"]);
+                no_kin_write(&off);
+                let keep=mode=="keep" || (policy=="cap" && mode=="global");
+                if keep {
+                    contains_all(&off,&["state=normal","soff_keep=1","soff_game=0"]);
+                    m.check("1900800","2112000","600000000");
+                }else{
+                    if mode=="game" {
+                        contains_all(&off,&["state=game","soff_game=1","reason=game"]);
+                        println!("DARK_FRAME_BEGIN\n{off}DARK_FRAME_END");
+                    }else{contains_all(&off,&["state=full","reason=screen","soff_game=0"]);}
+                    m.check("3628800","4608000","900000000");
+                }
+            }
+            assert!(d.finish()?.is_empty());
+            m.check("3628800","4608000","900000000");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn bad_gpu_never_hides_owner_or_authorizes_write() -> io::Result<()> {
+    for raw in [None,Some(""),Some("300000000 300000000"),Some("invalid"),Some("0 1"),Some("900000000 600000000 300000000")] {
+        let m=Mirror::kin()?;
+        let t=G.replace("max_gpuclk","gpu_available_frequencies");
+        if let Some(v)=raw {m.put(&t,v)?;} else {fs::remove_file(m.0.root.join(t))?;}
+        let mut d=Daemon::claim(&m.0)?;
+        let frame=m.observe(&mut d,&mut crate::service::Sampler::default())?;
+        let report=crate::export::report(&m.0,false)?;
+        contains_all(&report,&["alive=1","cpu_6=4608000"]);
+        if raw.is_some_and(|v|v.starts_with('9')) {
+            contains_all(&report,&["gpu_ok=1"]);
+        }else{
+            contains_all(&report,&["gpu_ok=0"]);no_kin_write(&frame);
+            m.check("1900800","2112000","900000000");
+        }
+        assert!(d.finish()?.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn incomplete_scene_transaction_never_loads() -> io::Result<()> {
+    let m=Mirror::new()?;
+    let p=&m.0;
+    for f in ["games.txt","app_categories.conf","app_modes.conf"] {
+        let mark=p.data.join(".scene.pending");
+        fs::create_dir(&mark)?;
+        fs::write(p.data.join(f),"dev.example\n")?;
+        assert!(crate::config::Config::load(p).is_err());
+        assert_eq!(crate::config::Config::identity(p)[0],0);
+        fs::remove_dir(mark)?;
+        assert!(crate::config::Config::load(p).is_ok());
     }
     Ok(())
 }

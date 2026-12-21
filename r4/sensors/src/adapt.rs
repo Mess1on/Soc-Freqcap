@@ -211,13 +211,16 @@ mod tests {
 
     #[test]
     fn strict_battery_steps_smart_gate_and_unknown_capacity() {
-        for (cfg, limit) in [("", 8), ("STRATEGY=smart\nAUTO_BATT=0", 0)] {
-            let c = Config::parse(&format!("BATT_STEP=1\nADAPT_DOWN_MAX=8\n{cfg}")).unwrap();
-            for (capacity, cut) in [(-1, 0_i32), (20, 0), (19, 5), (10, 5), (9, 15)] {
-                let mut s = Sample { capacity, ..Sample::default() };
-                Adapt::default().tick(&c, 5, true, None, &mut s);
-                assert_eq!((s.battery_cut, s.delta), (cut, -cut.min(limit)));
+        for strategy in ["cap","smart"] { for auto in 0..=1 { for step in 0..=1 {
+            let c=Config::parse(&format!("STRATEGY={strategy}\nAUTO_BATT={auto}\nBATT_STEP={step}\nADAPT_DOWN_MAX=8")).unwrap();
+            for (capacity, raw) in [(-1,0_i32),(0,15),(9,15),(10,5),(19,5),(20,0),(21,0),(100,0)] {
+                for charging in [false,true] {
+                    let mut s=Sample{capacity,charging,..Sample::default()};
+                    Adapt::default().tick(&c,5,true,None,&mut s);
+                    let cut=if charging || auto==0 || step==0 {0}else{raw};
+                    assert_eq!((s.battery_cut,s.delta),(cut,-cut.min(8)));
+                }
             }
-        }
+        }}}
     }
 }

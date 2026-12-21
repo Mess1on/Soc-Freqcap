@@ -94,37 +94,46 @@ ICON_ALGO=2
 # 输出工具
 die() { echo "E/$1" >&2; exit "${2:-1}"; }
 
-# 跨进程写锁：锁独立目录，不能锁会被 rename 替换的配置文件本身。
-# mkdir 是原子操作；kill -9 留下的锁由下一次调用按 pid 自动清理。
+# Serialize writers and legacy lock recovery on the stable data directory.
+# fd 8 is explicitly passed to flock (mksh sets CLOEXEC on shell descriptors).
 WRITE_LOCK="$DATA/.api-write.lock"
 _API_LOCK_HELD=0
 api_write_lock() {
-  _lk=$WRITE_LOCK
-  _i=0
-  while ! mkdir "$_lk" 2>/dev/null; do
-    _lp=""
-    [ -r "$_lk/pid" ] && read -r _lp < "$_lk/pid" 2>/dev/null
-    case "$_lp" in
-      ''|*[!0-9]*) ;;
-      *) [ -d "/proc/$_lp" ] || { rm -rf "$_lk" 2>/dev/null; continue; } ;;
-    esac
-    [ "$_i" -ge 100 ] && die "BUSY" 8
-    sleep 0.05 2>/dev/null || sleep 1
-    _i=$((_i + 1))
+  local n=0 owner now stamp
+  [ -d "$DATA" ] && [ ! -L "$DATA" ] || die WRITE 5
+  exec 8<"$DATA" || die WRITE 5
+  while ! flock -n 8 8>&8 2>/dev/null; do
+    n=$((n+1)); [ "$n" -lt 100 ] || die BUSY 8
+    sleep 0.05
   done
-  printf '%s\n' "$$" > "$_lk/pid" 2>/dev/null
+  if ! mkdir "$WRITE_LOCK" 2>/dev/null; then
+    [ -d "$WRITE_LOCK" ] && [ ! -L "$WRITE_LOCK" ] && [ ! -L "$WRITE_LOCK/pid" ] || die WRITE 5
+    owner=$(cat "$WRITE_LOCK/pid" 2>/dev/null)
+    case "$owner" in
+      ''|0*|*[!0-9]*)
+        now=$(date +%s) && stamp=$(stat -c %Y "$WRITE_LOCK") || die BUSY 8
+        case "$now:$stamp" in :*|*:|*[!0-9:]*) die BUSY 8 ;; esac
+        [ $((now-stamp)) -ge 30 ] || die BUSY 8 ;;
+      *) [ ! -d "/proc/$owner" ] || die BUSY 8 ;;
+    esac
+    [ "$(cat "$WRITE_LOCK/pid" 2>/dev/null)" = "$owner" ] || die BUSY 8
+    rm -f "$WRITE_LOCK/pid" && rmdir "$WRITE_LOCK" && mkdir "$WRITE_LOCK" || die BUSY 8
+  fi
+  printf '%s\n' "$$" > "$WRITE_LOCK/pid" || die WRITE 5
   _API_LOCK_HELD=1
-  # die() 和中断也释放锁；下一次进来不会反复清理正常退出的进程。
   trap 'api_write_unlock' EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
   trap 'exit 129' HUP
 }
 api_write_unlock() {
-  [ "$_API_LOCK_HELD" = "1" ] || return 0
-  rm -f "$WRITE_LOCK/pid" 2>/dev/null
-  rmdir "$WRITE_LOCK" 2>/dev/null
+  [ "$_API_LOCK_HELD" = 1 ] || return 0
+  if [ "$(cat "$WRITE_LOCK/pid" 2>/dev/null)" = "$$" ]; then
+    rm -f "$WRITE_LOCK/pid" && rmdir "$WRITE_LOCK"
+  fi
   _API_LOCK_HELD=0
+  flock -u 8 8>&8 2>/dev/null || :
+  exec 8<&-
 }
 
 # 从 conf 里取一个键的值。只认整行 "KEY=" 开头的，
@@ -199,6 +208,7 @@ is_governor() {
 # 包名：Android 包名的实际形态是 段(.段)+，段内允许字母数字下划线。
 # 这里比"没有非法字符"更严：必须含点，且不允许首尾点和连续点
 is_package() {
+  [ "${#1}" -le 255 ] || return 1
   case "$1" in
     ''|*[!A-Za-z0-9._]*) return 1 ;;
     *..*|.*|*.) return 1 ;;
@@ -375,7 +385,7 @@ st_status() {
     # export 已由核心查过锁与真实进程，旧 status 文件不能证明 daemon 仍在。
     if printf '%s\n' "$_hw" | grep -Fxq 'alive=0'; then break; fi
     [ -f "$_f" ] || continue
-    _st=$(grep -E '^(cap_only|cpu_downonly|cpu_control|min_control|cpu_goal_[0-9]+|cpu_result_[0-9]+|cap_events|cap_event_count|cap_event_lost|cap_event_errno|cap_event_wakes|cap_event_checks|cap_cpu_writes|cap_gpu_writes|walt_cap_active|walt_cap_pending|game_cap|state|screen|soff|soff_keep|soff_game|game_pkg|reason|fg|fgsrc|fgtype|alpha|acnf|abkt|app_mode|app_big|app_little|app_gpu|pid|capbe|dlt|batt|bcut|stall|psib|avg10|psiv|temp|skin|adpf|cur|pw|chg|psi|th|psifrz|strat|ntier|smart|fsm|prime|still|sup|cat|src|gsrc|fsmrs|fsmw|hr|hrv|hrs|hrh|catcpu|catgpu|lrn|lim|lmsrc|lmwhy|limt0|liml0|limt1|liml1|limt2|liml2|supup|supfall|supbusy|suprel|supstuck0|supstuck1|supstuck2|supstuck3|tick|fgprobe|gminw|cminw|cminf|cminpaused|cming|kt_active|kt_writes|lmwant|ta_(tune_api|state|why|scene|active|pending|maint|io|render|work|candidates)|gbo|gbo_src|gbo_detail|handoff_pending|learn_gen|learn_note|energy_mj|energy_seconds|stat_(power|meter|on_ms|off_ms|off_uah|idle_ms|idle_uah|trials|releases|sleep_caps|gpu_yields|cpu_ms)|telemetry_ms|relief|smart_cpu|smart_gpu|smart_temp|cpu_cap[0-9]+|gpu_cap|gpu_result|kin_protocol|kin_profile|kin_tune_axes|kin_fresh|kin_loaded|kin_overlay|smart_tuning_protocol|battery_bias|learn_progress|learn_rate|learning_weight|fsm_bounds|fsm_learn|fas_(api|tune_api|mode|state|reason|fps|frames|avg|low|policy|base|target|actual|effective|pending|exclusive|last_pkg|last_fps|last_avg|last_low|last_frames|last_reason|last_applied|at))=' "$_f" 2>/dev/null | tr '\000' '?')
+    _st=$(grep -E '^(sf_options|cap_only|cpu_downonly|cpu_control|min_control|cpu_goal_[0-9]+|cpu_result_[0-9]+|cap_events|cap_event_count|cap_event_lost|cap_event_errno|cap_event_wakes|cap_event_checks|cap_cpu_writes|cap_gpu_writes|walt_cap_active|walt_cap_pending|game_cap|state|screen|soff|soff_keep|soff_game|game_pkg|reason|fg|fgsrc|fgtype|alpha|acnf|abkt|app_mode|app_big|app_little|app_gpu|pid|capbe|dlt|batt|bcut|stall|psib|avg10|psiv|temp|skin|adpf|cur|pw|chg|psi|th|psifrz|strat|ntier|smart|fsm|prime|still|sup|cat|src|gsrc|fsmrs|fsmw|hr|hrv|hrs|hrh|catcpu|catgpu|lrn|lim|lmsrc|lmwhy|limt0|liml0|limt1|liml1|limt2|liml2|supup|supfall|supbusy|suprel|supstuck0|supstuck1|supstuck2|supstuck3|tick|fgprobe|gminw|cminw|cminf|cminpaused|cming|kt_active|kt_writes|lmwant|ta_(tune_api|state|why|scene|active|pending|maint|io|render|work|candidates)|gbo|gbo_src|gbo_detail|handoff_pending|learn_gen|learn_note|energy_mj|energy_seconds|stat_(power|meter|on_ms|off_ms|off_uah|idle_ms|idle_uah|trials|releases|sleep_caps|gpu_yields|cpu_ms)|telemetry_ms|relief|smart_cpu|smart_gpu|smart_temp|cpu_cap[0-9]+|gpu_cap|gpu_result|kin_protocol|kin_profile|kin_tune_axes|kin_fresh|kin_loaded|kin_overlay|smart_tuning_protocol|battery_bias|learn_progress|learn_rate|learning_weight|fsm_bounds|fsm_learn|fas_(api|tune_api|mode|state|reason|fps|frames|avg|low|policy|base|target|actual|effective|pending|exclusive|last_pkg|last_fps|last_avg|last_low|last_frames|last_reason|last_applied|at))=' "$_f" 2>/dev/null | tr '\000' '?')
     [ -n "$_st" ] && break
   done
   if [ -n "$_st" ]; then
@@ -1208,6 +1218,20 @@ list_installed() {
   return 0
 }
 
+# Count entries as read by the guard, not just installed apps or raw lines.
+scene_fits() {
+  LC_ALL=C awk -v kind="$1" -v add="${3:-}" '
+    function item(v) {
+      gsub(/^[[:space:]]+|[[:space:]]+$/,"",v)
+      if (v!~/^#/ && index(v,".") && (kind=="categories" || !seen[v]++)) n++
+    }
+    kind=="games" { for(i=1;i<=length($0);i+=255)item(substr($0,i,255));next }
+    { p=index($0,"=");if (!p) next; k=substr($0,1,p-1);gsub(/^[ \t]+|[ \t]+$/,"",k)
+      if(kind=="modes") item(k)
+      else if(tolower(k)~/^(video|social|reading|news|audio|tool)$/)item(substr($0,p+1)) }
+    END { if(add!="")item(add);exit (n>512) }' "$2"
+}
+
 list_add() {
   _p=${1:-}
   is_package "$_p" || die "BAD_PKG"
@@ -1216,6 +1240,7 @@ list_add() {
   if tr -d '\r' < "$LIST" | grep -q -F -x -- "$_p"; then
     printf 'DUP %s\n' "$_p"
   else
+    scene_fits games "$LIST" "$_p" || die LIMIT 8
     # 名单末行没有换行时先补一个，否则新包名会和末行粘成 com.a.bcom.c.d：
     ensure_final_newline "$LIST"
     printf '%s\n' "$_p" >> "$LIST" || die "WRITE" 5
@@ -1409,6 +1434,7 @@ modes_set() {
     printf 'OK %s=%s\n' "$_p" "$_v"
     return 0
   fi
+  scene_fits modes "$MODES" "$_p" || die LIMIT 8
   ensure_final_newline "$MODES"
   printf '%s=%s\n' "$_p" "$_v" >> "$MODES" || die "WRITE" 5
   printf 'OK %s=%s\n' "$_p" "$_v"
@@ -1562,20 +1588,53 @@ cat_move() {
   is_package "$_p" || die "BAD_PKG"
   case "$_c" in video|social|reading|news|audio|none) ;; *) die "BAD_CAT" ;; esac
   _cat_init
-  tr -d '\r' < "$CAT" | awk -v p="$_p" '
-    {
-      i = index($0, "=")
-      if (i > 1) {
-        k = substr($0, 1, i - 1); v = substr($0, i + 1)
-        if ((k == "video" || k == "social" || k == "reading" || k == "news" || k == "audio") && v == p) next
-      }
-      print
-    }' | write_atomic "$CAT" || die "WRITE" 5
-  if [ "$_c" != none ]; then
-    ensure_final_newline "$CAT"
-    printf '%s=%s\n' "$_c" "$_p" >> "$CAT" || die "WRITE" 5
-  fi
-  printf 'OK %s=%s\n' "$_p" "$_c"
+  (
+    tmp=$(mktemp "$DATA/.cat.XXXXXX") || die WRITE 5
+    trap 'rm -f "$tmp"' EXIT
+    awk -v p="$_p" -v cat="$_c" '
+      {sub(/\r$/,"");split($0,v,"="); if(v[1]~/^(video|social|reading|news|audio)$/ && v[2]==p)next;print}
+      END{if(cat!="none")print cat "=" p}' "$CAT" > "$tmp" || die WRITE 5
+    [ "$_c" = none ] || scene_fits categories "$tmp" || die LIMIT 8
+    chmod 0644 "$tmp" && mv -f "$tmp" "$CAT" || die WRITE 5
+    printf 'OK %s=%s\n' "$_p" "$_c"
+  )
+}
+
+# A published journal is an incomplete transaction. Keep original copies
+# until either the whole update or the whole rollback is confirmed.
+SCENE_TX="$DATA/.scene.pending"
+scene_restore() {
+  local k dst tx=$SCENE_TX
+  [ "$_API_LOCK_HELD" = 1 ] && [ -d "$tx" ] && [ ! -L "$tx" ] || return 1
+  for k in modes categories games; do
+    case "$k" in modes) dst=$MODES ;; categories) dst=$CAT ;; games) dst=$LIST ;; esac
+    [ ! -L "$dst" ] && [ ! -L "$tx/$k.old" ] || return 1
+    if [ -f "$tx/$k.old" ]; then
+      cmp -s "$tx/$k.old" "$dst" && continue
+      cp -p "$tx/$k.old" "$tx/$k.back" && mv -f "$tx/$k.back" "$dst" &&
+        cmp -s "$tx/$k.old" "$dst" || return 1
+    elif [ -f "$tx/$k.absent" ]; then
+      rm -f "$dst" || return 1
+    else return 1; fi
+  done
+  scene_retire
+}
+scene_retire() {
+  local trash
+  trash=$(mktemp -d "$DATA/.retired.XXXXXX") || return 1
+  mv "$SCENE_TX" "$trash/done" && [ ! -e "$SCENE_TX" ] || return 1
+  rm -rf "$trash";return 0
+}
+scene_backup() {
+  local k=$1 dst=$2
+  [ ! -L "$dst" ] || return 1
+  if [ -e "$dst" ];then
+    [ -f "$dst" ] && cp -p "$dst" "$_stage/$k.old" && cmp -s "$dst" "$_stage/$k.old"
+  else : > "$_stage/$k.absent"; fi
+}
+scene_publish() {
+  local k=$1 dst=$2
+  mv -f "$SCENE_TX/$k" "$dst" && [ ! -e "$SCENE_TX/$k" ] && [ -f "$dst" ]
 }
 
 # 应用场景由模块保存。分批 UI 请求也只改一次每份名单，避免逐包抢锁。
@@ -1584,7 +1643,12 @@ app_scene_set() {
   case "$_scene" in none|game|video|social|reading|news|audio) ;; *) die "BAD_CAT" ;; esac
   [ "$#" -ge 1 ] && [ "$#" -le 300 ] || die "BAD_ARGS"
   for _pkg in "$@"; do is_package "$_pkg" || die "BAD_PKG"; done
-  _cat_init || die "WRITE" 5
+  _cat_in=$CAT
+  if [ ! -e "$CAT" ]; then
+    _cat_in=$DATA/defaults/app_categories.conf
+    [ -f "$_cat_in" ] || _cat_in=$CAT_DEFAULT
+    [ -f "$_cat_in" ] || _cat_in=/dev/null
+  fi
   _pkgs="$*"
   _list_in=/dev/null; _modes_in=/dev/null
   [ ! -f "$LIST" ] || _list_in=$LIST
@@ -1614,14 +1678,24 @@ app_scene_set() {
          if (tolower(k) !~ /^(video|social|reading|news|audio|tool)$/ || !(v in chosen)) print
        }
        END { if (scene ~ /^(video|social|reading|news|audio)$/) for(i=1;i<=n;i++) if (!seen[a[i]]++) print scene "=" a[i] }
-     ' "$CAT" > "$_stage/categories" &&
-     chmod 0644 "$_stage/games" "$_stage/modes" "$_stage/categories" &&
-     mv -f "$_stage/modes" "$MODES" && mv -f "$_stage/categories" "$CAT" &&
-     mv -f "$_stage/games" "$LIST"; then
-    rmdir "$_stage"
+     ' "$_cat_in" > "$_stage/categories" &&
+     chmod 0644 "$_stage/games" "$_stage/modes" "$_stage/categories"; then
+    case "$_scene" in
+      game) scene_fits games "$_stage/games" || { rm -rf "$_stage";die LIMIT 8; } ;;
+      none) ;;
+      *) scene_fits categories "$_stage/categories" || { rm -rf "$_stage";die LIMIT 8; } ;;
+    esac
+    scene_backup modes "$MODES" && scene_backup categories "$CAT" && scene_backup games "$LIST" &&
+      [ ! -e "$SCENE_TX" ] && mv "$_stage" "$SCENE_TX" && [ -d "$SCENE_TX" ] || {
+        rm -rf "$_stage";die WRITE 5;
+      }
+    if ! { scene_publish modes "$MODES" && scene_publish categories "$CAT" &&
+           scene_publish games "$LIST" && scene_retire; }; then
+      scene_restore || die RECOVERY 5
+      die WRITE 5
+    fi
   else
-    rm -rf "$_stage"
-    die "WRITE" 5
+    rm -rf "$_stage";die WRITE 5
   fi
   printf 'OK %s\n' "$#"
 }
@@ -1979,11 +2053,15 @@ cmd_pkg() {
 cmd_pkg_dir() { printf '%s\n' "$PKG_DIR"; }
 
 cmd_ovr_clear() {
-  rm -f "$OVR" 2>/dev/null
-  [ -f "$BIN" ] && "$BIN" restart >/dev/null 2>&1
+  if [ -e "$OVR" ] || [ -L "$OVR" ]; then
+    rm -f "$OVR" && [ ! -e "$OVR" ] && [ ! -L "$OVR" ] || die WRITE 5
+    if [ -x "$BIN" ] && [ ! -e "$PAUSE" ] && [ ! -L "$PAUSE" ] &&
+       [ ! -e "$SAFEMODE" ] && ! module_disabled && daemon_is 1; then
+      start_daemon || die START 7
+    fi
+  fi
   printf 'OK ovr_clear\n'
 }
-
 
 cmd_ovr_show() {
   printf 'ovr=%s\n' "$([ -f "$OVR" ] && echo 1 || echo 0)"
@@ -2067,9 +2145,9 @@ _ds_start() {
   mkdir -p "$RUN" 2>/dev/null
   rm -f "$DS_PID" 2>/dev/null
   if command -v setsid >/dev/null 2>&1; then
-    setsid sh "$DS_SH" >/dev/null 2>&1 < /dev/null &
+    setsid sh "$DS_SH" 8<&- >/dev/null 2>&1 < /dev/null &
   else
-    nohup sh "$DS_SH" >/dev/null 2>&1 < /dev/null &
+    nohup sh "$DS_SH" 8<&- >/dev/null 2>&1 < /dev/null &
   fi
   # 等它写出 pid：页面紧接着就会读 alive，差这一下会显示成"守护没在跑"。
   _i=0
@@ -2176,9 +2254,9 @@ cmd_ds_set() {
       # 关深睡后把永久豁免/push/IM 补进系统 Doze 白名单，
       if [ -f "$DS_SH" ]; then
         if command -v setsid >/dev/null 2>&1; then
-          setsid sh "$DS_SH" --keep >/dev/null 2>&1 < /dev/null &
+          setsid sh "$DS_SH" 8<&- --keep >/dev/null 2>&1 < /dev/null &
         else
-          nohup sh "$DS_SH" --keep >/dev/null 2>&1 < /dev/null &
+          nohup sh "$DS_SH" 8<&- --keep >/dev/null 2>&1 < /dev/null &
         fi
       fi
     fi
@@ -2279,7 +2357,10 @@ require_startable() {
 
 # 只查核心确认的存活值，不信残留的 status PID。
 daemon_is() {
-  _live=$("$BIN" export 2>/dev/null) || return 1
+  case "$("$BIN" version 2>/dev/null)" in
+    'socfreqd 2.6 R4 '*) _live=$("$BIN" owner-status 2>/dev/null) || _live=$("$BIN" export 2>/dev/null) || return 1 ;;
+    *) _live=$("$BIN" export 2>/dev/null) || return 1 ;;
+  esac
   printf '%s\n' "$_live" | grep -Fxq "alive=$1"
 }
 wait_for_daemon() {
@@ -2291,15 +2372,39 @@ wait_for_daemon() {
   done
   return 1
 }
+watchdog_start() {
+  [ "$DATA" = /data/adb/soc_freqcap ] && [ -f "$ROOT/service.sh" ] || return 0
+  [ ! -e "$PAUSE" ] && [ ! -e "$SAFEMODE" ] && ! module_disabled || return 0
+  sh "$ROOT/service.sh" --monitor 8<&- </dev/null >/dev/null 2>&1
+}
+cmd_recover_stalled() {
+  local old=$1 beat now
+  case "$old" in ''|0*|1|*[!0-9]*) die BAD_ARGS ;; esac
+  [ "$_API_LOCK_HELD" = 1 ] && [ "$DATA" = /data/adb/soc_freqcap ] &&
+    [ "$ROOT" = /data/adb/modules/soc_freqcap ] && [ -z "$AI_ROOT" ] &&
+    [ ! -e "$PAUSE" ] && [ ! -L "$PAUSE" ] || die PAUSED 8
+  require_startable
+  [ "$(cat "$DATA/socfreqd.lock")" = "$old" ] && [ "$(pidof socfreqd)" = "$old" ] &&
+    [ "$(cat /proc/"$old"/comm)" = socfreqd ] && [ "$BIN" -ef "/proc/$old/exe" ] &&
+    grep -Fxq "pid=$old" /dev/soc_freqcap/status && daemon_is 1 || die OWNER_CHANGED 8
+  if [ -f "$RUN/heartbeat" ]; then
+    beat=$(cat "$RUN/heartbeat"); now=$("$BIN" monotonic) || die OWNER_CHANGED 8
+    case "$now:$beat" in :*|*:|*[!0-9:]*) die OWNER_CHANGED 8 ;; esac
+    [ $((now-beat)) -gt 90 ] || return 0
+  fi
+  [ "$(cat "$DATA/socfreqd.lock")" = "$old" ] || die OWNER_CHANGED 8
+  require_startable
+  [ ! -e "$PAUSE" ] && start_daemon || die START 7
+}
 start_daemon() {
   if [ "$ROOT" = /data/adb/ap/modules/soc_freqcap ] && [ ! -x /data/adb/modules/soc_freqcap/socfreqd ]; then
     # 部分 APatch 布局没有 modules 别名，旧核心 restart 会 exec 到编译时路径。
     touch "$PAUSE" 2>/dev/null || return 1
     "$BIN" stop >/dev/null 2>&1 && daemon_is 0 || return 1
     rm -f "$PAUSE" 2>/dev/null || return 1
-    (exec nohup "$BIN" start >/dev/null 2>&1 </dev/null) &
+    (exec nohup "$BIN" start 8<&- >/dev/null 2>&1 </dev/null) &
   else
-    "$BIN" restart >/dev/null 2>&1 || return 1
+    "$BIN" restart 8<&- >/dev/null 2>&1 || return 1
   fi
   wait_for_daemon 1
 }
@@ -2307,7 +2412,8 @@ cmd_start() {
   require_startable
   [ ! -f "$PAUSE" ] || die "PAUSED" 8
   start_daemon || die "START" 7
-  _ds_start
+  _ds_start 8<&-
+  watchdog_start || die MONITOR 7
   printf 'OK started\n'
 }
 cmd_stop() {
@@ -2372,7 +2478,8 @@ cmd_resume() {
     [ "$_was_paused" = 0 ] || touch "$PAUSE" 2>/dev/null
     die "START" 7
   fi
-  _ds_start
+  _ds_start 8<&-
+  watchdog_start || die MONITOR 7
   printf 'OK started\n'
 }
 cmd_ping()    { printf 'PONG\n'; }
@@ -3021,10 +3128,17 @@ esac
 case "${1:-}" in
   conf_sync|conf_set|conf_set_many|conf_import_many|ai_apply|ai_app_apply|ai_cap_apply|kin_apply|preset_apply|games_add|games_del|fas_game|\
   modes_set|modes_del|cat_set|cat_set_many|cat_move|app_scene_set|reset_all|pkg|ovr_clear|ds_set|\
-  ds_white_add|ds_white_del|ds_seed_builtin|start|stop|restart|pause|resume|safemode_off|reconcile_owner)
+  ds_white_add|ds_white_del|ds_seed_builtin|start|stop|restart|pause|resume|safemode_off|reconcile_owner|recover_stalled|scene_recover)
     api_write_lock ;;
 esac
 
+if [ -e "$SCENE_TX" ] || [ -L "$SCENE_TX" ]; then
+  case "${1:-}" in
+    stop|pause) ;;
+    *) [ "$_API_LOCK_HELD" = 1 ] || api_write_lock
+       if [ -e "$SCENE_TX" ]; then scene_restore || die RECOVERY 5; fi ;;
+  esac
+fi
 case "${1:-}" in
   ping)       cmd_ping ;;
   status)     st_status ;;
@@ -3092,6 +3206,8 @@ case "${1:-}" in
   ds_white_del) cmd_ds_white_del "${2:-}" ;;
   start)      cmd_start ;;
   stop)       cmd_stop ;;
+  scene_recover) printf 'OK recovered\n' ;;
+  recover_stalled) cmd_recover_stalled "${2:-}" ;;
   reconcile_owner) cmd_reconcile_owner "${2:-}" ;;
   restart)    cmd_restart ;;
   pause)      cmd_pause ;;

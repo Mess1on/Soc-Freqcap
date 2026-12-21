@@ -109,6 +109,7 @@ pub fn report(p:&Paths,probe:bool)->std::io::Result<String> {
     else {headers(&mut b,p,&cfg);backend(&mut b);b.push_str(&cores::report(p,false));}
     cpu_rows(&mut b,p,&cfg,&e,&topo,probe);
     if probe {b.push_str("=== cap backend ===\n");backend(&mut b);b.push_str("=== GPU ===\n");}
-    gpu_rows(&mut b,p,&cfg,e.gpu()?,probe);
+    // GPU 探测失败不应吞掉 CPU/进程状态；以不可用行降级，写入端仍会拒绝。
+    gpu_rows(&mut b,p,&cfg,e.gpu().ok().flatten(),probe);
     Ok(b)
 }

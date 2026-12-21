@@ -132,10 +132,13 @@ pub fn clean_shutdown(owner:&Owner,engine:&mut Engine)->io::Result<()> {
 pub fn request_stop(paths:&Paths,uninstall:bool)->io::Result<()> {
     quiesce(paths,uninstall,false)
 }
+fn cooperative(err:&io::Error)->bool {
+    matches!(err.raw_os_error(),Some(libc::ENOSYS | libc::ESRCH))
+}
 fn quiesce(paths:&Paths,uninstall:bool,restart:bool)->io::Result<()> {
     private(&paths.data)?;
     let pid=current_owner(paths).filter(|&n|n!=std::process::id() as i32);
-    if !uninstall {write_atomic(&paths.data,"pause",b"")?;}
+    if !uninstall || (pid.is_some() && !blocked(paths)) {write_atomic(&paths.data,"pause",b"")?;}
     if let Some(n)=pid {
         if paths.root!=Path::new("/") {return Err(fail("fixture never signals a process"));}
         // Pin the process before the second identity check so PID reuse can
@@ -143,15 +146,24 @@ fn quiesce(paths:&Paths,uninstall:bool,restart:bool)->io::Result<()> {
         use std::os::fd::{FromRawFd,OwnedFd};
         // SAFETY: pidfd_open takes scalar arguments; success returns a new fd.
         let fd=unsafe{libc::syscall(libc::SYS_pidfd_open,n,0)};
-        if fd<0{return Err(io::Error::last_os_error());}
-        // SAFETY: this PID fd was created above and has no other owner.
-        let pidfd=unsafe{OwnedFd::from_raw_fd(fd as i32)};
-        if current_owner(paths)==Some(n) {
-            // SAFETY: pidfd names the verified same-executable process. A null
-            // siginfo sends a normal TERM; no user memory is read or retained.
-            let rc=unsafe{libc::syscall(libc::SYS_pidfd_send_signal,pidfd.as_raw_fd(),libc::SIGTERM,std::ptr::null::<libc::siginfo_t>(),0)};
-            if rc!=0{return Err(io::Error::last_os_error());}
-            if !uninstall {println!("sent SIGTERM to pid {n}");}
+        if fd<0 {
+            // Older Android kernels may not expose pidfd. The pause marker is
+            // already durable; fall back to cooperative shutdown and keep the
+            // same owner/lock verification below. Never fall back to kill(pid).
+            let e=io::Error::last_os_error();
+            if !cooperative(&e){return Err(e);}
+        } else {
+            // SAFETY: this PID fd was created above and has no other owner.
+            let pidfd=unsafe{OwnedFd::from_raw_fd(fd as i32)};
+            if current_owner(paths)==Some(n) {
+                // SAFETY: pidfd names the verified same-executable process. A null
+                // siginfo sends a normal TERM; no user memory is read or retained.
+                let rc=unsafe{libc::syscall(libc::SYS_pidfd_send_signal,pidfd.as_raw_fd(),libc::SIGTERM,std::ptr::null::<libc::siginfo_t>(),0)};
+                if rc!=0 {
+                    let err=io::Error::last_os_error();
+                    if !cooperative(&err){return Err(err);}
+                }else if !uninstall {println!("sent SIGTERM to pid {n}");}
+            }
         }
     }else if !uninstall {println!("not running");}
     let limit=std::time::Instant::now()+Duration::from_secs(5);
@@ -211,6 +223,13 @@ mod tests {
         let p=Paths::at(&std::env::temp_dir().join(format!("sf-life-{test}-{}",std::process::id())));
         fs::create_dir(&p.root).unwrap();fs::create_dir_all(p.data.parent().unwrap()).unwrap();
         fs::create_dir_all(p.runtime.parent().unwrap()).unwrap();p
+    }
+    #[test]
+    fn pidfd_error_policy(){
+        for code in 1..=255 {
+            let result=cooperative(&io::Error::from_raw_os_error(code));
+            assert_eq!(result,code==libc::ESRCH || code==libc::ENOSYS);
+        }
     }
     #[test]
     fn same_inode_lock_heartbeat_and_bounded_status(){

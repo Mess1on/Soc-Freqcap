@@ -155,6 +155,7 @@ pub fn dispatch(p:&Paths,args:&[OsString])->Option<i32> {
     }
     let mut out=io::stdout().lock();
     match cmd {
+        b"owner-status" => {let _=writeln!(out,"alive={}",u8::from(current_owner(p).is_some()));}
         b"version" => {let _=writeln!(out,"socfreqd {VERSION}");}
         b"status" => {
             let bytes=single(&p.status(),8191);

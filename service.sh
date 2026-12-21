@@ -26,6 +26,13 @@ DATA=/data/adb/soc_freqcap
 LOCK="$DATA/socfreqd.lock"
 PAUSE="$DATA/pause"
 HB="$DATA/run/heartbeat"
+SAFEMODE="$DATA/safemode"
+allowed() {
+  for marker in "$PAUSE" "$SAFEMODE" "$MODDIR/disable" "$MODDIR/remove"; do
+    [ ! -e "$marker" ] && [ ! -L "$marker" ] || return 1
+  done
+  return 0
+}
 DS_PID="$DATA/run/dsleep.pid"
 DS_SH="$MODDIR/scripts/deep_sleep.sh"
 
@@ -48,14 +55,13 @@ fi
 # tools/safemode.sh 是它的开关。
 [ -f "$DATA/safemode" ] && exit 0
 
-# 连续短启动保护：只有“换了 boot_id 且距上次启动 <120s”才计数。
-# 同一个 boot 里管理器重跑 service.sh（热安装/重启用户空间）不算重启，
-# 不会因为后台清理任务被杀而误累计；两次正常重启间隔超过 2 分钟也重置。
-BOOT_GUARD="$DATA/boot_guard"
-_same_boot=0
-_bid=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
-_now=$(date +%s 2>/dev/null)
-if [ -n "$_bid" ] && [ -n "$_now" ]; then
+# 再次恢复只补监护；不能延长满血窗口或改短启动记录。
+boot_guard() {
+  BOOT_GUARD="$DATA/boot_guard"
+  _same_boot=0
+  _bid=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
+  _now=$(date +%s 2>/dev/null)
+  [ -n "$_bid" ] && [ -n "$_now" ] || { rm -f "$DATA/run/boot_boost_until"; return 0; }
   _old=$(cat "$BOOT_GUARD" 2>/dev/null)
   _obid=${_old%% *}
   _rest=${_old#* }
@@ -64,13 +70,14 @@ if [ -n "$_bid" ] && [ -n "$_now" ]; then
   case "$_ots" in ''|*[!0-9]*) _ots=0 ;; esac
   case "$_ocnt" in ''|*[!0-9]*) _ocnt=0 ;; esac
   if [ "$_bid" = "$_obid" ]; then
-    _cnt=$_ocnt
+    _same_boot=1; return 0
   elif [ "$_ots" -gt 0 ] && [ "$_now" -gt "$_ots" ] &&
        [ $((_now - _ots)) -lt 120 ]; then
     _cnt=$((_ocnt + 1))
   else
     _cnt=1
   fi
+  rm -f "$DATA/run/boot_boost_until"
   printf '%s %s %s\n' "$_bid" "$_now" "$_cnt" > "$BOOT_GUARD" 2>/dev/null
   if [ "$_cnt" -ge 3 ]; then
     : > "$DATA/safemode" 2>/dev/null
@@ -78,13 +85,13 @@ if [ -n "$_bid" ] && [ -n "$_now" ]; then
       >> "$DATA/service.log" 2>/dev/null
     exit 0
   fi
-fi
+}
 
 # 开机先清一次旧版本留下的冻结：冻结功能已移除，但升级上来的机器可能还留着
 # 账本或 socfreq_ds 组。那些进程会一直停着、收不到消息 —— 深睡开关关着也一样，
 # 因为清理解冻和"要不要深睡"是两件事，必须无条件做。
-if [ -f "$DATA/run/freeze.saved" ] || [ -d /dev/freezer/socfreq_ds ] \
-   || [ -d /sys/fs/cgroup/apps/socfreq_ds ]; then
+if [ "${1:-}" != --monitor ] && { [ -f "$DATA/run/freeze.saved" ] || [ -d /dev/freezer/socfreq_ds ] \
+   || [ -d /sys/fs/cgroup/apps/socfreq_ds ]; }; then
   ( . "$DS_SH" >/dev/null 2>&1; ds_freeze_restore_if_any; ds_ops_restore_if_any ) >/dev/null 2>&1
 fi
 
@@ -109,32 +116,24 @@ echo "===== service.sh $(date '+%m-%d %H:%M:%S' 2>/dev/null) ====="
 alive() {
   [ -f "$LOCK" ] || return 1
   PID=$(cat "$LOCK" 2>/dev/null)
-  case "$PID" in ''|*[!0-9]*) return 1 ;; esac
+  case "$PID" in ''|0*|1|*[!0-9]*) return 1 ;; esac
   [ -d "/proc/$PID" ] || return 1
   # pid 可能已被系统回收给别的进程，再确认一下进程名
-  [ -r "/proc/$PID/comm" ] && grep -q socfreqd "/proc/$PID/comm" 2>/dev/null
+  [ -r "/proc/$PID/comm" ] && grep -Fxq socfreqd "/proc/$PID/comm" 2>/dev/null
 }
 
 # KernelSU hot-install can replace the inode while the old worker keeps its
 # flock and a healthy heartbeat. Treat that as a stale owner, not as alive.
 # Handoff is cooperative and verified by api.sh; no kill-by-name fallback.
 reconcile_stale_owner() {
-  [ -x "$DAEMON" ] || return 0
-  [ -f "$LOCK" ] || return 0
-  _p=$(cat "$LOCK" 2>/dev/null)
-  case "$_p" in ''|*[!0-9]*) return 0 ;; esac
-  [ -d "/proc/$_p" ] || return 0
-  [ "$(cat "/proc/$_p/comm" 2>/dev/null)" = socfreqd ] || return 0
-  _disk=$(stat -Lc '%d:%i' "$DAEMON" 2>/dev/null) || return 0
-  _proc=$(stat -Lc '%d:%i' "/proc/$_p/exe" 2>/dev/null) || _proc=
-  _link=$(readlink "/proc/$_p/exe" 2>/dev/null)
-  [ "$_link" = "$DAEMON" ] && [ "$_proc" = "$_disk" ] && return 0
-  [ "$_link" = "$DAEMON (deleted)" ] || [ "$_proc" != "$_disk" ] || return 0
-  echo "stale executable owner $_p; requesting verified handoff"
-  "$MODDIR/api.sh" reconcile_owner "$_p" || {
-    echo "stale owner handoff failed; leaving the existing owner intact"
-    return 1
-  }
+  local _disk _proc
+  _disk=$(stat -Lc '%d:%i' "$DAEMON" 2>/dev/null) || return 1
+  _proc=$(stat -Lc '%d:%i' "/proc/$PID/exe" 2>/dev/null) || return 1
+  [ -n "$_disk" ] && [ "$_disk" = "$_proc" ] && return 0
+  [ "$(readlink "/proc/$PID/exe")" = "$DAEMON (deleted)" ] || return 1
+  allowed && sh "$MODDIR/api.sh" reconcile_owner "$PID" || return 1
+  # The old PID is no longer evidence. Re-sample before any further action.
+  return 2
 }
 
 # 心跳过期：没有文件 / 读不到 mtime / 超过 90 秒。
@@ -207,6 +206,7 @@ ds_alive() {
 }
 
 ds_start() {
+  allowed || return 0
   [ -f "$DS_SH" ] || return 0
   # 外部墓碑已接管冻结/Doze：本模块不再拉起深睡进程，避免抢白名单。
   if [ -d "/data/adb/modules/NoActive" ] || [ -d "/data/adb/modules/noactive" ]; then
@@ -225,6 +225,7 @@ ds_start() {
     }' "$DATA/dsleep.conf" 2>/dev/null)
   [ "$_e" = "1" ] || return 0
   ds_alive && return 0
+  allowed || return 0
   rm -f "$DS_PID" 2>/dev/null
   if command -v setsid >/dev/null 2>&1; then
     setsid sh "$DS_SH" >/dev/null 2>&1 < /dev/null &
@@ -238,6 +239,13 @@ ds_start() {
 # 拖住排在本模块之后的所有 service；等开机的轮询最长 150×2+5 秒，
 # 只把 while true 挪进子 shell 不够。
 (
+  mkdir -p "$DATA/run" || exit 1
+  # /data is a private stable directory. Use different inodes for API and
+  # supervisor. No deleting by age, no inherited lock in a detached worker.
+  exec 9<"$DATA/run" || exit 1
+  flock -n 9 9>&9 || exit 0
+  if [ "${1:-}" != --monitor ]; then
+  boot_guard
   # 等开机完成，让厂商调度先跑起来，本模块再接管。
   # 守护写 sysfs 前必须先拿到原始值快照，否则还原的是已被自己改过的值。
   i=0
@@ -248,12 +256,12 @@ ds_start() {
   "$SLEEP" 5
   # 等包管理器就绪再补装。旧包的数据不会被卸载或清除。
   [ ! -f "$MODDIR/remove" ] && [ ! -f "$MODDIR/disable" ] &&
-    [ -f "$MODDIR/.apk_pending" ] && sh "$MODDIR/scripts/install_app.sh" "$MODDIR"
+    [ ! -e "$SAFEMODE" ] && [ -f "$MODDIR/.apk_pending" ] && sh "$MODDIR/scripts/install_app.sh" "$MODDIR"
 
   # 深睡关闭时，永久豁免/push/IM 仍要落到系统 Doze 白名单。
   # 旧迁移撤掉了微信/QQ，white= 只在 ds_enter 里加；不补这一步，
   # 熄屏后通知会被系统 Doze 压到维护窗口甚至直接丢。
-  if [ -f "$DATA/dsleep.conf" ] && [ -f "$DS_SH" ]; then
+  if allowed && [ -f "$DATA/dsleep.conf" ] && [ -f "$DS_SH" ]; then
     _ds_en=$(awk '
       /^[[:space:]]*enable[[:space:]]*=/ {
         v=$0; sub(/^[^=]*=/, "", v); sub(/#.*/, "", v);
@@ -276,7 +284,9 @@ ds_start() {
   # 值为 0 时不写文件，表示用户在页面上明确关掉；最终判定在守护（再查 cfg.boot_full_s > 0）。
   case "$BOOT" in ''|*[!0-9]*) BOOT=60 ;; esac
   [ "$BOOT" -gt 600 ] && BOOT=600
-  if [ "$BOOT" -gt 0 ]; then
+  if [ "$BOOT" -eq 0 ] || ! allowed; then
+    rm -f "$DATA/run/boot_boost_until"
+  elif [ "$_same_boot" = 0 ] && [ -n "$_bid" ]; then
     UP=$(cut -d' ' -f1 /proc/uptime 2>/dev/null | cut -d. -f1)
     case "$UP" in ''|*[!0-9]*) UP='' ;; esac
     if [ -n "$UP" ]; then
@@ -286,41 +296,42 @@ ds_start() {
     fi
   fi
 
-  # 看门狗：以守护每轮写的心跳 mtime 为准，超过 90s 没更新就拉起。
-  # 进程还活着但主循环卡死时，先 kill 旧进程，避免清掉锁文件后跑出两个实例。
-  # socfreqd 用 flock 保证单实例，但 flock 只在同一把锁文件上有效。
-  # 深度睡眠守护独立成进程，没有心跳文件，只按 pid/cmdline 看护。
-  ds_start
-  reconcile_stale_owner || exit 0
-  while true; do
-    # 入口那次 remove 判断只挡"已经标记卸载后又被调起"这一种情况。
-    # 真正会漏的是另一种：开机时正常装好了，用户在跑着的时候去卸载，
-    # 管理器只是写一个 remove 标记文件，等下次重启才真删目录。
-    # uninstall.sh 会杀掉守护和深睡进程，但本看门狗还在 60 秒一轮地转，
-    # 心跳文件被删后 stale 立刻为真 → 一分钟内又把守护拉起来继续写频率，
-    # 用户看到的就是"模块删了还在限频"。所以在子 shell 里退出（不影响别的模块）。
-    [ -f "$MODDIR/remove" ] && exit 0
-    [ -f "$MODDIR/disable" ] && exit 0
-    if [ ! -f "$PAUSE" ] && stale; then
-      if alive; then
-        PID=$(cat "$LOCK" 2>/dev/null)
-        case "$PID" in ''|*[!0-9]*) ;; *) kill -9 "$PID" 2>/dev/null ;; esac
-        "$SLEEP" 1
-      fi
-      # 锁文件/心跳失真时，pidof 再兜一层：已有 socfreqd 就绝不重复 fork。
-      if ! "$PIDOF" socfreqd >/dev/null 2>&1; then
-        # 只清空、不删除：删了会换 inode，旧守护若还没退干净（D 状态/kill -9 失败）
-        # 仍锁着旧文件，新守护再建同名文件就是两把锁 → 两个守护同时巡检。
-        [ -f "$LOCK" ] && : > "$LOCK" 2>/dev/null
-        # 带上设备时区：bionic 的 localtime 认 TZ，不传就按 UTC 打日志，
-        # 日志时间会比本地差整个时区，看起来像"日志停在几小时前"。
-        TZ=$(getprop persist.sys.timezone 2>/dev/null)
-        [ -n "$TZ" ] && export TZ
-        nohup "$DAEMON" start >/dev/null 2>&1 </dev/null &
-      fi
+  fi
+  # Only the verified owner may be asked to stop. A dead owner does not
+  # need a heartbeat timeout. Never truncate the worker lock from here.
+  _suspect=; _delay=5
+  while [ -d "$MODDIR" ] && [ ! -e "$MODDIR/remove" ] && [ ! -e "$MODDIR/disable" ]; do
+    if ! allowed; then
+      _suspect=; "$SLEEP" 15; continue
     fi
-    [ ! -f "$PAUSE" ] && ds_start
+    if [ -d "$DATA/.scene.pending" ]; then
+      sh "$MODDIR/api.sh" scene_recover 9<&- || { "$SLEEP" 10; continue; }
+    fi
+    if alive; then
+      reconcile_stale_owner 9<&- || {
+        _suspect=; "$SLEEP" "$_delay"; [ "$_delay" -ge 60 ] || _delay=$((_delay+5)); continue
+      }
+      _delay=5
+      if stale; then
+        # Never hard-kill on a missing first frame. Require two stale
+        # observations of the same process and revalidate under the API lock.
+        if [ "$_suspect" = "$PID" ] && allowed; then
+          sh "$MODDIR/api.sh" recover_stalled "$PID" 9<&- || echo 'worker not verified; retrying'
+        fi
+        _suspect=$PID
+      else
+        _suspect=
+        allowed && ds_start 9<&-
+      fi
+    else
+      _suspect=
+      if ! "$PIDOF" socfreqd >/dev/null 2>&1 && allowed && [ -x "$DAEMON" ]; then
+        TZ=$(getprop persist.sys.timezone 2>/dev/null); [ -z "$TZ" ] || export TZ
+        nohup "$DAEMON" start 9<&- >/dev/null 2>&1 </dev/null &
+      fi
+      "$SLEEP" 5;continue
+    fi
     "$SLEEP" 60
   done
-) &
+) </dev/null &
 exit 0

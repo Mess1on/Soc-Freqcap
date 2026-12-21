@@ -76,7 +76,7 @@ impl Scene {
     fn applies(self)->bool {matches!(self,Self::Normal|Self::ScreenCap)}
     fn state(self)->&'static str {
         match self {Self::Normal|Self::ScreenCap=>"normal",Self::Recovery=>"recovery",
-            Self::FocusGap|Self::Unknown=>"unknown",_=>"game"}
+            Self::FocusGap|Self::Unknown=>"unknown",Self::Game=>"game",_=>"full"}
     }
     fn reason(self)->&'static str {
         match self {Self::Normal|Self::ScreenCap=>"-",Self::Game=>"game",Self::Full=>"app_full",Self::Boot=>"boot",Self::Camera=>"camera",Self::Off=>"screen",Self::Unknown=>"unknown",Self::FocusGap=>"focus_wait",Self::Recovery=>"config"}
@@ -96,13 +96,31 @@ pub struct Input {
     pub overlay_valid:bool,
 }
 #[derive(Default)]
-pub struct Selector {missing_since:Option<i64>,game:bool,previous:String}
+pub struct Selector {missing_since:Option<i64>,game:bool,previous:String,daily:String}
 impl Selector {
     pub fn classify(&mut self,c:&Config,input:&Input)->Scene {
+        // Darkness hides the foreground. Never manufacture a new name or
+        // reuse a torn observation, a game, a full-app or camera exit.
+        if input.screen==Some(false) {
+            self.missing_since=None;
+            if self.game {return Scene::Game;}
+            if self.daily.is_empty() || input.boot || input.camera || c.is_game(&self.daily) {
+                return Scene::Off;
+            }
+            let keep=match c.mode(&self.daily) {
+                Mode::Full|Mode::Soff=>false,
+                Mode::Keep=>true,
+                _=>match c.fields.get("SCREEN_POLICY") {
+                    Some("cap")=>true, Some("uncap")=>false,
+                    _=>!c.fields.on("SCREEN_UNCAP",false),
+                },
+            };
+            return if keep {Scene::ScreenCap}else{Scene::Off};
+        }
+        self.daily.clear();
         let Some(name)=input.package.as_deref().filter(|s|crate::config::valid_package(s)) else {
             self.missing_since=None;
-            if self.game{return Scene::Game;}
-            return if input.screen==Some(false){Scene::Off}else{Scene::Unknown};
+            return if self.game {Scene::Game}else{Scene::Unknown};
         };
         // FSM 5 describes demand, not permission to restore Max.
         if c.is_game(name) {
@@ -119,10 +137,8 @@ impl Selector {
         let mode=c.mode(name);
         if mode==Mode::Full {return Scene::Full;}
         if input.camera {return Scene::Camera;}
-        if input.screen==Some(false) {
-            return if mode==Mode::Soff || (mode!=Mode::Keep && (c.fields.on("SCREEN_UNCAP",false) || c.fields.get("SCREEN_POLICY")==Some("uncap"))) {Scene::Off}else{Scene::ScreenCap};
-        }
         if input.screen!=Some(true) || !input.confirmed {return Scene::Unknown;}
+        if !input.frame.camera {self.daily.push_str(name);}
         Scene::Normal
     }
 }
@@ -267,6 +283,9 @@ impl Daemon {
         if !self.reload(p) || !self.permitted(p) { return None; }
         Some((&self.cfg, &self.e, self.stamp?))
     }
+    pub(crate) fn patrol_due(&self,p:&Paths)->bool {
+        self.retry_handoff || self.stamp!=Some(Config::identity(p))
+    }
     pub(crate) fn stopping(&self)->bool {self.owner.should_stop()}
     pub(crate) fn current_scene(&self)->Scene {self.scene}
     pub(crate) fn device(&self)->&Engine {&self.e}
@@ -274,7 +293,12 @@ impl Daemon {
         if !self.owner.alive(){return Err(io::ErrorKind::AlreadyExists.into());}
         let loaded=valid && self.permitted(p);
         if valid && !loaded {self.failures=self.failures.saturating_add(1);}
-        let next=if !loaded {Scene::Recovery}else{self.selector.classify(&self.cfg,input)};
+        let next=if !loaded {
+            self.selector.daily.clear();Scene::Recovery
+        }else{self.selector.classify(&self.cfg,input)};
+        let next=if next==Scene::ScreenCap && (!self.scene.applies() || self.e.pending().records==0 || self.retry_handoff) {
+            self.selector.daily.clear();Scene::Off
+        }else{next};
         self.commit_step(p,input,loaded,next)
     }
     fn commit_step(&mut self,p:&Paths,input:&Input,loaded:bool,next:Scene)->io::Result<String>{
@@ -324,6 +348,9 @@ impl Daemon {
         self.events.stats.checks+=1;
         for policy in policies {
             let i=policy.id as usize;
+            if self.scene==Scene::ScreenCap && !self.e.owns_cpu_request(policy.id) {
+                self.cpu[i]=Report::default();continue;
+            }
             let min=self.e.cpu(policy.id)?.min_khz.unwrap_or(0);
             let target=input.frame.cpu(&self.cfg,&policy,min);
             if self.cpu[i].goal!=target { self.cpu_after[i]=0;self.errors[i]=0; }
@@ -344,6 +371,7 @@ impl Daemon {
         }
         if self.scene==Scene::Normal{self.events.arm(now,goals);}else{self.events.suspend();}
         self.gpu=Report::default();self.gpu_request=0;
+        if self.scene==Scene::ScreenCap && !self.e.owns_gpu_request(){return Ok(());}
         if let Ok(Some(g))=self.e.gpu(){
             match input.frame.gpu(&self.cfg,&g) {
                 GpuPlan::Invalid=>self.gpu.result="invalid",
@@ -430,7 +458,12 @@ impl Daemon {
         let pending=self.e.pending();
         let holding=self.scene==Scene::FocusGap;
         let restoring=self.retry_handoff || (!holding && !self.scene.applies() && !pending.is_empty());
-        let pkg=input.package.as_deref().filter(|v|crate::config::valid_package(v)).unwrap_or("-");
+        let pkg=input.package.as_deref().filter(|v|input.screen==Some(true) && crate::config::valid_package(v)).unwrap_or("-");
+        let game=self.scene==Scene::Game;
+        let game_pkg=if game && input.confirmed && self.cfg.is_game(pkg) {pkg}else{"-"};
+        let game_off=game && input.screen!=Some(true);
+        let _=writeln!(out,"sf_options=1\nsoff_game={}\ngame_pkg={game_pkg}\nsoff_keep={}",
+            u8::from(game_off),u8::from(self.scene==Scene::ScreenCap));
         let src=if input.source.len()<32 && input.source.bytes().all(|b|b.is_ascii_alphabetic() || b==b'_') {&input.source}else{"sys"};
         let category=input.frame.category.and_then(|i|crate::config::GROUPS.get(i)).copied().unwrap_or("-");
         let active=self.scene.applies() && !restoring && self.failures==0;
@@ -484,7 +517,7 @@ impl Daemon {
         let journal_ok=!restoring && !pending.walt && !pending.msm && !pending.mtk && !pending.fault
             && pending.masked==0 && pending.settling==0;
         let gpu_clamp=result=="lower" || (measured>0 && measured<goal);
-        let blocked=!journal_ok || gpu_clamp || matches!(result,"pending"|"unconfirmed");
+        let blocked=!journal_ok || gpu_clamp || gpu.is_none() || matches!(result,"pending"|"unconfirmed"|"invalid");
         self.kin_status(&mut out,paths,input,KinReadback{
             policies:&policies,rows:&rows,gpu:gpu.as_ref(),blocked,
         });

@@ -114,6 +114,13 @@ impl Engine {
         })
     }
 
+    // Gate off-screen patrols by a pre-existing confirmed request per axis.
+    pub fn owns_cpu_request(&self, id:u32)->bool {
+        self.journal.rows.iter().any(|r|r.cpu && cpu::id(&r.path)==Some(id) && r.valid() && r.until==0)
+    }
+    pub fn owns_gpu_request(&self)->bool {
+        self.journal.rows.iter().any(|r|!r.cpu && r.valid() && r.until==0)
+    }
     pub fn set_screen_off(&mut self, off: bool) {
         if self.screen_off != off {
             self.samples.fill(None);
