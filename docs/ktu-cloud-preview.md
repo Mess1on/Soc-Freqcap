@@ -21,10 +21,10 @@
 
 ```sh
 python3 -B -m unittest discover -s server -v
-sh src/test_ai_context.sh
-sh src/test_ai_apply.sh
-node src/test_ui_parity.js
-NODE_PATH=/path/to/node_modules node src/test_cloud_ui.js
+sh legacy/c-reference/src/test_ai_context.sh
+sh legacy/c-reference/src/test_ai_apply.sh
+node legacy/c-reference/src/test_ui_parity.js
+NODE_PATH=/path/to/node_modules node legacy/c-reference/src/test_cloud_ui.js
 ```
 
 涉及模型、认证、幂等和账本的服务端约定见[后端说明](../server/README.md)。主机测试不代表已在真机上验收。

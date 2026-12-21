@@ -16,9 +16,9 @@
 在仓库根目录运行。Shell 测试需要 `rg`；WebUI 测试使用 Node.js 和 jsdom 26.x，在本地模拟模块、前台负载和云端响应，不连接模型服务。
 
 ```sh
-sh src/test_ai_context.sh
-sh src/test_ai_apply.sh
-NODE_PATH=/path/to/node_modules node src/test_cloud_ui.js
+sh legacy/c-reference/src/test_ai_context.sh
+sh legacy/c-reference/src/test_ai_apply.sh
+NODE_PATH=/path/to/node_modules node legacy/c-reference/src/test_cloud_ui.js
 ```
 
 主机测试不能替代真机验证。R4 的 APK 与模块构建说明见[预览文档](ktu-cloud-preview.md)。

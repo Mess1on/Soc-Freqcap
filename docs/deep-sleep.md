@@ -48,4 +48,4 @@ su -c 'cmd deviceidle get force'
 
 `dsactive=1` 是流程激活，`dsphase` 区分准备、系统等待、维护、外部接管、忙碌与异常等，`dsidle=1` 表示最近成功发布信号。关闭或进程退出时以配置和进程为准。主守护状态的 `screen=deep` 指已核对的空闲；`cpu_capN` 的 `sleep` 与 `stat_sleep_caps` 才表示实际应用附加档。日志在 `/data/adb/soc_freqcap/dsleep.log`，超过 256 KB 保留最近 128 KB。
 
-验证请先用非关键闹钟，比较相同设备、网络、温度、时长、起始电量下的多晚放电、消息延迟和首屏体验。统计页两个场景的差值不是净节电率。隔离测试：`bash src/test_alarm_guard.sh`、`bash src/test_deep_sleep.sh`、`bash src/test_active_wait.sh`；均不需要切换真实屏幕或设置闹钟。
+验证请先用非关键闹钟，比较相同设备、网络、温度、时长、起始电量下的多晚放电、消息延迟和首屏体验。统计页两个场景的差值不是净节电率。隔离测试：`bash legacy/c-reference/src/test_alarm_guard.sh`、`bash legacy/c-reference/src/test_deep_sleep.sh`、`bash legacy/c-reference/src/test_active_wait.sh`；均不需要切换真实屏幕或设置闹钟。

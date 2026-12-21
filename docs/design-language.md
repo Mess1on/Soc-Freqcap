@@ -58,9 +58,9 @@ y = b·sgn(sin t)·|sin t|^(2/n)
 ## 四、验收
 
 ```sh
-node src/test_ui_parity.js
-python3 src/test_parity_api.py
-python3 src/test_apk_parity.py /path/to/Soc-Freqcap-APP/app/build/outputs/apk/release/app-release.apk
+node legacy/c-reference/src/test_ui_parity.js
+python3 legacy/c-reference/src/test_parity_api.py
+python3 legacy/c-reference/src/test_apk_parity.py /path/to/Soc-Freqcap-APP/app/build/outputs/apk/release/app-release.apk
 ```
 
 浏览器检查项：

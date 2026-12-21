@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-// Adapted from src/adapt.c and rust/adaptive, © 2026 梦笙Mess1on & Ktwo.
+// Rust sensor adaptation retained from the historical implementation; the C reference is archived on legacy/c-reference.
 use crate::{config::Config, read::{Pressure, Root}, Sample};
 #[path = "battery.rs"]
 mod battery;

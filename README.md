@@ -69,8 +69,9 @@ D=/data/adb/modules/soc_freqcap
 ## 开发
 
 - [Android 控制端](https://github.com/Mess1on/Soc-Freqcap-APP)：Kotlin 实现，支持 COUI 和液态玻璃两种界面，通过 [api.sh](api.sh) 与模块通信。
-- [Rust R4 预览守护](r4/)：由 9 个 Rust crate 直接构建 ARM64 独立 ELF；[src/](src/) C 代码继续作为冻结行为 oracle 和 parity 测试输入，不代表预览生产链接依赖。
-- [构建与测试](rust/ci/)：包含差分测试、ARM64 构建和安装验证。合包使用重新编译的守护进程，不直接打包仓库根目录的 `socfreqd`。
+- [Rust R4 守护](r4/)：由 9 个 Rust crate 直接构建 ARM64 独立 ELF，主线生产图不编译或链接项目 C。
+- [C 参考与迁移历史](https://github.com/Mess1on/Soc-Freqcap/tree/legacy/c-reference)：完整保留旧版 C 守护、测试和差分台架，不混入 Rust 主线。
+- [构建与测试](rust/ci/)：主线只走 Rust 源码白名单、ARM64 构建、QEMU 和安装模拟验证。
 
 <details>
 <summary>构建 Android 控制端</summary>
@@ -86,11 +87,11 @@ sh gradlew --no-daemon \
 
 </details>
 
-## Rust R4 Preview 2 / 2601221
+## Rust R4 Preview / 2601221
 
-`rust/socfreqd-b41d` 的 R4 Preview 2 已合并到本分支，预览守护和控制端可以独立验证，但**默认 `module.prop` 仍是 R3 / 2601219，未进行生产切换**。预览构建使用 JDK 21、Android SDK 37、Gradle 9.6.1、AGP 9.3.1、Kotlin 2.4.10 和 Compose Multiplatform 1.11.1；控制端保留 COUI 17 与液态玻璃两种渲染器，共用同一套配置和 Kin 授权逻辑。
+`main` 已包含 R4 Rust 预览守护源代码，预览守护和控制端可以独立验证，但 **默认 `module.prop` 仍是 R3 / 2601219，未进行生产切换**。预览构建使用 JDK 21、Android SDK 37、Gradle 9.6.1、AGP 9.3.1、Kotlin 2.4.10 和 Compose Multiplatform 1.11.1；控制端保留 COUI 17 与液态玻璃两种渲染器，共用同一套配置和 Kin 授权逻辑。
 
-- R4 守护从白名单 Rust 源码直接构建，不链接项目自有 C；C oracle 仅用于 parity 和 whole-app gate。
+- R4 守护从白名单 Rust 源码直接构建，不链接项目自有 C。冻结的 C 对照实现和迁移台架保存在 [`legacy/c-reference`](https://github.com/Mess1on/Soc-Freqcap/tree/legacy/c-reference)，用于历史复核，不属于 main 生产构建。
 - 独立 `ktufps` / FPS probe 已移除；FAS 仍是观察接口，不负责独立帧提交探针或游戏调频接管。
 - AI 调节先核对 `kin_context`、`kin_prepare`、`kin_fresh`、`kin_tune_axes`、配置加载戳、双 CPU 簇、GPU 回读和温电保护，再允许预览和写入。
 - 本次 CI 的 Rust、JVM、安装迁移、QEMU ARM64、Kin、资源和电量差分均已通过；官方 `obligations --check` 仍有 29 项未覆盖，`app lift` 仍未通过，因此不能把本节当成正式发布声明。

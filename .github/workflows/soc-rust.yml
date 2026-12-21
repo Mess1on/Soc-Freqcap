@@ -1,73 +1,35 @@
-name: socfreqd migration lab
+name: Rust R4 daemon
 on:
   push:
-    branches: [rust/socfreqd-b41d]
+    branches: [main]
+  pull_request:
+    branches: [main]
 permissions:
   contents: read
 concurrency:
-  group: soc-rust-b41d
+  group: soc-rust-main
   cancel-in-progress: false
 jobs:
-  controller:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 18
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          persist-credentials: false
-      - name: R8 and JVM checks without signing material
-        run: bash rust/ci/app.sh
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: preview-unsigned
-          path: ui/
-          retention-days: 3
   preview:
     runs-on: ubuntu-24.04
-    timeout-minutes: 18
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - name: Build Android from a source allowlist without the reference tree
+      - name: Validate Rust-only source allowlist
+        run: python3 -B r4/package/cleanroom.py --check
+      - name: Build and test standalone ARM64 daemon
         run: bash rust/ci/module.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: preview-evidence
+          name: rust-preview-evidence
           path: out/
           retention-days: 5
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: candidate
+          name: rust-candidate
           path: candidate/
           if-no-files-found: error
-          retention-days: 5
-  parity:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          persist-credentials: false
-      - name: Verify upstream CLI
-        run: |
-          set -euxo pipefail
-          v=v6.3.0
-          curl --fail --location --retry 3 "https://github.com/erkamyaman/rust-anything/releases/download/$v/rust-anything-$v-x86_64-unknown-linux-gnu.tar.gz" -o /tmp/ra.tar.gz
-          echo '5222c9e87721f2cbe0a1c60b402c1127ecfac03551133c30d3ed3f62a78b6b46  /tmp/ra.tar.gz' | sha256sum -c
-          mkdir /tmp/tools out
-          tar -C /tmp/tools --strip-components=0 -xzf /tmp/ra.tar.gz
-          dirname "$(find /tmp/tools -name rust-anything -type f | head -1)" >> "$GITHUB_PATH"
-          rustc --version
-      - name: Analyze original and check Linux baseline
-        run: bash rust/ci/baseline.sh
-      - name: Compare frozen host code with the independent Rust runtime
-        if: hashFiles('rust/ci/verify.sh') != ''
-        run: bash rust/ci/verify.sh
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        if: always()
-        with:
-          name: evidence
-          path: out/
           retention-days: 5

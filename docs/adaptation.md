@@ -57,7 +57,7 @@ adapt/PJZ110.conf:
 同 SoC 不同核数的机型用 `cores=` 区分，例如 Find N5 是 SM8750 但只有 7 核，
 单独走 `adapt/sm8750_7core.conf`；8 核的 SM8750 仍走 `adapt/sm8750.conf`。
 
-三条规矩都有台架盯着（`src/test_install_merge.sh` 场景 8）：
+三条规矩都有台架盯着（[`legacy/c-reference/src/test_install_merge.sh`](https://github.com/Mess1on/Soc-Freqcap/blob/legacy/c-reference/src/test_install_merge.sh) 场景 8）：
 
 - **没有 `#match` 的文件一律不装**，没条件就等于对所有机器适用，太危险。
 - 只带进那四种键开头的行：作者把 `cpu-dir` 打成 `CPU-DIR` 时不会被静默装上。

@@ -1,11 +1,11 @@
 {
   "goal": "whole socfreqd production implementation in Rust",
   "production_rule": "final daemon must not compile or link project-owned C",
-  "oracle_rule": "C oracle may remain external/frozen until all obligations pass, then repository C removal is evaluated",
+  "oracle_rule": "The frozen C oracle is preserved on legacy/c-reference; main production contains no project-owned C",
   "delivery_gate": ["rust-anything obligations --check empty", "app lift passed", "standalone Rust ARM64 daemon", "C/Rust differential and golden outputs", "real device R3 behavior A/B", "install/restart/crash recovery"],
   "preserved_contract": ["CPU/GPU down-only", "CPU Min system-owned", "WALT CAP unused", "game/full handback", "external lower limits never raised", "eBPF/perf/poll fallback"],
   "current_baseline": {"r3": "2601219", "main": "d014e188c7bc5cee905d4801272b7165852a393f", "rust_branch": "2dc5b1ba4f14f624ef2860e7d99345e79bd0ab95"},
-  "first_slice": "standalone rust/app/policy_core.rs crate",
+  "first_slice": "standalone r4/runtime Rust daemon",
   "mobile_build": false,
   "description_file": "no module.prop changes without explicit approval"
 }

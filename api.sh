@@ -19,7 +19,7 @@ ROOT=$_d
 
 # 可变状态的家：不在模块目录里
 # 配置和名单放里面会被新包的默认值覆盖；也不放 /sdcard（FUSE/media_rw 权限复杂）。
-# 守护侧的同一路径见 src/socfreqd.c 的 SF_DATADIR，两边必须一致。
+# 守护侧的同一路径见 r4/runtime/src/config.rs 的数据目录定义，两边必须一致。
 DATA="${SOCFREQ_DATA_DIR:-/data/adb/soc_freqcap}"
 CONF="$DATA/socfreq.conf"
 LIST="$DATA/games.txt"

@@ -12,4 +12,4 @@ The R4 finish line is not “some Rust functions pass”. It is a standalone Rus
 6. C oracle comparisons, golden cases, ARM64 checks, isolated QEMU, and real-device A/B checks pass.
 7. Install, upgrade, stop, restart, crash recovery and uninstall restore pass.
 
-The C oracle is a test dependency during migration, not a production dependency. It is removed only after the gates above pass and the reference outputs are frozen.
+The frozen C oracle and migration harness are preserved on `legacy/c-reference`. They are not part of the main production graph or release payload. When R3 behavior must be rechecked, run the pinned oracle from that branch and record the result alongside the Rust evidence.

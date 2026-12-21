@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-// R3 rust/frames/{mod,parse}.rs (梦笙Mess1on & Ktwo), observation branch only.
+// R4 observation implementation; the former R3 Rust/C comparison code is archived on legacy/c-reference.
 // No C layout, uninitialized storage, tuning decisions or controller.
 const MS: i64 = 1_000_000;
 const SECOND: f64 = 1e9;
