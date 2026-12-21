@@ -1,6 +1,8 @@
 # 深度睡眠（V2.6 Beta4 本地测试）
 
-[返回 README](../README.md)
+[文档目录](../README.md) · [项目首页](../../README.md)
+
+> 以下时序来自 Beta4 本地测试。不同版本的入口和状态项可能有差异，核对时请记录模块版本。
 
 **新装默认开启，升级保留原值。** 在「应用 → 深度睡眠」使用原有开关。目标是在不打断系统正常唤醒的前提下，缩短熄屏等待，减少无效后台工作。Doze 是 Android 的后台限制状态，不等于内核挂起，也不代表一定省电。
 
@@ -48,4 +50,4 @@ su -c 'cmd deviceidle get force'
 
 `dsactive=1` 是流程激活，`dsphase` 区分准备、系统等待、维护、外部接管、忙碌与异常等，`dsidle=1` 表示最近成功发布信号。关闭或进程退出时以配置和进程为准。主守护状态的 `screen=deep` 指已核对的空闲；`cpu_capN` 的 `sleep` 与 `stat_sleep_caps` 才表示实际应用附加档。日志在 `/data/adb/soc_freqcap/dsleep.log`，超过 256 KB 保留最近 128 KB。
 
-验证请先用非关键闹钟，比较相同设备、网络、温度、时长、起始电量下的多晚放电、消息延迟和首屏体验。统计页两个场景的差值不是净节电率。隔离测试：`bash legacy/c-reference/src/test_alarm_guard.sh`、`bash legacy/c-reference/src/test_deep_sleep.sh`、`bash legacy/c-reference/src/test_active_wait.sh`；均不需要切换真实屏幕或设置闹钟。
+验证请先用非关键闹钟，比较相同设备、网络、温度、时长、起始电量下的多晚放电、消息延迟和首屏体验。统计页两个场景的差值不是净节电率。在[归档工作树](../archive/legacy-c-reference.md#检出历史版本)根目录运行隔离测试：`bash src/test_alarm_guard.sh`、`bash src/test_deep_sleep.sh`、`bash src/test_active_wait.sh`；均不需要切换真实屏幕或设置闹钟。

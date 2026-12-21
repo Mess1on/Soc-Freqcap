@@ -1,8 +1,12 @@
 # 配置
 
-（返回 [README](../README.md)）
+[文档目录](../README.md) · [项目首页](../../README.md)
 
-## 配置
+> 本文汇集多代配置项。R4 预览版由系统管理 CPU 最低频率和 WALT；旧版下限、调速器与 WebUI 选项不能作为已生效的依据。先看[上限读回示例](../../README.md#如何判断限频是否生效)。
+
+快速查找：[芯片预设](#按芯片套的预设) · [前台检测](#前台检测) · [分应用档位](#分应用档位app_modesconf) · [线程高级调节](#线程高级调节默认收起)
+
+## 常用配置
 
 全在 `/data/adb/soc_freqcap/socfreq.conf` 里，每项都有注释。常用的几项：
 
@@ -599,7 +603,7 @@ MediaProvider 的一套权限，root 写进去的文件应用侧未必读得到�
 
 「调控 → 限频模式 → 线程分配」二级菜单中两个独立开关均默认 `0`，仅 `1` 开启。`THREAD_ALLOC` 延续原日常应用设置，`THREAD_ALLOC_GAME` 只对游戏名单生效，旧配置不会自动开启游戏。智能模式保留两项但暂停运行。两者都不依赖 `KT_CPUSET` 或 `LIMITER`，不移组、不改变优先级和频率。游戏频率交还与线程分配分别判断，满血应用、扫码、开机满血不是游戏。
 
-`ta_scene` 区分 `daily` / `game`，`ta_state` 为状态，`ta_why` 补充未分配原因。`ta_candidates` 是跟踪数，不是生效数量。只有回读核验通过才计入 `ta_active = ta_maint + ta_io + ta_render + ta_work`，依次为维护、读写、图形提交、游戏工作线程。`ta_pending` 是待确认恢复数；规则与降级条件见[日用策略](daily-profiles.md#自动线程分配)。
+`ta_scene` 区分 `daily` / `game`，`ta_state` 为状态，`ta_why` 补充未分配原因。`ta_candidates` 是跟踪数，不是生效数量。只有回读核验通过才计入 `ta_active = ta_maint + ta_io + ta_render + ta_work`，依次为维护、读写、图形提交、游戏工作线程。`ta_pending` 是待确认恢复数；规则与降级条件见[日用策略](../guide/daily-profiles.md#自动线程分配)。
 
 #### 线程高级调节（默认收起）
 

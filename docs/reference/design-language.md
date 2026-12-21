@@ -1,5 +1,9 @@
 # 视觉语言：G2 连续圆角与层次
 
+[文档目录](../README.md) · [项目首页](../../README.md)
+
+> 本文记录 WebUI 与早期 Android 界面的共用规范。当前原生控制端的两套渲染器见[控制端仓库](https://github.com/Mess1on/Soc-Freqcap-APP#原生界面)。
+
 本项目的界面按 Apple HIG 的三条原则收敛：**连续曲率、内容与功能分层、系统字体层级**。
 目标不是复刻 iOS，而是让模块 WebUI 与 Android 控制端看起来是同一套材质。
 
@@ -57,10 +61,12 @@ y = b·sgn(sin t)·|sin t|^(2/n)
 
 ## 四、验收
 
+在[归档工作树](../archive/legacy-c-reference.md#检出历史版本)根目录运行。最后一项只适用于内置 WebUI 资源的历史 APK，不用于 R4 原生应用。
+
 ```sh
-node legacy/c-reference/src/test_ui_parity.js
-python3 legacy/c-reference/src/test_parity_api.py
-python3 legacy/c-reference/src/test_apk_parity.py /path/to/Soc-Freqcap-APP/app/build/outputs/apk/release/app-release.apk
+node src/test_ui_parity.js
+python3 src/test_parity_api.py
+python3 src/test_apk_parity.py "${LEGACY_APK:?请指定旧版 WebUI APK 的路径}"
 ```
 
 浏览器检查项：

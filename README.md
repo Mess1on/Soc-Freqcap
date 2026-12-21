@@ -8,6 +8,7 @@
 
 <p align="center">
   <a href="https://github.com/Mess1on/Soc-Freqcap/releases"><strong>下载发布版</strong></a> ·
+  <a href="docs/README.md">模块文档</a> ·
   <a href="https://github.com/Mess1on/Soc-Freqcap-APP">控制端指南</a> ·
   <a href="CHANGELOG.md">更新日志</a> ·
   <a href="https://github.com/Mess1on/Soc-Freqcap/issues">问题反馈</a>
@@ -70,8 +71,8 @@ D=/data/adb/modules/soc_freqcap
 
 - [Android 控制端](https://github.com/Mess1on/Soc-Freqcap-APP)：Kotlin 实现，支持 COUI 和液态玻璃两种界面，通过 [api.sh](api.sh) 与模块通信。
 - [Rust R4 守护](r4/)：由 9 个 Rust crate 直接构建 ARM64 独立 ELF，主线生产图不编译或链接项目 C。
-- [C 参考与迁移历史](https://github.com/Mess1on/Soc-Freqcap/tree/legacy/c-reference)：完整保留旧版 C 守护、测试和差分台架，不混入 Rust 主线。
-- [构建与测试](rust/ci/)：主线只走 Rust 源码白名单、ARM64 构建、QEMU 和安装模拟验证。
+- [构建与测试](docs/development/build.md) · [预览 APK 与后端](docs/development/r4-preview.md)：分别说明模块和控制端的构建、检查及产物。
+- [C 参考与迁移历史](docs/archive/legacy-c-reference.md)：查看旧版守护、差分测试和历史日志，或单独检出归档版本。
 
 <details>
 <summary>构建 Android 控制端</summary>
@@ -83,18 +84,18 @@ sh gradlew --no-daemon \
   :app:testDebugUnitTest :app:exportApk
 ```
 
-默认包名为 `com.mess1on.socfreqcap`。未配置正式签名时，导出的 APK 未签名，不能直接安装。预览包使用 `.prism` 后缀；R3 [合包脚本](rust/ci/bundle.py) 会校验[预览渠道签名](rust/signing/channel.json)。详见[控制端构建说明](https://github.com/Mess1on/Soc-Freqcap-APP#构建)。
+默认包名为 `com.mess1on.socfreqcap`。未配置正式签名时，导出的 APK 未签名，不能直接安装。预览包使用 `.prism` 后缀；R4 [预览合包脚本](r4/package/seal.py)会校验[预览渠道签名](rust/signing/channel.json)。详见[控制端构建说明](https://github.com/Mess1on/Soc-Freqcap-APP#构建)。
 
 </details>
 
-## Rust R4 Preview / 2601221
+## Rust R4 预览版
 
-`main` 已包含 R4 Rust 预览守护源代码，预览守护和控制端可以独立验证，但 **默认 `module.prop` 仍是 R3 / 2601219，未进行生产切换**。预览构建使用 JDK 21、Android SDK 37、Gradle 9.6.1、AGP 9.3.1、Kotlin 2.4.10 和 Compose Multiplatform 1.11.1；控制端保留 COUI 17 与液态玻璃两种渲染器，共用同一套配置和 Kin 授权逻辑。
+预览版本以 [R4 打包配置](r4/package/preview.py)为准，守护和控制端可以独立验证。**仓库的 [module.prop](module.prop) 仍是 R3 / 2601219，未进行生产切换**。预览构建使用 JDK 21、Android SDK 37、Gradle 9.6.1、AGP 9.3.1、Kotlin 2.4.10 和 Compose Multiplatform 1.11.1；控制端保留 COUI 17 与液态玻璃两种渲染器，共用同一套配置和 Kin 授权逻辑。
 
 - R4 守护从白名单 Rust 源码直接构建，不链接项目自有 C。冻结的 C 对照实现和迁移台架保存在 [`legacy/c-reference`](https://github.com/Mess1on/Soc-Freqcap/tree/legacy/c-reference)，用于历史复核，不属于 main 生产构建。
 - 独立 `ktufps` / FPS probe 已移除；FAS 仍是观察接口，不负责独立帧提交探针或游戏调频接管。
 - AI 调节先核对 `kin_context`、`kin_prepare`、`kin_fresh`、`kin_tune_axes`、配置加载戳、双 CPU 簇、GPU 回读和温电保护，再允许预览和写入。
-- 本次 CI 的 Rust、JVM、安装迁移、QEMU ARM64、Kin、资源和电量差分均已通过；官方 `obligations --check` 仍有 29 项未覆盖，`app lift` 仍未通过，因此不能把本节当成正式发布声明。
+- [预览 CI](.github/workflows/soc-rust.yml)只验证模块候选包。此前迁移检查仍有 29 项未覆盖，`app lift` 未通过；完整的[发布前验收](docs/development/build.md#发布前验收)需另行核对。
 
 模块、APK、签名和 OTA 不因合并自动发布；刷机包仍需从受控构建和原签名流程生成。
 

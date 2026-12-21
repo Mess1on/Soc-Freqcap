@@ -1,6 +1,8 @@
 # 芯片适配包
 
-（返回 [README](../README.md)）
+[文档目录](../README.md) · [项目首页](../../README.md)
+
+> 命令在已安装的模块根目录执行。导出的适配包可能包含应用包名、配置和日志，请先检查再分享。
 
 ## 芯片适配包（自动探测扑空的机器）
 
@@ -10,7 +12,7 @@
 只能人工适配，而适配得先知道他手上那台机到底有什么。**用户侧只有一个动作：导出**。
 改好的节点表由作者写进下一个模块版本，他到时候更新模块就生效，不用自己动任何文件。
 
-**导出**（关于页「导出适配包」，或 `sh webroot/api.sh pkg`）把现场打成一个 txt，落在
+**导出**（关于页「导出适配包」，或 `sh api.sh pkg`）把现场打成一个 txt，落在
 
 ```
 /storage/emulated/0/Download/Soc智能限频/socpkg-<品牌>-<型号>-<芯片>-<时间>.txt
@@ -57,7 +59,7 @@ adapt/PJZ110.conf:
 同 SoC 不同核数的机型用 `cores=` 区分，例如 Find N5 是 SM8750 但只有 7 核，
 单独走 `adapt/sm8750_7core.conf`；8 核的 SM8750 仍走 `adapt/sm8750.conf`。
 
-三条规矩都有台架盯着（[`legacy/c-reference/src/test_install_merge.sh`](https://github.com/Mess1on/Soc-Freqcap/blob/legacy/c-reference/src/test_install_merge.sh) 场景 8）：
+三条规矩都有台架盯着（[`src/test_install_merge.sh`](https://github.com/Mess1on/Soc-Freqcap/blob/db9ce222e002cc5dac9982fd9e8bb4dcf6eded64/src/test_install_merge.sh) 场景 8）：
 
 - **没有 `#match` 的文件一律不装**，没条件就等于对所有机器适用，太危险。
 - 只带进那四种键开头的行：作者把 `cpu-dir` 打成 `CPU-DIR` 时不会被静默装上。
@@ -89,7 +91,7 @@ ufshci / dvfsrc / busmon / bwmon / memlat。以前通配 `/sys/class/devfreq/*/m
 作者在自己机器上验表时直接写 `override.conf`；要撤销已经装上的适配表：
 
 ```sh
-sh webroot/api.sh ovr_clear           # 删掉 override.conf 并重启，回到全自动探测
+sh api.sh ovr_clear           # 清除适配覆盖；如守护正在运行且允许启动，重新加载
 ```
 
 关于页那张卡片是**只读**的：它显示这台机当前的探测结果，

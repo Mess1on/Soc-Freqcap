@@ -1,5 +1,7 @@
 # SOC 智能限频 · 设备感知 AI
 
+[文档目录](../README.md) · [项目首页](../../README.md)
+
 以下说明适用于旧版 WebUI 的设备上下文协议。R4 原生 App 不加载 WebUI；智能目标和性能画像使用 Kin 策略接口，可调项以模块能力和 App 预览为准。
 
 - 入口：**功能 → AI 调节**。与「智能设置」「限频策略」并列的二级页，不再挂在任何一种模式下面。
@@ -11,16 +13,21 @@
 - 发给服务端的数据：提示词、手机型号、SoC、Android API、系统可见 RAM、可读的 CPU 簇/硬件频点/实测上限、GPU 型号和能力、当前配置。负载读数限于整机 CPU/GPU 利用率、温度、电量及单应用的主进程占整机 CPU 比例，不附带 FAS 观察数据。目标包名只进自有服务用于校验和幂等，不发给模型；不发应用列表、序列号或日志。
 - 设备及应用参数使用模式对应的提示词、结构化 JSON 和独立白名单。旧客户端账号接口保留兼容。WebUI 的免登录调节按安装实例每日 3 条有效建议、全站每日 100 万 Token（北京时间）。
 
+## 旧版入口
+
+「功能 → AI 调节」默认针对整机；单应用调节从应用详情进入。「智能监控」显示守护状态，FAS 帧率观察独立于 AI 调节。「我的 → AI 调节额度」按随机安装标识查询，独立后端保留旧账号接口。
+
 ## 主机验证
 
-在仓库根目录运行。Shell 测试需要 `rg`；WebUI 测试使用 Node.js 和 jsdom 26.x，在本地模拟模块、前台负载和云端响应，不连接模型服务。
+在[归档工作树](legacy-c-reference.md#检出历史版本)根目录运行。Shell 测试需要 `rg`；WebUI 测试使用 Node.js 和 jsdom 26.x，在本地模拟模块、前台负载和云端响应，不连接模型服务。
 
 ```sh
-sh legacy/c-reference/src/test_ai_context.sh
-sh legacy/c-reference/src/test_ai_apply.sh
-NODE_PATH=/path/to/node_modules node legacy/c-reference/src/test_cloud_ui.js
+sh src/test_ai_context.sh
+sh src/test_ai_apply.sh
+node src/test_ui_parity.js
+node src/test_cloud_ui.js
 ```
 
-主机测试不能替代真机验证。R4 的 APK 与模块构建说明见[预览文档](ktu-cloud-preview.md)。
+主机测试不能替代真机验证。R4 的 APK 与模块构建说明见[预览文档](../development/r4-preview.md)。
 
-后端默认绑定 `127.0.0.1:8338`。自托管、HTTPS 转发和客户端构建地址见[通用部署说明](../server/README.md)。此仓库不包含线上部署配置或凭据。
+后端默认绑定 `127.0.0.1:8338`。自托管、HTTPS 转发和客户端构建地址见[通用部署说明](../../server/README.md)。此仓库不包含线上部署配置或凭据。
