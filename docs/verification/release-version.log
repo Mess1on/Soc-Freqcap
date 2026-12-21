@@ -1,0 +1,5 @@
+LAB_GUEST kernel=Linux 6.12.115-0-virt arch=aarch64 uid=65534 gid=65534
+LAB_EXEC /socfreqd version
+socfreqd 2.6 R3 Down Only
+LAB_VERSION_EXIT=0
+[    1.220476] reboot: Power down
