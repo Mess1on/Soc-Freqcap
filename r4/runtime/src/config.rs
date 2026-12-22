@@ -20,8 +20,8 @@ fn snapshot(path:&Path, strict:bool)->io::Result<String> {
     };
     let info=f.metadata()?;
     if !info.is_file() || info.len()>LIMIT as u64{return Err(invalid("configuration size or type"));}
-    let mut text=Vec::with_capacity(info.len() as usize);
-    f.take((LIMIT+1) as u64).read_to_end(&mut text)?;
+    let mut text=Vec::with_capacity(info.len() as usize+1);
+    f.take(info.len()+1).read_to_end(&mut text)?;
     if text.len()!=info.len() as usize || stamp(path)!=before {return Err(invalid("configuration changed during read"));}
     if !strict {
         text.iter_mut().filter(|c| **c == 0).for_each(|c| *c = b'?');
@@ -43,19 +43,19 @@ fn pct(s:&str)->Option<i32>{
     } else {None}
 }
 #[derive(Debug,Clone,Default)]
-pub struct Fields(BTreeMap<String,Option<String>>);
+pub struct Fields(BTreeMap<Box<str>,Option<Box<str>>>);
 impl Fields {
     pub fn parse(raw:&str)->Self {
-        let mut fields=BTreeMap::new();
+        let Self(mut fields)=Self::default();
         for l in raw.split('\n') {
             let line=l.trim_start_matches(|c:char|c.is_ascii_whitespace());
             if line.is_empty() || line.starts_with('#'){continue;}
             let Some((key,val))=line.split_once('=') else {continue;};
             let auth=key.starts_with("KIN_PROFILE_") || matches!(key,"STRATEGY"|"FAS_ENABLED"|"FAS_OBSERVE"|"THREAD_ALLOC"|"THREAD_ALLOC_GAME");
-            if key.trim_end()=="FAS_OBSERVE" && key!="FAS_OBSERVE" {fields.insert("FAS_OBSERVE".to_owned(),None);continue;}
-            if !auth && (val.is_empty() || fields.contains_key(key)) {continue;}
-            let valid=val.len()<512 && !fields.contains_key(key);
-            fields.insert(key.to_owned(),valid.then(||val.to_owned()));
+            if key.trim_end()=="FAS_OBSERVE" && key!="FAS_OBSERVE" {fields.insert("FAS_OBSERVE".into(),None);continue;}
+            let duplicate=fields.contains_key(key);
+            if !auth && (val.is_empty() || duplicate) {continue;}
+            fields.insert(key.into(),(val.len()<512 && !duplicate).then(||val.into()));
         }
         Self(fields)
     }
@@ -125,7 +125,7 @@ pub struct Config {
     pub profile:[i64;3],
     pub profile_id:String,
     pub app_profile:bool,
-    pub games:BTreeSet<String>,
+    pub games:Box<[Box<str>]>,
     pub modes:BTreeMap<String,Mode>,
     pub cat:[([i32;4],i32);6],
     pub members:BTreeMap<String,usize>,
@@ -170,7 +170,7 @@ impl Config {
         Self {fas:sf_fas::Prepared::default(),fields,strength,smart,cpu,fixed,gpu,fixed_gpu,interval,grace,boot,
               cpumax_half_step,cpumax_random_drop_pct,cpumax_random_wait_min_s,cpumax_random_wait_max_s,
               soff_interval,idle_interval,idle_current_ma,idle_hold,quiet_night,quiet_night_s,quiet_start,quiet_end,app_profile,
-              games:BTreeSet::new(),modes:BTreeMap::new(),profile,profile_id,
+              games:Box::default(),modes:BTreeMap::new(),profile,profile_id,
               cat:[44,55,50,0,100,100].map(|n|([n;4],0)),members:BTreeMap::new(),stamp:0}
     }
     pub fn raw(&self)->&str { self.fas.raw() }
@@ -178,8 +178,15 @@ impl Config {
         !self.fields.contains("STRATEGY") || matches!(self.fields.get("STRATEGY"),Some("cap"|"smart"))
     }
     pub(crate) fn identity(p:&Paths)->[u64;9] {
-        let mut ids=[p.config(),p.data.join("games.txt"),p.data.join("app_modes.conf"),p.data.join("app_categories.conf"),p.data.join("defaults/app_categories.conf"),p.data.join("defaults/app_categories_bal.conf"),p.data.join("ai_app_caps.conf"),p.module.join("app_categories.conf"),p.data.join("ai_app_caps_cap.conf")].map(|file|stamp(&file));
-        if p.data.join(".scene.pending").try_exists().unwrap_or(true) {ids[0]=0;}
+        let mut path=std::path::PathBuf::with_capacity(p.data.as_os_str().len().max(p.module.as_os_str().len())+40);
+        let d=&p.data;
+        let mut ids=[(d,"socfreq.conf"),(d,"games.txt"),(d,"app_modes.conf"),(d,"app_categories.conf"),
+            (d,"defaults/app_categories.conf"),(d,"defaults/app_categories_bal.conf"),(d,"ai_app_caps.conf"),
+            (&p.module,"app_categories.conf"),(d,"ai_app_caps_cap.conf")].map(|(dir,name)| {
+                path.clear();path.push(dir);path.push(name);stamp(&path)
+            });
+        path.clear();path.push(d);path.push(".scene.pending");
+        if path.try_exists().unwrap_or(true) {ids[0]=0;}
         ids
     }
     /// Format only an identity that was actually committed. In particular,
@@ -220,10 +227,16 @@ impl Config {
         Ok(cfg)
     }
     fn games(&mut self,raw:&str) {
+        // Count distinct full entries (including :process) as before. Sort the
+        // immutable table by package once so queries need no temporary key.
+        let mut names=BTreeSet::new();
         for s in raw.lines().map(str::trim) {
-            if self.games.len()>=512 {break;}
-            if !s.starts_with('#') && s.len()<256 && s.contains('.') { self.games.insert(s.to_owned()); }
+            if names.len()>=512 {break;}
+            if !s.starts_with('#') && s.len()<256 && s.contains('.') {names.insert(s);}
         }
+        let mut names:Vec<_>=names.into_iter().collect();
+        names.sort_unstable_by(|a,b|package(a).cmp(package(b)));
+        self.games=names.into_iter().map(Box::from).collect();
     }
     fn modes(&mut self,raw:&str){
         for s in raw.lines() {
@@ -251,7 +264,7 @@ impl Config {
     pub fn mode(&self,name:&str)->Mode {self.modes.get(package(name)).copied().unwrap_or_default()}
     pub fn is_game(&self,name:&str)->bool {
         let pkg=package(name);
-        self.games.contains(pkg) || self.games.range(format!("{pkg}:")..).next().is_some_and(|n|package(n)==pkg)
+        self.games.binary_search_by(|entry|package(entry).cmp(pkg)).is_ok()
     }
     pub fn category(&self,name:&str)->Option<usize>{
         self.members.get(package(name)).copied().or_else(||(self.app_profile && !name.is_empty()).then_some(3))

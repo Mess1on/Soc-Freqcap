@@ -43,7 +43,7 @@ impl<'a> Root<'a> {
     }
 
     fn bounded(file: File, limit: usize) -> Option<String> {
-        let mut text = String::new();
+        let mut text = String::with_capacity(limit.min(64));
         file.take(limit as u64 + 1).read_to_string(&mut text).ok()?;
         (text.len() <= limit && !text.contains('\0')).then_some(text)
     }

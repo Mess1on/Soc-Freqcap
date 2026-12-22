@@ -49,11 +49,11 @@ impl Sampler {
             self.parsed=sf_sensors::Prepared::parse(c.raw());
             self.snapshot=Some(identity);
         }
-        self.foreground.set_acc(c.fields.on("FG_ACC",true));
+        let acc=c.fields.on("FG_ACC",true);
+        self.foreground.set_acc(acc);
         let focus=self.foreground.sample_with_game(&p.root,now,held,|name|c.is_game(name));
-        let pair=(focus.package.clone(),focus.screen_on);
-        let changed=self.previous!=pair;
-        self.previous=pair;
+        let changed=self.previous.0!=focus.package || self.previous.1!=focus.screen_on;
+        if changed {self.previous=(focus.package.clone(),focus.screen_on);}
         let name=focus.package.as_deref().unwrap_or_default();
         let mode=c.mode(name);
         let off=focus.screen_on==Some(false);
@@ -62,8 +62,8 @@ impl Sampler {
         // Corroborated fullscreen content behind a floating Scene panel can
         // run its own policy, never end a game hold or authorize user edits.
         let underlay=focus.source=="underlay" && !gaming;
-        let confirmed=focus.confirmed && (!focus.overlay || underlay || c.is_game(name));
         let game=c.is_game(name);
+        let confirmed=focus.confirmed && (!focus.overlay || underlay || game);
         let eligible=confirmed && !game && mode!=Mode::Full && !boot && focus.screen_on==Some(true);
         let cameras=c.fields.on("CAMERA_HOLD",true);
         let camera=cameras && eligible && (matches!(name,"com.android.camera"|"com.oplus.camera"|"com.coloros.camera"|
@@ -71,7 +71,7 @@ impl Sampler {
             "com.oneplus.camera"|"com.sec.android.app.camera"|"com.samsung.android.cameraxservice"|"com.meitu.meiyancamera"|
             "com.lemon.lv"|"com.ss.android.ugc.aweme.lite.camera") || c.fields.get("CAMERA_HOLD_PKGS").is_some_and(|list|
                 list.split([',',' ']).any(|value|value==name)));
-        let scan=self.scan.protected(&p.root,(eligible && cameras).then_some(name),ts,c.fields.on("FG_ACC",true),focus.source=="acc");
+        let scan=self.scan.protected(&p.root,(eligible && cameras).then_some(name),ts,acc,focus.source=="acc");
         let daily=eligible && !scan;
         let category=if daily {c.category(name)} else {None};
         self.sensors.set_classified(category.is_some());
@@ -100,6 +100,8 @@ impl Sampler {
             self.idle_cycles=if light {self.idle_cycles.saturating_add(1)}else{0};
             off_period(c,self.idle_cycles,local_hour())*1000
         }else{self.idle_cycles=0;if game {410}else{350}};
+        // Keep the existing failure-count semantics when the config changes
+        // while slow foreground/sensor reads are in progress.
         d.sampled(p,&input,Config::identity(p)==identity)?;
         Ok(if d.current_scene()==Scene::Recovery {500}else{delay})
     }
