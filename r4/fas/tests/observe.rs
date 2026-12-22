@@ -229,3 +229,21 @@ fn pid_reuse_and_competing_game() {
     m.put("proc/888/cmdline", "dev.other\0");
     has(&m.read(), "fas_reason=identity");
 }
+
+#[test]
+fn prepared_and_raw_modes_agree_across_sessions_and_invalid_config() {
+    let m = Mirror::new();
+    let (mut a, mut b) = (Observer::default(), Observer::default());
+    let mut now = 50_000;
+    for config in [CONFIG, "STRATEGY=smart\nFAS_ENABLED=1\n", "STRATEGY=cap\nFAS_ENABLED=0\n",
+                   "STRATEGY=cap\nFAS_ENABLED=1\nFAS_ENABLED=1\n", CONFIG,
+                   "STRATEGY=cap\nFAS_ENABLED=1\nFAS_OBSERVE =1\n", CONFIG] {
+        let snapshot = sf_fas::Prepared::new(config.into());
+        assert_eq!(snapshot.raw(), config);
+        for game in [GAME, GAME, None, None, GAME] {
+            m.latency(now);
+            assert_eq!(a.step(&m.0, config, game, now), b.step_prepared(&m.0, &snapshot, game, now));
+            now += 400;
+        }
+    }
+}
