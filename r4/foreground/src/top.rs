@@ -66,7 +66,7 @@ fn identity(root: &Root, pid: u32) -> Option<Identity> {
         Err(e) if !root.live && e.kind() == io::ErrorKind::NotFound => None,
         Err(_) => return None,
     };
-    let mut command = Vec::new();
+    let mut command = Vec::with_capacity(256);
     root.file(&format!("proc/{pid}/cmdline")).ok()?.take(256).read_to_end(&mut command).ok()?;
     let end = command.iter().position(|&c| c == 0).unwrap_or(command.len());
     if end == 0 || end >= 256 { return None; }
@@ -96,7 +96,7 @@ pub(crate) struct Top {
 impl Top {
     fn scan(root: &Root) -> Self {
         let Some((source, list)) = group(root) else { return Self::default() };
-        let mut top = Self { source: Some(source), ..Self::default() };
+        let mut top = Self { source: Some(source), entries: Vec::with_capacity(list.len()), ..Self::default() };
         for pid in list {
             let entry = identity(root, pid);
             if let Some(name) = entry.as_ref().and_then(|p| package::base(&p.argv0)) {

@@ -20,13 +20,13 @@ use window::{Focus, Owner};
 /// foreground, game-list, file stamps and session checks are still live.
 #[derive(Clone, Debug, Default)]
 pub struct Prepared {
-    raw: String,
+    raw: Box<str>,
     mode: Mode,
 }
 
 impl Prepared {
     pub fn new(raw: String) -> Self {
-        Self { mode: Mode::parse(&raw), raw }
+        Self { mode: Mode::parse(&raw), raw: raw.into_boxed_str() }
     }
 
     pub fn raw(&self) -> &str { &self.raw }

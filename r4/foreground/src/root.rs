@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 //! Resolve a component at a time. In particular, a fixture cannot redirect a
 //! missing file, even an intermediate directory, into the host's proc or sys.
-use std::ffi::{CStr, CString, OsStr};
+use std::ffi::{CStr, OsStr};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
@@ -15,10 +15,12 @@ fn invalid() -> io::Error { io::ErrorKind::InvalidData.into() }
 
 fn child(parent: &File, name: &OsStr, flags: i32) -> io::Result<File> {
     let name = name.as_bytes();
-    if name.is_empty() || name == b"." || name == b".." || name.contains(&b'/') {
+    let mut buf = [0; 256];
+    if name.is_empty() || name.len() >= buf.len() || name == b"." || name == b".." || name.contains(&b'/') {
         return Err(invalid());
     }
-    let name = CString::new(name).map_err(|_| invalid())?;
+    buf[..name.len()].copy_from_slice(name);
+    let name = CStr::from_bytes_with_nul(&buf[..=name.len()]).map_err(|_| invalid())?;
     // SAFETY: the directory and one NUL-terminated component outlive openat.
     let fd = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), FLAGS | flags) };
     if fd < 0 { return Err(io::Error::last_os_error()); }
@@ -26,10 +28,11 @@ fn child(parent: &File, name: &OsStr, flags: i32) -> io::Result<File> {
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
-fn descend(mut fd: File, path: &Path) -> io::Result<File> {
+fn descend(base: &File, path: &Path) -> io::Result<Option<File>> {
+    let mut fd = None;
     for component in path.components() {
         let Component::Normal(name) = component else { return Err(invalid()) };
-        fd = child(&fd, name, DIR)?;
+        fd = Some(child(fd.as_ref().unwrap_or(base), name, DIR)?);
     }
     Ok(fd)
 }
@@ -48,7 +51,7 @@ impl Root {
             return Err(invalid());
         }
         let top = OpenOptions::new().read(true).custom_flags(FLAGS | DIR).open("/")?;
-        let dir = descend(top, path.strip_prefix("/").map_err(|_| invalid())?)?;
+        let dir = descend(&top, path.strip_prefix("/").map_err(|_| invalid())?)?.unwrap_or(top);
         let meta = dir.metadata()?;
         Ok(Self { dir, live, id: (meta.dev(), meta.ino()) })
     }
@@ -66,8 +69,8 @@ impl Root {
         } else {
             parent
         };
-        let dir = descend(self.dir.try_clone()?, dir)?;
-        child(&dir, path.file_name().ok_or_else(invalid)?, flags)
+        let current = descend(&self.dir, dir)?;
+        child(current.as_ref().unwrap_or(&self.dir), path.file_name().ok_or_else(invalid)?, flags)
     }
 
     pub fn file(&self, relative: &str) -> io::Result<File> {

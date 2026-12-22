@@ -382,15 +382,15 @@ fn half_step_sequence_matches_current_minus_target_div_two() {
     // The mathematical midpoints are 2_764_800 and 2_064_000; the fixture
     // lacks both OPPs, so each step snaps down to the nearest legal frequency.
     let values=[3_628_800,2_227_200,1_996_800,1_900_800];
-    for (n,&before) in values[..values.len()-1].iter().enumerate() {
-        f.put(MAX0,&format!("{before}\n")).unwrap();
-        if n==0 { e.recover().unwrap(); }
+    e.recover().unwrap();
+    for pair in values.windows(2) {
         let out=e.patrol_cpu(0,target,true,None).unwrap();
-        let next=out.target;
-        assert!(next<=before && next>=target, "step {n}: {before}->{next}");
-        if n+1<values.len() { assert_eq!(next,values[n+1]); }
-        std::thread::sleep(Duration::from_millis(215));
+        assert!(out.submitted && out.target<pair[0] && out.target>=target);
+        assert_eq!((out.target,out.actual),(pair[1],Some(pair[1])));
+        assert_eq!(f.read(MAX0).unwrap().trim(),pair[1].to_string());
     }
-    assert_eq!(f.read(MAX0).unwrap().trim(),"1900800");
+    assert!(!e.patrol_cpu(0,target,true,None).unwrap().submitted);
+    assert!(e.handoff().unwrap().is_empty());
+    assert_eq!(f.read(MAX0).unwrap().trim(),"3628800");
 }
 
