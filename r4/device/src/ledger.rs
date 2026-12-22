@@ -205,15 +205,24 @@ impl Journal {
         self.rows.iter().find(|r| r.path == path)
     }
 
-    pub fn pending(&self, root: &Root) -> Pending {
-        let mut p = Pending {
+    // Authorization uses only these flags, never the diagnostic masked count.
+    fn flags(&self, root: &Root) -> Pending {
+        Pending {
             records: self.rows.len(),
             fault: self.fault,
             walt: root.exists("/dev/soc_freqcap/soc-walt.saved").unwrap_or(true),
             msm: root.exists("/dev/soc_freqcap/msm.owned.saved").unwrap_or(true),
             mtk: root.exists("/data/adb/soc_freqcap/run/gpu_mtk.saved").unwrap_or(true),
             ..Pending::default()
-        };
+        }
+    }
+
+    pub fn blocked(&self, root: &Root) -> bool {
+        self.flags(root).blocked()
+    }
+
+    pub fn pending(&self, root: &Root) -> Pending {
+        let mut p = self.flags(root);
         for r in &self.rows {
             if r.preparing || r.until != 0 || !r.valid() {
                 p.settling += 1;
@@ -312,7 +321,7 @@ impl Journal {
         }
         let result = root.submit(path, current, wanted, || {
             self.checked(root)?;
-            if self.pending(root).blocked() {
+            if self.blocked(root) {
                 return Err(invalid());
             }
             check()
