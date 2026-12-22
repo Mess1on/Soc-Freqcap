@@ -296,7 +296,7 @@ impl Daemon {
         let next=if !loaded {
             self.selector.daily.clear();Scene::Recovery
         }else{self.selector.classify(&self.cfg,input)};
-        let next=if next==Scene::ScreenCap && (!self.scene.applies() || self.e.pending().records==0 || self.retry_handoff) {
+        let next=if next==Scene::ScreenCap && (!self.scene.applies() || !self.e.has_records() || self.retry_handoff) {
             self.selector.daily.clear();Scene::Off
         }else{next};
         self.commit_step(p,input,loaded,next)
@@ -310,7 +310,7 @@ impl Daemon {
         let gap=next==Scene::Unknown && matches!(self.scene,Scene::Normal|Scene::FocusGap)
             && !self.retry_handoff && input.screen!=Some(false) && !input.boot && !input.camera
             && self.last_daily.is_some_and(|t| (0..=1500).contains(&input.now.saturating_sub(t)))
-            && self.e.pending().records>0;
+            && self.e.has_records();
         let next=if gap {Scene::FocusGap} else {next};
         if !matches!(self.scene,Scene::Recovery|Scene::FocusGap) && !self.scene.applies() && next.applies(){
             self.e.defer_cpu(Duration::from_secs(3));
@@ -333,7 +333,7 @@ impl Daemon {
         let game=if loaded && input.screen==Some(true) && self.scene==Scene::Game && input.confirmed && self.e.pending().is_empty() {
             input.package.as_deref().filter(|s|self.cfg.is_game(s) && self.cfg.mode(s)!=Mode::Full)
         }else{None};
-        let frame=self.fas.step(&p.root,self.cfg.raw(),game,input.now);
+        let frame=self.fas.step_prepared(&p.root,&self.cfg.fas,game,input.now);
         if let Some(summary)=frame.history {
             lifecycle::write_atomic(&p.runtime,"fas.last",summary.as_bytes())?;
         }
@@ -351,7 +351,9 @@ impl Daemon {
             if self.scene==Scene::ScreenCap && !self.e.owns_cpu_request(policy.id) {
                 self.cpu[i]=Report::default();continue;
             }
-            let min=self.e.cpu(policy.id)?.min_khz.unwrap_or(0);
+            // Only per-app AI needs a floor for planning. apply_cpu() checks
+            // the live floor independently before every actual down-write.
+            let min=if input.frame.ai[..2]!=[0,0] {self.e.cpu_min(policy.id).unwrap_or(0)} else {0};
             let target=input.frame.cpu(&self.cfg,&policy,min);
             if self.cpu[i].goal!=target { self.cpu_after[i]=0;self.errors[i]=0; }
             self.cpu[i]=Report{goal:target,result:"pending"};
@@ -454,7 +456,7 @@ impl Daemon {
     }
 
     fn status(&self,paths:&Paths,input:&Input)->io::Result<String>{
-        let mut out=String::new();
+        let mut out=String::with_capacity(3072);
         let pending=self.e.pending();
         let holding=self.scene==Scene::FocusGap;
         let restoring=self.retry_handoff || (!holding && !self.scene.applies() && !pending.is_empty());

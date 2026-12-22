@@ -97,7 +97,7 @@ pub fn package(s:&str)->&str {s.split(':').next().unwrap_or_default()}
 
 #[derive(Debug,Clone)]
 pub struct Config {
-    pub(crate) raw:String,
+    pub(crate) fas:sf_fas::Prepared,
     pub fields:Fields,
     pub strength:i32,
     pub smart:bool,
@@ -152,12 +152,12 @@ impl Config {
         let quiet_end=f.number("QUIET_NIGHT_END",0,23,7);
         let app_profile=f.on("APP_PROFILE",true);
         let (profile_id,profile)=profile(f,app_profile).unwrap_or_default();
-        Self {raw:String::new(),fields,strength,smart,cpu,fixed,gpu,fixed_gpu,interval,grace,boot,
+        Self {fas:sf_fas::Prepared::default(),fields,strength,smart,cpu,fixed,gpu,fixed_gpu,interval,grace,boot,
               soff_interval,idle_interval,idle_current_ma,idle_hold,quiet_night,quiet_night_s,quiet_start,quiet_end,app_profile,
               games:BTreeSet::new(),modes:BTreeMap::new(),profile,profile_id,
               cat:[44,55,50,0,100,100].map(|n|([n;4],0)),members:BTreeMap::new(),stamp:0}
     }
-    pub fn raw(&self)->&str { &self.raw }
+    pub fn raw(&self)->&str { self.fas.raw() }
     pub(crate) fn valid_strategy(&self)->bool {
         !self.fields.contains("STRATEGY") || matches!(self.fields.get("STRATEGY"),Some("cap"|"smart"))
     }
@@ -190,7 +190,7 @@ impl Config {
         if p.data.join(".scene.pending").try_exists().unwrap_or(true) {return Err(invalid("scene transaction in progress"));}
         let bytes=snapshot(&p.config())?;
         let mut cfg=Self::parse(Fields::parse(&bytes));
-        cfg.raw=bytes;
+        cfg.fas=sf_fas::Prepared::new(bytes);
         cfg.stamp=start;
         cfg.games(&snapshot(&p.data.join("games.txt"))?);
         cfg.modes(&snapshot(&p.data.join("app_modes.conf"))?);

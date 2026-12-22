@@ -171,3 +171,23 @@ fn unified_cpuset_and_task_only_downgrade() {
     assert_eq!(weak.package.as_deref(), Some("com.test.real"));
     assert!(!weak.confirmed);
 }
+
+#[test]
+fn dark_subpatrol_checks_edges_and_revalidates_power() {
+    let f = Fixture::new();
+    let mut o = Observer::default();
+    f.write(PANEL, "0");
+    f.write(POWER, "mWakefulness=Dozing");
+    assert_eq!(o.sample(&f.0, 10, false).screen_on, Some(false));
+    assert!(o.still_dark(&f.0, 1610));
+    f.write(PANEL, "123");
+    assert!(!o.still_dark(&f.0, 3210));
+    f.write(PANEL, "0");
+    assert!(o.still_dark(&f.0, 4810));
+    f.remove(PANEL);
+    assert!(!o.still_dark(&f.0, 6410));
+    f.write(PANEL, "0");
+    f.write(POWER, "mWakefulness=Awake");
+    assert!(!o.still_dark(&f.0, 10010));
+    assert!(!o.still_dark(&Fixture::new().0, 11010));
+}

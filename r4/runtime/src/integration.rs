@@ -468,3 +468,25 @@ fn incomplete_scene_transaction_never_loads() -> io::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn smart_thermal_edge_and_fas_reload_are_visible_next_patrol() -> io::Result<()> {
+    let m = Mirror::kin()?;
+    let mut d = Daemon::claim(&m.0)?;
+    let mut s = crate::service::Sampler::default();
+    let enabled = CONF.replace("FAS_ENABLED=0", "FAS_ENABLED=1");
+    let smart = enabled.replace("STRATEGY=cap", "STRATEGY=smart");
+    contains_all(&m.observe(&mut d, &mut s)?, &["fas_state=off", "temp=45"]);
+    fs::write(m.0.config(), &enabled)?;
+    contains_all(&m.observe(&mut d, &mut s)?, &["fas_state=waiting", "fas_reason=not_game"]);
+    fs::write(m.0.config(), &smart)?;
+    contains_all(&m.observe(&mut d, &mut s)?, &["fas_state=smart", "temp=45"]);
+    m.put("sys/class/thermal/thermal_zone1/temp", "80000")?;
+    let hot = m.observe(&mut d, &mut s)?;
+    contains_all(&hot, &["temp=80", "kin_hot=1"]);
+    no_kin_write(&hot);
+    fs::write(m.0.config(), format!("{smart}FAS_ENABLED=1\n"))?;
+    contains_all(&m.observe(&mut d, &mut s)?, &["fas_state=off"]);
+    assert!(d.finish()?.is_empty());
+    Ok(())
+}
