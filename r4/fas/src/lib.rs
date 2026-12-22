@@ -16,6 +16,22 @@ use source::{Dump, Source};
 use std::path::{Path, PathBuf};
 use window::{Focus, Owner};
 
+/// One immutable raw configuration snapshot. Only mode parsing is reused;
+/// foreground, game-list, file stamps and session checks are still live.
+#[derive(Clone, Debug, Default)]
+pub struct Prepared {
+    raw: String,
+    mode: Mode,
+}
+
+impl Prepared {
+    pub fn new(raw: String) -> Self {
+        Self { mode: Mode::parse(&raw), raw }
+    }
+
+    pub fn raw(&self) -> &str { &self.raw }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Report {
     /// R3 API v2 status fragment. Append verbatim, without another newline.
@@ -196,10 +212,18 @@ impl Observer {
     /// not in game, suspended, handing back control or shutting down. `now_ms`
     /// is monotonic; for mirrors it also sets the presentation clock in ms.
     pub fn step(&mut self, root: &Path, config: &str, game: Option<&str>, now_ms: i64) -> Report {
+        self.advance(root, config, Mode::parse(config), game, now_ms)
+    }
+
+    /// Same contract as `step`, without reparsing an unchanged snapshot.
+    pub fn step_prepared(&mut self, root: &Path, config: &Prepared, game: Option<&str>, now_ms: i64) -> Report {
+        self.advance(root, config.raw(), config.mode, game, now_ms)
+    }
+
+    fn advance(&mut self, root: &Path, config: &str, mode: Mode, game: Option<&str>, now_ms: i64) -> Report {
         if self.root.as_os_str() != root.as_os_str() {
             *self = Self { root: root.into(), ..Self::default() };
         }
-        let mode = Mode::parse(config);
         let game = game.filter(|p| package(p) && !p.starts_with("com.android."));
         let mut history = None;
         if self.game.as_deref() != game {

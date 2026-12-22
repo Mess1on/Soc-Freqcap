@@ -287,3 +287,66 @@ fn mtk_ged_preserves_sparse_indices_and_v2_is_read_only() -> io::Result<()> {
     assert_eq!(f.read(limit)?, row);
     Ok(())
 }
+
+#[test]
+fn policy_scans_reopen_parents_and_reject_links() -> io::Result<()> {
+    let f = Fixture::cpu()?;
+    let e = f.engine()?;
+    let parent = f.0.join("sys/devices/system/cpu/cpufreq");
+    let p = parent.join("policy6");
+    let before = e.topology()?;
+    assert_eq!(before.len(), 2);
+    assert_eq!(e.cpu_min(6), Some(883200));
+    assert_eq!(e.cpu_min(16), None);
+    assert!(e.cpu(16).is_err());
+    f.put(&MIN6.replace("min", "cur"), "1632000")?;
+    assert_eq!(e.cpu(6)?.cur_khz, Some(1632000));
+    f.put(&MIN6.replace("scaling_min", "cpuinfo_cur"), "2112000")?;
+    assert_eq!(e.cpu(6)?.cur_khz, Some(2112000));
+    f.put(MIN6, "bad")?;
+    assert_eq!(e.cpu_min(6), None);
+    assert_eq!(e.cpu(6)?.min_khz, None);
+    f.put(MIN6, "768000")?;
+    let offline = f.0.join("offline");
+    fs::rename(&p, &offline)?;
+    assert_eq!(e.topology()?.len(), 1);
+    symlink(&offline, &p)?;
+    assert_eq!(e.topology()?.len(), 1);
+    assert_eq!(e.cpu_min(6), None);
+    assert!(e.cpu(6)?.max_khz.is_none());
+    fs::remove_file(&p)?;
+    fs::rename(&offline, &p)?;
+    assert_eq!(e.topology()?, before);
+    assert_eq!(e.cpu_min(6), Some(768000));
+    fs::rename(&parent, &offline)?;
+    symlink(&offline, &parent)?;
+    assert!(e.topology()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn permission_only_checks_still_gate_every_axis() -> io::Result<()> {
+    let f = Fixture::cpu()?;
+    let mut e = f.engine()?;
+    e.recover()?;
+    assert!(!e.has_records());
+    assert!(e.apply_cpu(0, 2227200)?.submitted);
+    assert!(e.has_records());
+    for path in ["dev/soc_freqcap/soc-walt.saved", "dev/soc_freqcap/msm.owned.saved",
+                 "data/adb/soc_freqcap/run/gpu_mtk.saved"] {
+        f.put(path, "pending")?;
+        assert_eq!(e.apply_cpu(0, 1900800)?.status, Status::Pending);
+        assert_eq!(f.read(MAX0)?.trim(), "2227200");
+        assert!(!e.pending().is_empty());
+        fs::remove_file(f.0.join(path))?;
+    }
+    f.put(MAX0, "1700000")?;
+    assert!(e.pending().only_masked());
+    assert_eq!(e.apply_cpu(0, 1900800)?.status, Status::Lower);
+    assert_eq!(f.read(MAX0)?, "1700000");
+    f.put(MAX0, "2227200")?;
+    assert!(e.handoff()?.is_empty());
+    assert!(!e.has_records());
+    assert_eq!(f.read(MAX0)?.trim(), "3628800");
+    Ok(())
+}

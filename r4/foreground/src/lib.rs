@@ -85,7 +85,7 @@ impl Observer {
     /// must trigger a fresh foreground sample, not authorize a sleeping cap.
     pub fn still_dark(&mut self,root:&Path,now:i64)->bool {
         let Ok(root)=Root::new(root) else {return false;};
-        self.root==Some(root.id) && !self.screen.changed(&root) && self.screen.sample(&root,now,false)==Some(false)
+        self.root==Some(root.id) && self.screen.still_dark(&root, now)
     }
 
     pub fn sample(&mut self, root: &Path, now_ms: i64, force: bool) -> Focus {
