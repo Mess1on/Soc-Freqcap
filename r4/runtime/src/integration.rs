@@ -533,27 +533,34 @@ fn random_external_cpumax_drop_waits_then_only_writes_max() -> io::Result<()> {
 #[test]
 fn screen_off_does_not_create_new_half_step_or_random_write() -> io::Result<()> {
     let m=Mirror::kin()?;
-    let cfg=format!("{CONF}CPUMAX_HALF_STEP=1\nCPUMAX_RANDOM_DROP_PCT=10\nCPUMAX_RANDOM_WAIT_MIN_S=10\nCPUMAX_RANDOM_WAIT_MAX_S=10\nSCREEN_POLICY=cap\n");
+    let cfg=CONF.replace("CPUMAX_HALF_STEP=0", "CPUMAX_HALF_STEP=1")
+        + "CPUMAX_RANDOM_DROP_PCT=10\nCPUMAX_RANDOM_WAIT_MIN_S=10\nCPUMAX_RANDOM_WAIT_MAX_S=10\nSCREEN_POLICY=cap\n";
     fs::write(m.0.config(),&cfg)?;
     m.put(WM,"mCurrentFocus=Window{a u0 dev.daily/.Main}\n")?;
     let mut d=Daemon::claim(&m.0)?;
     let mut s=crate::service::Sampler::default();
     let lit=m.observe(&mut d,&mut s)?;
-    contains_all(&lit,&["state=normal","screen=on"]);
-    m.check("1900800","2112000","600000000");
-    // External raise while the display turns off: handoff remains authoritative
-    // and the next dark patrol must not create a new step or random timer.
-    m.put(&format!("{C}/policy0/scaling_max_freq"),"3628800")?;
-    m.put(&format!("{C}/policy6/scaling_max_freq"),"4608000")?;
+    contains_all(&lit,&["state=normal","screen=on","cap_cpu_writes=2","cap_gpu_writes=1"]);
+    m.check("2112000","2438400","600000000");
     m.put("sys/class/backlight/panel0-backlight/brightness","0\n")?;
     m.put("dev/soc_freqcap/dumpsys_power","mWakefulness=Dozing\n")?;
-    let off=m.observe(&mut d,&mut s)?;
-    contains_all(&off,&["screen=off"]);
-    assert_eq!(fs::read_to_string(m.0.root.join(format!("{C}/policy0/scaling_max_freq")))?.trim(),"3628800");
-    assert_eq!(fs::read_to_string(m.0.root.join(format!("{C}/policy6/scaling_max_freq")))?.trim(),"4608000");
-    assert_eq!(fs::read_to_string(m.0.root.join(format!("{C}/policy0/scaling_min_freq")))?.trim(),"787200");
-    assert_eq!(fs::read_to_string(m.0.root.join(format!("{C}/policy6/scaling_min_freq")))?.trim(),"883200");
+    contains_all(&m.observe(&mut d,&mut s)?,&["screen=off","soff_keep=1"]);
+    m.put(&format!("{C}/policy0/scaling_max_freq"),"3628800")?;
+    m.put(&format!("{C}/policy6/scaling_max_freq"),"4608000")?;
+    m.put(G,"900000000")?;
+    // Go well beyond the post-submit guard and the random dwell deadline.
+    let now=mono_ms();
+    for dt in [350,30_000,120_000] {
+        let off=d.sampled(&m.0,&Input{now:now+dt,screen:Some(false),..Input::default()},true)?;
+        contains_all(&off,&["screen=off","soff_keep=1","cap_cpu_writes=2","cap_gpu_writes=1"]);
+        m.check("3628800","4608000","900000000");
+    }
+    d.idle_once(&m.0,210)?; // GPU post-write guard uses the real monotonic clock.
+    let wake=m.tick(&mut d,"dev.daily",120_350)?;
+    contains_all(&wake,&["cpu_result_0=pending","cap_cpu_writes=4"]);
+    m.check("2112000","2438400","600000000");
     assert!(d.finish()?.is_empty());
+    m.check("3628800","4608000","900000000");
     Ok(())
 }
 

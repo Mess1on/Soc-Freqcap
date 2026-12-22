@@ -206,9 +206,10 @@ impl Watch {
         Self{stream:Events::start(0),stats:Stats::default(),active:false,perf_only:false,retry:0,enabled}
     }
     fn suspend(&mut self) {
+        if !self.active {return;}
         self.stats.count=self.stats.count.saturating_add(self.stream.seen());
         self.stats.lost=self.stats.lost.saturating_add(self.stream.lost());
-        self.stream.stop();self.stream=Events::start(0);self.active=false;
+        self.stream=Events::start(0);self.active=false;
     }
     fn fail(&mut self,now:i64,backend:i32){
         self.stats.errno=self.stream.error().max(1);
@@ -268,7 +269,6 @@ pub struct Daemon {
     failures:u32,
     cpu_after:[i64;16],
     errors:[u8;16],
-    last_epoch:i64,
     last_daily:Option<i64>,
     /// Per-policy continuous dwell at the final cap, not an intermediate OPP.
     random_drop:[RandomDrop;16],
@@ -284,7 +284,7 @@ impl Daemon {
         Ok(Self {owner,selector:Selector::default(),scene:Scene::Recovery,e:engine,
             events:Watch::new(paths.root==std::path::Path::new("/")),fas:sf_fas::Observer::default(),stamp:None,cfg,started,tick:0,
             retry_handoff:!pending.is_empty(),gpu:Report::default(),gpu_request:0,cpu:[Report::default();16],
-            failures:0,cpu_after:[0;16],errors:[0;16],last_epoch:0,last_daily:None,
+            failures:0,cpu_after:[0;16],errors:[0;16],last_daily:None,
             random_drop:[RandomDrop::default();16]})
     }
     /// A partial read cannot unlock the previous scene or reset pending state.
@@ -302,10 +302,13 @@ impl Daemon {
     }
     fn before_submit(&mut self,p:&Paths)->io::Result<bool> {
         if self.permitted(p){return Ok(true);}
+        self.revoke()?;Ok(false)
+    }
+    fn revoke(&mut self)->io::Result<()> {
         self.scene=Scene::Recovery;
         self.events.suspend();
         if self.owner.should_stop(){self.release()?;}
-        Ok(false)
+        Ok(())
     }
     fn release(&mut self)->io::Result<Pending>{
         if !self.owner.alive(){return Err(io::ErrorKind::AlreadyExists.into());}
@@ -320,12 +323,16 @@ impl Daemon {
         lifecycle::clean_shutdown(&self.owner,&mut self.e)?;
         Ok(self.e.pending())
     }
+    fn authorized(owner:&Owner,cfg:&Config,stamp:Option<[u64;9]>,p:&Paths)->bool {
+        !owner.should_stop() && cfg.valid_strategy() && stamp==Some(Config::identity(p))
+    }
     fn permitted(&self,p:&Paths)->bool {
-        self.owner.alive() && !lifecycle::stopping() && !lifecycle::blocked(p) &&
-        !lifecycle::paused(p) && self.cfg.valid_strategy() && self.stamp==Some(Config::identity(p))
+        Self::authorized(&self.owner,&self.cfg,self.stamp,p)
     }
     pub(crate) fn prepare(&mut self,p:&Paths)->Option<(&Config,&Engine,[u64;9])> {
-        if !self.reload(p) || !self.permitted(p) { return None; }
+        // reload already checked identity. Sampling cannot submit; recheck
+        // after sampling, before every submission and before granting Kin.
+        if !self.reload(p) || self.owner.should_stop() { return None; }
         Some((&self.cfg, &self.e, self.stamp?))
     }
     pub(crate) fn patrol_due(&self,p:&Paths)->bool {
@@ -365,7 +372,9 @@ impl Daemon {
         }
         self.scene=next;
         self.e.set_screen_off(input.screen!=Some(true));
-        if next==Scene::FocusGap || (!loaded && self.failures<3) { self.events.suspend(); }
+        // ScreenCap holds existing requests only. A direct cap with ramp=false
+        // would still submit a new value on the next long dark patrol.
+        if matches!(next,Scene::FocusGap|Scene::ScreenCap) || (!loaded && self.failures<3) { self.events.suspend(); }
         else if !self.scene.applies() || self.retry_handoff {
             self.release()?;
             if self.retry_handoff && self.scene.applies(){self.scene=Scene::Recovery;}
@@ -395,18 +404,13 @@ impl Daemon {
         let mut goals=[0u32;16];
         // A policy absent from this patrol must not inherit a running timer.
         let previous=std::mem::take(&mut self.random_drop);
-        // Screen-off must not create new frequency writes. Existing journal
-        // ownership remains untouched and the normal handoff path still runs.
-        let allow_extra=self.cfg.cpumax_random_drop_pct>0 && self.scene==Scene::Normal
-            && !input.frame.camera && !input.frame.screen_off && now>0;
-        let allow_ramp=self.cfg.cpumax_half_step && self.scene==Scene::Normal
-            && !input.frame.camera && !input.frame.screen_off;
+        debug_assert_eq!(self.scene,Scene::Normal);
+        let eligible=!input.frame.camera && !input.frame.screen_off;
+        let allow_extra=eligible && self.cfg.cpumax_random_drop_pct>0 && now>0;
+        let allow_ramp=eligible && self.cfg.cpumax_half_step;
         self.events.stats.checks+=1;
         for policy in policies {
             let i=policy.id as usize;
-            if self.scene==Scene::ScreenCap && !self.e.owns_cpu_request(policy.id) {
-                self.cpu[i]=Report::default();continue;
-            }
             // Only per-app AI needs a floor for planning. apply_cpu() checks
             // the live floor independently before every actual down-write.
             let min=if input.frame.ai[..2]!=[0,0] {self.e.cpu_min(policy.id).unwrap_or(0)} else {0};
@@ -414,8 +418,7 @@ impl Daemon {
             if self.cpu[i].goal!=target { self.cpu_after[i]=0;self.errors[i]=0; }
             self.cpu[i]=Report{goal:target,result:"pending"};
             if target<=0 {self.cpu[i].result="floor";continue;}
-            // Events report excursions even if the platform changed back before
-            // the next read. The event threshold is always the final ceiling.
+            // Keep the final ceiling armed throughout the ramp.
             for (id,goal) in goals.iter_mut().enumerate(){if policy.members & (1<<id)!=0{*goal=target as u32;}}
             let dwell=previous[i];
             let mut extra=None;
@@ -447,21 +450,25 @@ impl Daemon {
                 else {self.errors[i]=0;self.cpu_after[i]=if result.submitted{now+150}else{0};}
             }
         }
-        if self.scene==Scene::Normal{self.events.arm(now,goals);}else{self.events.suspend();}
+        self.events.arm(now,goals);
         self.gpu=Report::default();self.gpu_request=0;
-        if self.scene==Scene::ScreenCap && !self.e.owns_gpu_request(){return Ok(());}
-        if let Ok(Some(g))=self.e.gpu(){
-            match input.frame.gpu(&self.cfg,&g) {
+        let mut revoked=false;
+        let result=self.e.plan_gpu(|g| {
+            match input.frame.gpu(&self.cfg,g) {
                 GpuPlan::Invalid=>self.gpu.result="invalid",
                 GpuPlan::Reject{requested}=>{self.gpu_request=requested;self.gpu.result="rejected";}
                 GpuPlan::Cap{requested,target}=>{
                     self.gpu_request=requested;
-                    if !self.before_submit(p)?{return Ok(());}
-                    let r=self.e.apply_gpu(target)?;
-                    self.gpu=Report{goal:target,result:observation(&r)};
-                    self.events.stats.gpu+=u64::from(r.submitted);
+                    revoked = !Self::authorized(&self.owner,&self.cfg,self.stamp,p);
+                    if !revoked {self.gpu.goal=target;return Some(target);}
                 }
             }
+            None
+        })?;
+        if revoked {return self.revoke();}
+        if let Some(r)=result {
+            self.gpu.result=observation(&r);
+            self.events.stats.gpu+=u64::from(r.submitted);
         }
         Ok(())
     }
@@ -538,7 +545,8 @@ impl Daemon {
         let restoring=self.retry_handoff || (!holding && !self.scene.applies() && !pending.is_empty());
         let pkg=input.package.as_deref().filter(|v|input.screen==Some(true) && crate::config::valid_package(v)).unwrap_or("-");
         let game=self.scene==Scene::Game;
-        let game_pkg=if game && input.confirmed && self.cfg.is_game(pkg) {pkg}else{"-"};
+        let listed=self.cfg.is_game(pkg);
+        let game_pkg=if game && input.confirmed && listed {pkg}else{"-"};
         let game_off=game && input.screen!=Some(true);
         let _=writeln!(out,"sf_options=1\nsoff_game={}\ngame_pkg={game_pkg}\nsoff_keep={}",
             u8::from(game_off),u8::from(self.scene==Scene::ScreenCap));
@@ -547,7 +555,7 @@ impl Daemon {
         let active=self.scene.applies() && !restoring && self.failures==0;
         let _=writeln!(out,"cap_only=1\ncpu_downonly=1\nstrat={}\nfg={pkg}\nfgsrc={src}\ncat={category}\ngame_cap=0\nhandoff_pending={}\nwalt_cap_pending={}\ncpu_control={}\ncap_pending={}\nboot_full={}\ninterval={}",u8::from(self.cfg.smart),u8::from(restoring),u8::from(pending.walt),if restoring || holding {"pending"}else{"downonly"},pending.settling,self.cfg.boot,self.cfg.interval);
         metrics(&mut out,&input.sample);
-        let fgtype=if self.cfg.is_game(pkg) {0} else {match category {
+        let fgtype=if listed {0} else {match category {
             "video"=>2,"social"=>4,"reading"|"news"=>5,"audio"=>1,_=>-1,
         }};
         let cat=input.frame.category.and_then(|i|self.cfg.cat.get(i)).copied().unwrap_or_default();
@@ -563,11 +571,10 @@ impl Daemon {
         let _=writeln!(out,"fgtype={fgtype}\nsrc={cpu_src}\ngsrc={gpu_src}\ncatcpu={}\ncatgpu={}\nsmart={fsm}\nfsm={fsm}\nkin_protocol=3\nprofile={}\nconfig_failures={}",
             cat.0[0],cat.1,if self.cfg.profile_id.is_empty(){"-"}else{&self.cfg.profile_id},self.failures);
         let _=writeln!(out,"ver={VERSION}\nstate={}\nreason={}\npid={}\ntick={}\nscreen={}\nmin_control=system\ncap_events={}\ncap_event_count={}\ncap_event_lost={}\ncap_event_errno={}\ncap_event_wakes={}\ncap_cpu_writes={}\ncap_gpu_writes={}\ncap_event_checks={}\nwalt_cap_active=0\ncminw=0\nkt_active=0\nkt_writes=0\n",self.scene.state(),self.scene.reason(),std::process::id(),self.tick,match input.screen {Some(true)=>"on",Some(false)=>"off",None=>"unknown"},self.events.backend(),self.events.stats.count+self.events.stream_seen(),self.events.stats.lost+self.events.stream_lost(),self.events.stats.errno,self.events.stats.wakes,self.events.stats.cpu,self.events.stats.gpu,self.events.stats.checks);
-        let policies=self.e.topology()?;
+        let (policies,states)=self.e.patrol_snapshot()?;
         let mut rows=Vec::with_capacity(policies.len());
-        for p in &policies {
+        for (p,state) in policies.iter().zip(states) {
             let id=p.id as usize;
-            let state=self.e.cpu(p.id)?;
             let goal=if active{self.cpu[id].goal}else{0};
             let max=state.max_khz.unwrap_or(0);
             let result=match (active,self.cpu[id].result) {
@@ -601,16 +608,13 @@ impl Daemon {
         });
         Ok(out)
     }
-    pub fn idle_once(&mut self,p:&Paths,delay:i32)->io::Result<()>{
+    pub fn idle_once(&mut self,_p:&Paths,delay:i32)->io::Result<()>{
         if self.owner.should_stop(){let _=self.release()?;return Ok(());}
         let now=mono_ms();self.owner.heartbeat(now)?;
         let _=self.events.wait(delay.clamp(0,1600))?;
-        if now.saturating_sub(self.last_epoch)>60_000 {self.last_epoch=now;}
-        // A stale configuration only revokes permission for a NEW write.
-        // Dropping existing ownership here would raise Max on every reload.
-        // Pause/disable/signal are explicit handoff requests. Lock loss is not.
+        // Pause/disable/signal require release; a lost lock must never restore.
         if !self.owner.alive(){return Err(io::ErrorKind::AlreadyExists.into());}
-        if self.owner.should_stop() || lifecycle::blocked(p){let _=self.release()?;}
+        if self.owner.should_stop(){let _=self.release()?;}
         Ok(())
     }
     pub fn uptime_ms(&self)->i64 {mono_ms().saturating_sub(self.started)}
