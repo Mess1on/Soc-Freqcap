@@ -1,0 +1,16 @@
+{
+  "source_repo": "Mess1on/Soc-Freqcap",
+  "source_branch": "main",
+  "source_commit": "864c5a2f0a6ccca197d0fb49778e6dbcdbaa00c6",
+  "rust_ci_run": 50753657210,
+  "artifact_id": 17417078356,
+  "artifact_name": "rust-candidate",
+  "candidate_sha256": "7ad26cb0259becd066cf5dfbab62dcb2c51938004413b247670d7a63857100e2",
+  "module_sha256": "102afcb962075c06fffa7bef3c66f6d8edb8f3a502b35aa0849dc627b8a3c8dd",
+  "daemon_sha256": "02cbc32d2cb23b0b7d18301a848f149d3e008852e80e597e977ae05ac5b3fa39",
+  "module_version": "V2.6 R4 Preview 3",
+  "module_version_code": 2601222,
+  "daemon_version": "socfreqd 2.6 R4 Preview 3",
+  "baseline_archive_sha256": "a016a89984608fceec0aca91b95406bb6bab80eb42c08a2a54fddc53d423564f",
+  "baseline_daemon_sha256": "2f947886e898bf8b0e8075b7e0b39a96176d1abc165b6ee7c054832be22bb84a"
+}

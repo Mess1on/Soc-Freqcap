@@ -1,0 +1,2 @@
+7ad26cb0259becd066cf5dfbab62dcb2c51938004413b247670d7a63857100e2  Soc-Freqcap-V2.6-R4-Preview3-rust-candidate.zip
+102afcb962075c06fffa7bef3c66f6d8edb8f3a502b35aa0849dc627b8a3c8dd  Soc-Freqcap-V2.6-R4-Preview3-rust-module.zip
