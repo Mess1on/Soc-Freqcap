@@ -108,6 +108,12 @@ pub struct Config {
     pub interval:i32,
     pub grace:i32,
     pub boot:i32,
+    /// One half-gap step per patrol. Zero restores the direct limiter.
+    pub cpumax_half_step:bool,
+    /// Optional extra drop after continuous equality, independent of stepping.
+    pub cpumax_random_drop_pct:i32,
+    pub cpumax_random_wait_min_s:i32,
+    pub cpumax_random_wait_max_s:i32,
     pub soff_interval:i32,
     pub idle_interval:i32,
     pub idle_current_ma:i32,
@@ -142,6 +148,15 @@ impl Config {
         let interval=f.number("INTERVAL",2,60,5);
         let grace=f.number("GAME_GRACE_SEC",interval,300,30);
         let boot=f.number("BOOT_FULL_S",0,600,60);
+        // Existing installs need no migration. An explicit 0 keeps direct caps.
+        let cpumax_half_step=f.on("CPUMAX_HALF_STEP",true);
+        // Randomization is opt-in for old configs. Its timer does not pace the ramp.
+        let cpumax_random_drop_pct=f.number("CPUMAX_RANDOM_DROP_PCT",0,10,0);
+        let cpumax_random_wait_min_s=f.number("CPUMAX_RANDOM_WAIT_MIN_S",10,60,10);
+        let cpumax_random_wait_max_s=f.number("CPUMAX_RANDOM_WAIT_MAX_S",10,60,60);
+        let (cpumax_random_wait_min_s,cpumax_random_wait_max_s)=if cpumax_random_wait_min_s<=cpumax_random_wait_max_s {
+            (cpumax_random_wait_min_s,cpumax_random_wait_max_s)
+        } else {(10,60)};
         let soff_interval=f.number("SOFF_INTERVAL",5,300,15);
         let idle_interval=f.number("IDLE_INTERVAL",10,300,30);
         let idle_current_ma=f.number("IDLE_CURRENT_MA",20,2000,250);
@@ -153,6 +168,7 @@ impl Config {
         let app_profile=f.on("APP_PROFILE",true);
         let (profile_id,profile)=profile(f,app_profile).unwrap_or_default();
         Self {fas:sf_fas::Prepared::default(),fields,strength,smart,cpu,fixed,gpu,fixed_gpu,interval,grace,boot,
+              cpumax_half_step,cpumax_random_drop_pct,cpumax_random_wait_min_s,cpumax_random_wait_max_s,
               soff_interval,idle_interval,idle_current_ma,idle_hold,quiet_night,quiet_night_s,quiet_start,quiet_end,app_profile,
               games:BTreeSet::new(),modes:BTreeMap::new(),profile,profile_id,
               cat:[44,55,50,0,100,100].map(|n|([n;4],0)),members:BTreeMap::new(),stamp:0}
@@ -278,6 +294,13 @@ mod tests {
         c.categories("video=org.video\nvideo_cpu_big=39\nvideo_gpu=41\n",true);
         assert_eq!(c.cat[0],([39,50,50,50],41));assert_eq!(c.category("org.video"),Some(0));
         assert_eq!(c.category("bad.entry"),Some(3));
+    }
+    #[test]
+    fn random_cpumax_window_is_bounded(){
+        let c=Config::parse(Fields::parse("CPUMAX_RANDOM_DROP_PCT=10\nCPUMAX_RANDOM_WAIT_MIN_S=10\nCPUMAX_RANDOM_WAIT_MAX_S=60\n"));
+        assert_eq!((c.cpumax_random_drop_pct,c.cpumax_random_wait_min_s,c.cpumax_random_wait_max_s),(10,10,60));
+        let c=Config::parse(Fields::parse("CPUMAX_RANDOM_DROP_PCT=90\nCPUMAX_RANDOM_WAIT_MIN_S=60\nCPUMAX_RANDOM_WAIT_MAX_S=10\n"));
+        assert_eq!((c.cpumax_random_drop_pct,c.cpumax_random_wait_min_s,c.cpumax_random_wait_max_s),(0,10,60));
     }
     #[test]
     fn profile_needs_all_specified_axes_valid(){
