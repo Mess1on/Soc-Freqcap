@@ -80,8 +80,26 @@ impl Screen {
         self.selected.as_ref().is_some_and(|path| read(root, path) != self.last_raw)
     }
 
+    pub fn still_dark(&mut self, root: &Root, now: i64) -> bool {
+        // A transition or loss of a known panel must trigger full observation.
+        // Reuse the fresh signal only within this call, never across a power RPC.
+        let raw = match &self.selected {
+            Some(path) => {
+                let value = read(root, path);
+                if value.is_none() || value != self.last_raw { return false; }
+                value
+            }
+            None => self.signal(root),
+        };
+        self.update(root, now, false, raw) == Some(false)
+    }
+
     pub fn sample(&mut self, root: &Root, now: i64, force: bool) -> Option<bool> {
         let raw = self.signal(root);
+        self.update(root, now, force, raw)
+    }
+
+    fn update(&mut self, root: &Root, now: i64, force: bool, raw: Option<bool>) -> Option<bool> {
         self.ticks = self.ticks.saturating_add(1);
         let (period, max_ticks) = match (raw, self.on) {
             (Some(true), Some(true)) => (60_000, 60),
