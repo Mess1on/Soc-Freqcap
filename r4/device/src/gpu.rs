@@ -101,7 +101,11 @@ impl GpuSnapshot {
     }
 
     fn decode(&self, v: i64) -> Option<i64> {
-        match self.axis {
+        self.decode_axis(self.axis, v)
+    }
+
+    fn decode_axis(&self, axis: GpuAxis, v: i64) -> Option<i64> {
+        match axis {
             GpuAxis::Hz | GpuAxis::Mhz if v == 0 => Some(self.hw_max),
             GpuAxis::Hz => (1..=LIMIT).contains(&v).then_some(v),
             GpuAxis::Mhz => v.checked_mul(MHZ).filter(|n| (1..=LIMIT).contains(n)),
@@ -276,9 +280,7 @@ fn probe(root: &Root, pinned: Option<&str>) -> io::Result<Option<Device>> {
     let indices = (0..freq.len() as i64).collect();
     let gpu = snapshot(path, freq, indices, node.raw, min)?;
     let other = if let Some((other_path, n)) = other {
-        let mut axis_view = gpu.clone();
-        axis_view.axis = axis(other_path);
-        Some((n, axis_view.decode(n.raw).ok_or_else(invalid)?))
+        Some((n, gpu.decode_axis(axis(other_path), n.raw).ok_or_else(invalid)?))
     } else {
         None
     };

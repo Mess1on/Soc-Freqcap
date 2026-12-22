@@ -134,6 +134,11 @@ impl Engine {
         self.resume_at = now_ms().saturating_add(ms);
     }
 
+    /// Row presence only, not evidence of ownership or permission to submit.
+    pub fn has_records(&self) -> bool {
+        !self.journal.rows.is_empty()
+    }
+
     pub fn pending(&self) -> Pending {
         self.journal.pending(&self.root)
     }
@@ -169,7 +174,7 @@ enum Ownership {
 impl Engine {
     fn can_apply(&mut self) -> io::Result<bool> {
         self.journal.lock(&self.root)?;
-        Ok(!self.startup && !self.pending().blocked())
+        Ok(!self.startup && !self.journal.blocked(&self.root))
     }
 
     fn sync(&mut self, path: &str, n: Node) -> io::Result<Ownership> {

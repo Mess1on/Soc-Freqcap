@@ -106,6 +106,24 @@ impl Node {
     }
 }
 
+/// Read-only view of one opened directory. Child names still go through
+/// `open` and its single-component and O_NOFOLLOW checks. Never used to submit.
+pub(crate) struct Reader(File);
+
+impl Reader {
+    pub fn child(&self, name: &str) -> io::Result<Self> {
+        open(&self.0, name, DIRECTORY).map(Self)
+    }
+
+    pub fn text(&self, name: &str, limit: usize) -> io::Result<String> {
+        read(&open(&self.0, name, libc::O_RDONLY)?, limit)
+    }
+
+    pub fn number(&self, name: &str) -> io::Result<i64> {
+        decimal(self.text(name, 63)?.trim_end())
+    }
+}
+
 pub(crate) struct Root {
     base: File,
     live: bool,
@@ -141,6 +159,10 @@ impl Root {
             fd = open(&fd, component, DIRECTORY)?;
         }
         Ok(fd)
+    }
+
+    pub fn reader(&self, path: &str) -> io::Result<Reader> {
+        self.dir(path).map(Reader)
     }
 
     fn file(&self, path: &str, flags: i32) -> io::Result<File> {

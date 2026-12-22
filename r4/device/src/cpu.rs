@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-use crate::fs::{decimal, invalid, now_ms, optional, Id, Node, Root};
+use crate::fs::{decimal, invalid, now_ms, optional, Id, Node, Reader, Root};
 use crate::{Engine, Outcome, Status};
 use std::io;
 
@@ -91,21 +91,25 @@ fn policy(root: &Root, id: u32) -> io::Result<Policy> {
     if id >= 16 {
         return Err(invalid());
     }
-    let d = dir(id);
-    let raw = root.text(&format!("{d}/scaling_available_frequencies"), 4094).unwrap_or_default();
+    // Each apply and its final validation reopen the policy from the root.
+    read_policy(root.reader(&dir(id)).map_err(|_| invalid())?, id)
+}
+
+fn read_policy(d: Reader, id: u32) -> io::Result<Policy> {
+    let raw = d.text("scaling_available_frequencies", 4094).unwrap_or_default();
     let frequencies = table(&raw).unwrap_or_default();
-    let maximum = root.number(&format!("{d}/cpuinfo_max_freq")).unwrap_or(0);
+    let maximum = d.number("cpuinfo_max_freq").unwrap_or(0);
     let hw_max = maximum.max(frequencies.last().copied().unwrap_or(0));
     if !(1..=MAX).contains(&hw_max) {
         return Err(invalid());
     }
-    let mask = root.text(&format!("{d}/related_cpus"), 1023)
+    let mask = d.text("related_cpus", 1023)
         .and_then(|text| members(&text)).unwrap_or(0);
-    let boost = root.text(&format!("{d}/scaling_boost_frequencies"), 4094)
+    let boost = d.text("scaling_boost_frequencies", 4094)
         .and_then(|s| table(&s)).unwrap_or_default();
     Ok(Policy {
         id, members: mask | (1 << id), tier: 0,
-        hw_min: root.number(&format!("{d}/cpuinfo_min_freq")).unwrap_or(0), hw_max,
+        hw_min: d.number("cpuinfo_min_freq").unwrap_or(0), hw_max,
         opps: if frequencies.is_empty() { String::new() } else { raw },
         frequencies, boost,
     })
@@ -113,7 +117,15 @@ fn policy(root: &Root, id: u32) -> io::Result<Policy> {
 
 impl Engine {
     pub fn topology(&self) -> io::Result<Vec<Policy>> {
-        let mut policies: Vec<_> = (0..16).filter_map(|id| policy(&self.root, id).ok()).collect();
+        // Discovery only: the original empty result on unavailable cpufreq is
+        // intentional. No positive or negative topology cache survives this call.
+        let Ok(base) = self.root.reader("/sys/devices/system/cpu/cpufreq") else {
+            return Ok(Vec::new());
+        };
+        let mut policies: Vec<_> = (0..16).filter_map(|id| {
+            let d = base.child(&format!("policy{id}")).ok()?;
+            read_policy(d, id).ok()
+        }).collect();
         let mut ladder: Vec<_> = policies.iter().map(|p| p.hw_max).collect();
         ladder.sort_unstable();
         ladder.dedup();
@@ -125,11 +137,19 @@ impl Engine {
         Ok(policies)
     }
 
+    /// Optional AI floor input only. Not a substitute for the writer's fresh floor check.
+    pub fn cpu_min(&self, id: u32) -> Option<i64> {
+        if id >= 16 { return None; }
+        self.root.number(&format!("{}/scaling_min_freq", dir(id))).ok()
+            .filter(|v| (1..=MAX).contains(v))
+    }
+
     pub fn cpu(&self, id: u32) -> io::Result<CpuSnapshot> {
         if id >= 16 {
             return Err(invalid());
         }
-        let get = |name: &str| self.root.number(&format!("{}/{name}", dir(id))).ok()
+        let directory = self.root.reader(&dir(id)).ok();
+        let get = |name: &str| directory.as_ref()?.number(name).ok()
             .filter(|v| (1..=MAX).contains(v));
         Ok(CpuSnapshot {
             id, min_khz: get("scaling_min_freq"), max_khz: get("scaling_max_freq"),
