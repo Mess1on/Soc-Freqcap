@@ -178,20 +178,20 @@ impl Engine {
     }
 
     fn sync(&mut self, path: &str, n: Node) -> io::Result<Ownership> {
-        let Some(row) = self.journal.get(path).cloned() else {
+        let Some(row) = self.journal.get(path) else {
             return Ok(Ownership::New);
         };
         match row.observe(n) {
             Observation::Wait => Ok(Ownership::Pending),
             Observation::Lost => {
+                let replaced = row.id != n.id;
                 self.journal.set(&self.root, path, None)?;
-                // Never reuse either the old before or the old permission on a
-                // replacement node. Require a new sample on the next patrol.
-                Ok(if row.id == n.id { Ownership::New } else { Ownership::Pending })
+                // A replacement node requires a new observation on the next patrol.
+                Ok(if replaced { Ownership::Pending } else { Ownership::New })
             }
             Observation::Owned => {
                 if row.until != 0 {
-                    self.journal.set(&self.root, path, Some(row.confirmed()))?;
+                    self.journal.set(&self.root, path, Some(row.clone().confirmed()))?;
                 }
                 Ok(Ownership::Confirmed)
             }

@@ -331,6 +331,17 @@ impl Engine {
         let Some(device) = self.probe_gpu()? else {
             return Ok(Outcome::new(Status::Unsupported, 0, None));
         };
+        self.apply_probed(device, target_hz)
+    }
+
+    /// Plan and act on one private read. A potential write still probes both
+    /// axes, table, floor and node identity again inside journal.submit().
+    pub fn plan_gpu(&mut self, plan: impl FnOnce(&GpuSnapshot) -> Option<i64>) -> io::Result<Option<Outcome>> {
+        let Ok(Some(device)) = self.probe_gpu() else { return Ok(None) };
+        plan(&device.gpu).map(|hz| self.apply_probed(device, hz)).transpose()
+    }
+
+    fn apply_probed(&mut self, device: Device, target_hz: i64) -> io::Result<Outcome> {
         let g = device.gpu;
         let target = g.snap(target_hz).unwrap_or(0);
         let result = |s| Ok(Outcome::new(s, target, g.max_hz));

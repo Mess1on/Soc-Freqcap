@@ -16,13 +16,13 @@ fn dir(id: u32) -> String {
 }
 
 fn max_path(id: u32) -> String {
-    format!("{}/scaling_max_freq", dir(id))
+    format!("{BASE}/cpufreq/policy{id}/scaling_max_freq")
 }
 
 pub(crate) fn id(path: &str) -> Option<u32> {
-    let n: u32 = path.strip_prefix(BASE)?.strip_prefix("/cpufreq/policy")?
-        .strip_suffix("/scaling_max_freq")?.parse().ok()?;
-    (n < 16 && path == max_path(n)).then_some(n)
+    let digits = path.strip_prefix(BASE)?.strip_prefix("/cpufreq/policy")?.strip_suffix("/scaling_max_freq")?;
+    let n = decimal(digits).ok()?;
+    (n < 16 && (digits.len() == 1 || !digits.starts_with('0'))).then_some(n as u32)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,7 +50,7 @@ impl Policy {
     // may be below the mathematical midpoint, but never below the final target.
     fn half_step(&self, current: i64, base: i64) -> i64 {
         let midpoint = current - (current - base) / 2;
-        self.snap(midpoint).unwrap_or(base).max(base)
+        self.snap(midpoint.min(current - 1)).unwrap_or(base).max(base)
     }
 }
 
@@ -99,10 +99,18 @@ fn policy(root: &Root, id: u32) -> io::Result<Policy> {
         return Err(invalid());
     }
     // Each apply and its final validation reopen the policy from the root.
-    read_policy(root.reader(&dir(id)).map_err(|_| invalid())?, id)
+    read_policy(&root.reader(&dir(id)).map_err(|_| invalid())?, id)
 }
 
-fn read_policy(d: Reader, id: u32) -> io::Result<Policy> {
+fn snapshot(d: Option<&Reader>, id: u32) -> CpuSnapshot {
+    let get = |name: &str| d?.number(name).ok().filter(|v| (1..=MAX).contains(v));
+    CpuSnapshot {
+        id, min_khz: get("scaling_min_freq"), max_khz: get("scaling_max_freq"),
+        cur_khz: get("cpuinfo_cur_freq").or_else(|| get("scaling_cur_freq")),
+    }
+}
+
+fn read_policy(d: &Reader, id: u32) -> io::Result<Policy> {
     let raw = d.text("scaling_available_frequencies", 4094).unwrap_or_default();
     let frequencies = table(&raw).unwrap_or_default();
     let maximum = d.number("cpuinfo_max_freq").unwrap_or(0);
@@ -124,14 +132,27 @@ fn read_policy(d: Reader, id: u32) -> io::Result<Policy> {
 
 impl Engine {
     pub fn topology(&self) -> io::Result<Vec<Policy>> {
-        // Discovery only: the original empty result on unavailable cpufreq is
-        // intentional. No positive or negative topology cache survives this call.
+        self.scan_policies(|_, _| {})
+    }
+
+    /// Fresh post-evaluation readback. Never used to authorize a write.
+    pub fn patrol_snapshot(&self) -> io::Result<(Vec<Policy>, Vec<CpuSnapshot>)> {
+        let mut states = Vec::with_capacity(2);
+        let policies = self.scan_policies(|d, id| states.push(snapshot(Some(d), id)))?;
+        Ok((policies, states))
+    }
+
+    fn scan_policies(&self, mut visit: impl FnMut(&Reader, u32)) -> io::Result<Vec<Policy>> {
         let Ok(base) = self.root.reader("/sys/devices/system/cpu/cpufreq") else {
             return Ok(Vec::new());
         };
-        let mut policies: Vec<_> = (0..16).filter_map(|id| {
-            let d = base.child(&format!("policy{id}")).ok()?;
-            read_policy(d, id).ok()
+        const NAMES: [&str; 16] = ["policy0", "policy1", "policy2", "policy3", "policy4", "policy5", "policy6", "policy7",
+            "policy8", "policy9", "policy10", "policy11", "policy12", "policy13", "policy14", "policy15"];
+        let mut policies: Vec<_> = NAMES.iter().enumerate().filter_map(|(id, name)| {
+            let d = base.child(name).ok()?;
+            let p = read_policy(&d, id as u32).ok()?;
+            visit(&d, p.id);
+            Some(p)
         }).collect();
         let mut ladder: Vec<_> = policies.iter().map(|p| p.hw_max).collect();
         ladder.sort_unstable();
@@ -166,13 +187,7 @@ impl Engine {
         if id >= 16 {
             return Err(invalid());
         }
-        let directory = self.root.reader(&dir(id)).ok();
-        let get = |name: &str| directory.as_ref()?.number(name).ok()
-            .filter(|v| (1..=MAX).contains(v));
-        Ok(CpuSnapshot {
-            id, min_khz: get("scaling_min_freq"), max_khz: get("scaling_max_freq"),
-            cur_khz: get("cpuinfo_cur_freq").or_else(|| get("scaling_cur_freq")),
-        })
+        Ok(snapshot(self.root.reader(&dir(id)).ok().as_ref(), id))
     }
 }
 

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 //! Fixed internal names only. A fixture never falls back to host paths, even
 //! through a symlink. Android resolves sysfs class aliases only in real mode.
-use std::ffi::CString;
+use std::ffi::CStr;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
@@ -9,7 +9,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
 pub(crate) fn invalid() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, "unsafe or incomplete device state")
+    io::ErrorKind::InvalidData.into()
 }
 
 pub(crate) fn now_ms() -> i64 {
@@ -39,16 +39,19 @@ pub(crate) fn optional<T>(r: io::Result<T>) -> io::Result<Option<T>> {
 const EXTRA: i32 = libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
 const DIRECTORY: i32 = libc::O_DIRECTORY; // O_RDONLY is zero on Linux/Android
 
-fn name(s: &str) -> io::Result<CString> {
-    if matches!(s, "" | "." | "..") || s.contains('/') {
+fn name<'a>(s: &str, buf: &'a mut [u8; 256]) -> io::Result<&'a CStr> {
+    if matches!(s, "" | "." | "..") || s.len() >= buf.len() || s.contains('/') {
         return Err(invalid());
     }
-    CString::new(s).map_err(|_| invalid())
+    buf[..s.len()].copy_from_slice(s.as_bytes());
+    buf[s.len()] = 0;
+    CStr::from_bytes_with_nul(&buf[..=s.len()]).map_err(|_| invalid())
 }
 
 pub(crate) fn open(dir: &File, leaf: &str, flags: i32) -> io::Result<File> {
-    let leaf = name(leaf)?;
-    // SAFETY: the one-component CString and the directory fd are live;
+    let mut buf = [0; 256];
+    let leaf = name(leaf, &mut buf)?;
+    // SAFETY: the one-component CStr and the directory fd are live;
     // mode applies only to newly created private journal files.
     let fd = unsafe { libc::openat(dir.as_raw_fd(), leaf.as_ptr(), flags | EXTRA, 0o600u32) };
     if fd < 0 {
@@ -62,12 +65,28 @@ pub(crate) fn read(file: &File, limit: usize) -> io::Result<String> {
     if !file.metadata()?.is_file() {
         return Err(invalid());
     }
-    let mut data = String::new();
+    let mut data = String::with_capacity(limit.min(128));
     file.take(limit as u64 + 1).read_to_string(&mut data)?;
     if data.len() > limit || data.contains('\0') {
         return Err(invalid());
     }
     Ok(data)
+}
+
+// Read through EOF or one overflow byte; never accept a truncated prefix.
+fn number(mut file: &File) -> io::Result<i64> {
+    if !file.metadata()?.is_file() { return Err(invalid()); }
+    let mut buf = [0; 64];
+    let mut used = 0;
+    while used < buf.len() {
+        match file.read(&mut buf[used..]) {
+            Ok(0) => return decimal(std::str::from_utf8(&buf[..used]).map_err(|_| invalid())?.trim_end()),
+            Ok(n) => used += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(invalid())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,7 +139,7 @@ impl Reader {
     }
 
     pub fn number(&self, name: &str) -> io::Result<i64> {
-        decimal(self.text(name, 63)?.trim_end())
+        number(&open(&self.0, name, libc::O_RDONLY)?)
     }
 }
 
@@ -154,11 +173,9 @@ impl Root {
         } else {
             path
         };
-        let mut fd = self.base.try_clone()?;
-        for component in absolute.strip_prefix('/').ok_or_else(invalid)?.split('/') {
-            fd = open(&fd, component, DIRECTORY)?;
-        }
-        Ok(fd)
+        let mut parts = absolute.strip_prefix('/').ok_or_else(invalid)?.split('/');
+        let first = open(&self.base, parts.next().ok_or_else(invalid)?, DIRECTORY)?;
+        parts.try_fold(first, |fd, part| open(&fd, part, DIRECTORY))
     }
 
     pub fn reader(&self, path: &str) -> io::Result<Reader> {
@@ -179,12 +196,12 @@ impl Root {
     }
 
     pub fn number(&self, path: &str) -> io::Result<i64> {
-        decimal(self.text(path, 63)?.trim_end())
+        number(&self.file(path, libc::O_RDONLY)?)
     }
 
     pub fn node(&self, path: &str) -> io::Result<Node> {
         let f = self.file(path, libc::O_RDONLY)?;
-        Node::from(&f, decimal(read(&f, 63)?.trim_end())?)
+        Node::from(&f, number(&f)?)
     }
 
     /// The caller has already journaled its intent. Never retry a short write.
@@ -215,7 +232,8 @@ impl Root {
     pub fn runtime(&self, create: bool) -> io::Result<File> {
         fn subdir(parent: &File, leaf: &str, create: bool) -> io::Result<File> {
             if create {
-                let child = name(leaf)?;
+                let mut buf = [0; 256];
+                let child = name(leaf, &mut buf)?;
                 // SAFETY: child is a validated component and parent stays open.
                 if unsafe { libc::mkdirat(parent.as_raw_fd(), child.as_ptr(), 0o700) } != 0 {
                     let e = io::Error::last_os_error();
