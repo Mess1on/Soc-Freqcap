@@ -201,7 +201,11 @@ fn msm_allows(text: &str, p: &Policy, current: i64) -> io::Result<()> {
             return Err(invalid());
         }
     }
-    if seen & p.members == p.members { Ok(()) } else { Err(invalid()) }
+    // MSM may only expose the clusters it controls. Silence about every
+    // member of this policy is not an external veto; partial coverage is
+    // ambiguous and still fails closed.
+    let covered = seen & p.members;
+    if covered == 0 || covered == p.members { Ok(()) } else { Err(invalid()) }
 }
 
 const HEADER: &str = "req, index, timestamp, cluster, pid, larget_min, smallest_max, min, max, max_cluster, comm, utc, stack";
@@ -283,24 +287,28 @@ fn evidence(root: &Root, p: &Policy, current: i64, off: bool) -> io::Result<Evid
     if !monitor {
         return Ok(Evidence::Unmonitored);
     }
-    let mut cluster = None;
-    for cpu in 0..16 {
-        if mask & (1 << cpu) != 0 {
-            let c = root.number(&format!("{BASE}/cpu{cpu}/topology/cluster_id"))?;
-            if cluster.replace(c).is_some_and(|prev| prev != c) {
-                return Err(invalid());
-            }
-        }
-    }
     match root.text(&format!("{FQM}/fqm_enable"), 31)?.trim_end() {
         "enabled=0" if !off
             && p.frequencies.first() == Some(&p.hw_min)
-            && p.frequencies.last() == Some(&current)
-            && p.boost.first().is_some_and(|&v| v > current)
-            && p.boost.last() == Some(&p.hw_max)
-            && root.text(&format!("{d}/boost"), 30)?.trim_end() == "0"
+            && (p.frequencies.contains(&current) || p.boost.contains(&current))
+            && match (p.frequencies.last(), p.boost.last()) {
+                (_, Some(&peak)) => peak == p.hw_max && p.boost.first().is_some_and(|&v| v > current),
+                (Some(&peak), None) => peak == p.hw_max,
+                _ => false,
+            }
+            && optional(root.text(&format!("{d}/boost"), 30))?
+                .map_or(p.boost.is_empty(), |text| text.trim_end() == "0")
             && root.text(&format!("{BASE}/cpufreq/boost"), 30)?.trim_end() == "0" => Ok(Evidence::Regular),
         "enabled=1" if root.number(&format!("{FQM}/fqm_dump_enable"))? == 1 => {
+            let mut cluster = None;
+            for cpu in 0..16 {
+                if mask & (1 << cpu) != 0 {
+                    let c = root.number(&format!("{BASE}/cpu{cpu}/topology/cluster_id"))?;
+                    if cluster.replace(c).is_some_and(|prev| prev != c) {
+                        return Err(invalid());
+                    }
+                }
+            }
             let text = root.text(&format!("{FQM}/fqm_dump"), 2050 * 511)?;
             fqm(&text, cluster.ok_or_else(invalid)?, current, now_ms())?;
             Ok(Evidence::Fqm)

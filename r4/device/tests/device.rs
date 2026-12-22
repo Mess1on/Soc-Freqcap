@@ -394,3 +394,27 @@ fn half_step_sequence_matches_current_minus_target_div_two() {
     assert_eq!(f.read(MAX0).unwrap().trim(),"3628800");
 }
 
+#[test]
+fn direct_cap_claims_legal_off_peak_max_and_restores_it() -> io::Result<()> {
+    let f = Fixture::cpu()?;
+    f.put(MAX0, "1996800\n")?;
+    f.put(MAX6, "3398400\n")?;
+    let mut e = f.engine()?;
+    for _ in 0..2 {
+        assert!(!e.patrol_cpu(0, 1900800, false, None)?.submitted);
+        assert!(!e.patrol_cpu(6, 2112000, false, None)?.submitted);
+    }
+    std::thread::sleep(Duration::from_millis(215));
+    for (id, target, before) in [(0, 1900800, "1996800"), (6, 2112000, "3398400")] {
+        let r = e.patrol_cpu(id, target, false, None)?;
+        assert!(r.submitted, "id={id} status={:?} target={} actual={:?}", r.status, r.target, r.actual);
+        assert_eq!((r.status, r.target, r.actual), (Status::Applied, target, Some(target)));
+        assert_eq!(f.read(if id == 0 { MAX0 } else { MAX6 })?.trim(), target.to_string());
+        assert!(f.read(JOURNAL)?.contains(before));
+    }
+    assert!(e.handoff()?.is_empty());
+    assert_eq!(f.read(MAX0)?.trim(), "1996800");
+    assert_eq!(f.read(MAX6)?.trim(), "3398400");
+    Ok(())
+}
+
