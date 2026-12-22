@@ -32,10 +32,13 @@ fn handlers()->io::Result<()> {
 fn fail(s:&str)->io::Error{io::Error::new(io::ErrorKind::InvalidData,s)}
 fn private(dir:&Path)->io::Result<()> {
     if !dir.exists(){fs::DirBuilder::new().mode(0o700).create(dir)?;}
+    runtime_identity(dir).map(|_| ())
+}
+pub(crate) fn runtime_identity(dir:&Path)->io::Result<(u64,u64)> {
     let info=dir.symlink_metadata()?;
     // SAFETY: geteuid has no arguments or memory preconditions.
     if !info.is_dir() || info.uid()!=unsafe{libc::geteuid()} || info.mode()&0o022!=0 {return Err(fail("unsafe runtime directory"));}
-    Ok(())
+    Ok((info.dev(), info.ino()))
 }
 pub fn write_atomic(dir:&Path,name:&str,data:&[u8])->io::Result<()> {
     if !matches!(name,"heartbeat"|"status"|"topology.saved"|"state"|"pause"|"cores.state"|"fas.last") {

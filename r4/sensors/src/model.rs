@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 //! R3 upper envelopes (kHz); no minimum-frequency policy. Learning is
 //! in-memory only: a single neutral bucket without wall-clock identity.
-use crate::{config::Config, cpu::Cpu, read::{Pressure, Root}, smart::Context, Sample, Tuning};
+use crate::{config::Config, smart::{Context, Topology}, Sample, Tuning};
 
 pub(crate) const GPU_CURVE: [i32; 6] = [20, 30, 50, 50, 50, 100];
 
@@ -186,7 +186,7 @@ impl Model {
         else { 120 * (self.slope.min(12_000) - rate) / (12_000 - rate) }
     }
 
-    pub fn alpha(&mut self, root: &Root<'_>, c: &Config, x: Context, s: &Sample) -> i32 {
+    pub fn alpha(&mut self, memory: Option<i32>, c: &Config, x: Context, s: &Sample) -> i32 {
         if !c.bounds { return 0; }
         let mut a = c.alpha;
         let junction = s.temperature_milli / 1000;
@@ -210,8 +210,7 @@ impl Model {
             let bump = self.trend(x.now_ms / 1000, td, s.charging);
             if !veto { a += bump; }
             if !x.screen_off {
-                let mem = root.read("proc/pressure/memory", 1024).and_then(|v| Pressure::parse(&v));
-                a += match mem.map_or(0, |p| p.avg) { 2000.. => 100, 500.. => 50, _ => 0 };
+                a += match memory.unwrap_or(0) { 2000.. => 100, 500.. => 50, _ => 0 };
             }
         }
         if c.charge_saver && s.charging { a += 100; }
@@ -219,7 +218,7 @@ impl Model {
         a.clamp(0, 1000)
     }
 
-    pub fn target(c: &Config, cpu: &Cpu, tier: usize, state: usize, s: &mut Sample) -> i32 {
+    pub fn target(c: &Config, cpu: &Topology<'_>, tier: usize, state: usize, s: &mut Sample) -> i32 {
         let ceiling = c.cpu[tier];
         let ov = c.cpu_curve[state][usize::from(tier != 0)];
         let table = match (cpu.clusters, tier) {

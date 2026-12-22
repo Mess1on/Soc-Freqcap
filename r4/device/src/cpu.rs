@@ -3,6 +3,8 @@ use crate::fs::{decimal, invalid, now_ms, optional, Id, Node, Reader, Root};
 use crate::{Engine, Outcome, Status};
 use std::io;
 
+mod plan;
+
 pub(crate) const MAX: i64 = 10_000_000;
 const BASE: &str = "/sys/devices/system/cpu";
 const FQM: &str = "/proc/oplus_freqreq_monitor";
@@ -44,13 +46,6 @@ pub struct Policy {
 impl Policy {
     pub fn snap(&self, target_khz: i64) -> Option<i64> {
         self.frequencies.iter().copied().rev().find(|&v| v <= target_khz)
-    }
-
-    // One step is exactly half of (current - final target). The selected OPP
-    // may be below the mathematical midpoint, but never below the final target.
-    fn half_step(&self, current: i64, base: i64) -> i64 {
-        let midpoint = current - (current - base) / 2;
-        self.snap(midpoint.min(current - 1)).unwrap_or(base).max(base)
     }
 }
 
@@ -390,14 +385,9 @@ impl Engine {
             self.samples[index] = None;
             return Ok(Outcome::new(Status::Unconfirmed, 0, Some(node.raw)));
         }
-        let goal = if half_step && node.raw > base {
-            p.half_step(node.raw, base)
-        } else if node.raw == base && base == target_khz && matches!(owner, super::Ownership::Confirmed) {
-            extra.filter(|&v| v > 0 && v < base && v * 100 >= base * 90 && p.snap(v) == Some(v))
-                .unwrap_or(base)
-        } else {
-            base
-        };
+        let owned = matches!(owner, super::Ownership::Confirmed);
+        let goal = plan::select(&p, node.raw, base, half_step,
+                                extra.filter(|_| owned && base == target_khz));
         let result = |s| Ok(Outcome::new(s, goal, Some(node.raw)));
         if node.raw <= goal || matches!(owner, super::Ownership::Pending) {
             self.samples[index] = None;

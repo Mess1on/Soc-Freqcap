@@ -564,3 +564,185 @@ fn screen_off_does_not_create_new_half_step_or_random_write() -> io::Result<()> 
     Ok(())
 }
 
+
+// Controlled clock for the coordinator only; no sleeps, random ranges or
+// hand-injected successful outcomes. Drive the real writer on a Mirror.
+fn daily_at(m: &Mirror, d: &mut Daemon, now: i64) -> io::Result<String> {
+    let valid = d.prepare(&m.0).is_some();
+    d.sampled(&m.0, &Input { now, screen: Some(true), package: Some("dev.daily".into()),
+        confirmed: true, source: "window".into(), ..Input::default() }, valid)
+}
+
+fn random_mirror(candidate: bool) -> io::Result<Mirror> {
+    let m = Mirror::new()?;
+    fs::write(m.0.config(), format!("{CONF}CPUMAX_RANDOM_DROP_PCT=10\nCPUMAX_RANDOM_WAIT_MIN_S=10\nCPUMAX_RANDOM_WAIT_MAX_S=10\n"))?;
+    if candidate {
+        for (id, table) in [
+            (0, "384000 787200 1536000 1785600 1900800 1996800 2112000 3628800"),
+            (6, "768000 883200 1632000 1977600 2112000 2438400 4396800 4608000")
+        ] { m.put(&format!("{C}/policy{id}/scaling_available_frequencies"), table)?; }
+    }
+    Ok(m)
+}
+
+#[test]
+fn continuous_owned_dwell_drops_once_and_restores_original_nodes() -> io::Result<()> {
+    let m = random_mirror(true)?;
+    let mut d = Daemon::claim(&m.0)?;
+    let t = mono_ms();
+    for i in 0..10 {
+        let status = daily_at(&m, &mut d, t+i*1000)?;
+        contains_all(&status, &["cpu_result_6=matched", "cap_cpu_writes=2"]);
+        m.check("1900800", "2112000", "600000000");
+    }
+    let due = daily_at(&m, &mut d, t+10_000)?;
+    contains_all(&due, &["control_action=apply", "cpu_plan_6=1977600", "cpu_goal_6=2112000",
+        "cpu_device_6=applied", "cpu_submitted_6=1", "cpu_convergence_6=extra",
+        "cpu_result_6=lower", "cpu_plan_0=1785600", "cap_cpu_writes=4"]);
+    no_kin_write(&due);
+    m.check("1785600", "1977600", "600000000");
+    let later = daily_at(&m, &mut d, t+11_000)?;
+    contains_all(&later, &["cap_cpu_writes=4", "cpu_submitted_6=0", "cpu_device_6=lower"]);
+    m.check("1785600", "1977600", "600000000");
+    let game = m.tick(&mut d, "dev.game", 12_000)?;
+    contains_all(&game, &["control_action=handoff", "cpu_plan_6=0", "handoff_pending=0"]);
+    m.check("3628800", "4608000", "900000000");
+    assert!(d.finish()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn gap_resets_dwell_and_sparse_opps_never_overshoot() -> io::Result<()> {
+    for candidate in [false, true] {
+        let m = random_mirror(candidate)?;
+        let mut d = Daemon::claim(&m.0)?;
+        let t = mono_ms();
+        daily_at(&m, &mut d, t)?;
+        // 10.1 s in one jump must restart, not expire, the continuous dwell.
+        for i in 0..10 {
+            let s = daily_at(&m, &mut d, t+10_100+i*1000)?;
+            contains_all(&s, &["cap_cpu_writes=2", "cpu_submitted_6=0"]);
+            m.check("1900800", "2112000", "600000000");
+        }
+        let due = daily_at(&m, &mut d, t+20_100)?;
+        if candidate {
+            contains_all(&due, &["cap_cpu_writes=4", "cpu_convergence_6=extra"]);
+            m.check("1785600", "1977600", "600000000");
+        } else {
+            contains_all(&due, &["cap_cpu_writes=2", "cpu_submitted_6=0"]);
+            m.check("1900800", "2112000", "600000000");
+        }
+        assert!(d.finish()?.is_empty());
+        m.check("3628800", "4608000", "900000000");
+    }
+    Ok(())
+}
+
+#[test]
+fn equal_external_cap_never_starts_a_random_request() -> io::Result<()> {
+    let m = random_mirror(true)?;
+    m.put(&format!("{C}/policy6/scaling_max_freq"), "2112000")?;
+    let mut d = Daemon::claim(&m.0)?;
+    let t = mono_ms();
+    for i in 0..=11 {
+        let row = daily_at(&m, &mut d, t+i*1000)?;
+        contains_all(&row, &["cpu_submitted_6=0", "cpu_device_6=matched"]);
+    }
+    m.check("1785600", "2112000", "600000000");
+    assert!(d.finish()?.is_empty());
+    m.check("3628800", "2112000", "900000000");
+    Ok(())
+}
+
+#[test]
+fn layered_action_and_block_reason_are_distinct() -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    for (cause, high, phase) in [("floor", "4608000", "blocked"),
+        ("locked", "4608000", "blocked"), ("pending", "4396800", "pending")] {
+        let m = Mirror::new()?;
+        let max = format!("{C}/policy6/scaling_max_freq");
+        let min = format!("{C}/policy6/scaling_min_freq");
+        m.put(&max, high)?;
+        if cause == "floor" { m.put(&min,"2112000")?; }
+        if cause == "locked" { fs::set_permissions(m.0.root.join(&max), fs::Permissions::from_mode(0o400))?; }
+        let mut d = Daemon::claim(&m.0)?;
+        let first = m.tick(&mut d,"dev.daily",0)?;
+        contains_all(&first, &["control_action=apply", "cpu_goal_6=2112000", "cpu_result_6=pending",
+            &format!("cpu_device_6={cause}"), &format!("cpu_convergence_6={phase}"), "cpu_submitted_6=0",
+            "cpu_plan_0=1900800", "cpu_device_0=applied", "cpu_convergence_0=matched", "cpu_submitted_0=1",
+            "gpu_plan=600000000", "gpu_device=applied", "gpu_convergence=matched", "gpu_submitted=1"]);
+        assert_eq!(fs::read_to_string(m.0.root.join(&max))?.trim(), high);
+        assert_eq!(fs::read_to_string(m.0.root.join(&min))?.trim(), if cause=="floor" {"2112000"} else {"883200"});
+        no_kin_write(&first);
+        assert!(d.finish()?.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn stale_frames_cannot_replay_receipts_or_submit_a_new_step() -> io::Result<()> {
+    let m = Mirror::new()?;
+    fs::write(m.0.config(), CONF.replace("HALF_STEP=0", "HALF_STEP=1"))?;
+    let mut d = Daemon::claim(&m.0)?;
+    let t = mono_ms();
+    let step = daily_at(&m, &mut d, t)?;
+    contains_all(&step, &["control_action=apply", "cpu_goal_6=2112000", "cpu_plan_6=2438400",
+        "cpu_device_6=applied", "cpu_result_6=pending", "cpu_convergence_6=pending"]);
+    for (dt, screen) in [(350, Some(false)), (30_000, Some(false))] {
+        let dark = d.sampled(&m.0, &Input { now:t+dt, screen, ..Input::default() }, true)?;
+        contains_all(&dark, &["control_action=hold", "cpu_plan_6=0", "cpu_device_6=inactive",
+            "cpu_convergence_6=hold", "cpu_submitted_6=0", "gpu_submitted=0", "cap_cpu_writes=2"]);
+        m.check("2112000","2438400","600000000");
+    }
+    let game = d.sampled(&m.0, &Input { now:t+31_000, screen:Some(true),
+        package:Some("dev.game".into()), source:"top".into(), confirmed:false, ..Input::default() }, true)?;
+    contains_all(&game, &["state=game", "game_pkg=-", "control_action=handoff", "cpu_convergence_6=inactive"]);
+    no_kin_write(&game);
+    m.check("3628800", "4608000", "900000000");
+    assert!(d.finish()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn short_focus_gap_and_partial_config_are_holds_not_handoffs() -> io::Result<()> {
+    let m = Mirror::new()?;
+    let mut d = Daemon::claim(&m.0)?;
+    let t = mono_ms();
+    daily_at(&m, &mut d, t)?;
+    let gap = d.sampled(&m.0, &Input { now:t+500, ..Input::default() }, true)?;
+    contains_all(&gap, &["control_action=hold", "reason=focus_wait", "cpu_submitted_0=0"]);
+    fs::write(m.0.config(), "STRATEGY=cap\nSTRATEGY=smart\n")?;
+    for i in 1..=3 {
+        let status = daily_at(&m, &mut d, t+500+i*500)?;
+        if i<3 {
+            contains_all(&status, &["control_action=hold", "state=recovery", "gpu_submitted=0"]);
+            m.check("1900800","2112000","600000000");
+        } else {
+            contains_all(&status, &["control_action=handoff", "state=recovery"]);
+            m.check("3628800","4608000","900000000");
+        }
+    }
+    assert!(d.finish()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn all_sixteen_axes_fit_the_status_budget() -> io::Result<()> {
+    let m = Mirror::kin()?;
+    for id in 0..16 {
+        let dir = format!("{C}/policy{id}");
+        for (key, val) in [("scaling_min_freq", "787200"), ("scaling_max_freq", "10000000"),
+            ("cpuinfo_max_freq", "10000000"), ("cpuinfo_min_freq", "384000"),
+            ("scaling_available_frequencies", "384000 787200 1900800 10000000"),
+            ("cpuinfo_cur_freq", "10000000")] {
+            m.put(&format!("{dir}/{key}"), val)?;
+        }
+        m.put(&format!("{dir}/related_cpus"), &id.to_string())?;
+    }
+    let mut d = Daemon::claim(&m.0)?;
+    let status = m.observe(&mut d, &mut crate::service::Sampler::default())?;
+    contains_all(&status, &["cpu_goal_15=1900800", "cpu_device_15=applied", "cap_cpu_writes=16", "fas_api=2"]);
+    println!("STATUS_16_BYTES={}",status.len());
+    assert!(d.finish()?.is_empty());
+    Ok(())
+}

@@ -3,53 +3,18 @@
 //! hint to obtain a new, complete input, never permission to write hardware.
 use crate::{config::{Config, Mode}, lifecycle::{self,Owner},mono_ms,policy::Frame,Paths,VERSION};
 use policy_core::GpuPlan;
-use sf_device::{Engine, Outcome, Pending, Status};
+use sf_device::{CpuSnapshot, Engine, GpuAxis, GpuSnapshot, Pending, Policy};
 use sf_events::Events;
 use std::{fmt::Write, io, time::Duration};
 
-fn random_u64() -> u64 {
-    // Read-only kernel entropy. Failure is handled by a deterministic fallback;
-    // this path never changes permissions or writes an unrelated node.
-    let mut bytes=[0_u8;8];
-    let p=std::path::Path::new("/dev/urandom");
-    if let Ok(mut f)=std::fs::File::open(p) {
-        use std::io::Read;
-        if f.read_exact(&mut bytes).is_ok() { return u64::from_ne_bytes(bytes); }
-    }
-    let now=mono_ms() as u64;
-    now.rotate_left(17) ^ (std::process::id() as u64).wrapping_mul(0x9e3779b97f4a7c15)
-}
-
-fn random_between(min:i64,max:i64)->i64 {
-    if min>=max {return min;}
-    min + (random_u64() % ((max-min+1) as u64)) as i64
-}
-
-use sf_device::{CpuSnapshot, GpuAxis, GpuSnapshot, Policy};
-
-#[derive(Clone,Copy,Default)]
-struct RandomDrop { base:i64, last:i64, until:i64, members:u32 }
-
-impl RandomDrop {
-    fn begin(c:&Config, p:&Policy, base:i64, now:i64)->Self {
-        let wait=random_between(i64::from(c.cpumax_random_wait_min_s),i64::from(c.cpumax_random_wait_max_s));
-        Self { base, last:now, until:now.saturating_add(wait*1000), members:p.members }
-    }
-
-    fn continuous(self, p:&Policy, base:i64, now:i64)->bool {
-        self.base==base && base>0 && self.members==p.members && self.until>0
-            && (0..=1500).contains(&now.saturating_sub(self.last))
-    }
-
-    // Draw from legal OPPs rather than rounding past the maximum allowed drop.
-    fn extra(self, p:&Policy, pct:i32)->Option<i64> {
-        let freqs=&p.frequencies;
-        let low=freqs.partition_point(|&v|v*100 < self.base*i64::from(100-pct));
-        let high=freqs.partition_point(|&v|v<self.base);
-        if low>=high {return None;}
-        Some(freqs[random_between(low as i64,high as i64-1) as usize])
-    }
-}
+mod control;
+mod history;
+mod plan;
+mod report;
+use control::ControlAction;
+use history::History;
+use plan::{CpuPlan, Proposal};
+use report::Report;
 
 // These are observations from status(), never the previous write request.
 struct Readback<'a> {
@@ -184,13 +149,6 @@ impl Selector {
         Scene::Normal
     }
 }
-fn observation(o:&Outcome)->&'static str {
-    match o.status {
-        Status::Applied|Status::Matched=>"matched",Status::Lower=>"lower",Status::Floor=>"floor",
-        Status::Pending=>"pending",Status::Locked=>"locked",Status::Rejected=>"rejected",
-        Status::Unsupported=>"inactive",Status::Unconfirmed=>"unconfirmed",
-    }
-}
 #[derive(Default)]
 struct Stats {count:u64,lost:u64,wakes:u64,checks:u64,cpu:u64,gpu:u64,errno:i32}
 struct Watch {
@@ -247,10 +205,6 @@ impl Watch {
     }
 }
 
-#[derive(Clone,Copy)]
-struct Report {goal:i64, result:&'static str}
-impl Default for Report {fn default()->Self {Self{goal:0,result:"inactive"}}}
-
 pub struct Daemon {
     owner:Owner,
     selector:Selector,
@@ -267,11 +221,10 @@ pub struct Daemon {
     gpu_request:i64,
     cpu:[Report;16],
     failures:u32,
-    cpu_after:[i64;16],
-    errors:[u8;16],
     last_daily:Option<i64>,
-    /// Per-policy continuous dwell at the final cap, not an intermediate OPP.
-    random_drop:[RandomDrop;16],
+    plans:[CpuPlan;16],
+    action:ControlAction,
+    history:History,
 }
 impl Daemon {
     pub fn claim(paths:&Paths)->io::Result<Self>{
@@ -284,8 +237,8 @@ impl Daemon {
         Ok(Self {owner,selector:Selector::default(),scene:Scene::Recovery,e:engine,
             events:Watch::new(paths.root==std::path::Path::new("/")),fas:sf_fas::Observer::default(),stamp:None,cfg,started,tick:0,
             retry_handoff:!pending.is_empty(),gpu:Report::default(),gpu_request:0,cpu:[Report::default();16],
-            failures:0,cpu_after:[0;16],errors:[0;16],last_daily:None,
-            random_drop:[RandomDrop::default();16]})
+            failures:0,last_daily:None,plans:[CpuPlan::default();16],
+            action:ControlAction::Handoff,history:History::default()})
     }
     /// A partial read cannot unlock the previous scene or reset pending state.
     fn reload(&mut self,p:&Paths)->bool {
@@ -295,7 +248,7 @@ impl Daemon {
         if let Ok(cfg)=Config::load(p) {
             if stamps()==before && before[0]!=0 && cfg.valid_strategy() {
                 self.cfg=cfg;self.stamp=Some(before);self.failures=0;self.last_daily=None;
-                self.cpu_after=[0;16];self.errors=[0;16];self.random_drop=[RandomDrop::default();16];return true;
+                self.plans=[CpuPlan::default();16];return true;
             }
         }
         self.failures=self.failures.saturating_add(1);false
@@ -305,15 +258,18 @@ impl Daemon {
         self.revoke()?;Ok(false)
     }
     fn revoke(&mut self)->io::Result<()> {
+        self.action=ControlAction::Hold;
+        self.plans.fill(CpuPlan::default());
         self.scene=Scene::Recovery;
         self.events.suspend();
         if self.owner.should_stop(){self.release()?;}
         Ok(())
     }
     fn release(&mut self)->io::Result<Pending>{
+        self.action=ControlAction::Handoff;
         if !self.owner.alive(){return Err(io::ErrorKind::AlreadyExists.into());}
         self.events.suspend();self.cpu=[Report::default();16];self.gpu=Report::default();self.gpu_request=0;
-        self.cpu_after=[0;16];self.errors=[0;16];self.random_drop=[RandomDrop::default();16];
+        self.plans=[CpuPlan::default();16];
         self.retry_handoff=true;
         let left=self.e.handoff()?;
         self.retry_handoff=!left.is_empty() && !left.only_masked();Ok(left)
@@ -355,32 +311,30 @@ impl Daemon {
     }
     fn commit_step(&mut self,p:&Paths,input:&Input,loaded:bool,next:Scene)->io::Result<String>{
         self.tick+=1;
-        // A torn foreground sample is not a game exit. Hold *only* a
-        // journaled cap for at most 1.5 s from the last confirmed daily
-        // sample. No stale target, submit, restoration or AI capability.
-        // A real handoff still runs the entire post-exit settling delay.
-        let gap=next==Scene::Unknown && matches!(self.scene,Scene::Normal|Scene::FocusGap)
-            && !self.retry_handoff && input.screen!=Some(false) && !input.boot && !input.camera
-            && self.last_daily.is_some_and(|t| (0..=1500).contains(&input.now.saturating_sub(t)))
-            && self.e.has_records();
-        let next=if gap {Scene::FocusGap} else {next};
+        let next=control::bounded_gap(self.scene,next,input,self.last_daily,
+                                      self.retry_handoff,self.e.has_records());
         if !matches!(self.scene,Scene::Recovery|Scene::FocusGap) && !self.scene.applies() && next.applies(){
             self.e.defer_cpu(Duration::from_secs(3));
         }
         if next!=Scene::Normal || self.scene!=Scene::Normal || !loaded || input.frame.camera {
-            self.random_drop.fill(RandomDrop::default());
+            for plan in &mut self.plans { plan.clear_dwell(); }
         }
         self.scene=next;
         self.e.set_screen_off(input.screen!=Some(true));
-        // ScreenCap holds existing requests only. A direct cap with ramp=false
-        // would still submit a new value on the next long dark patrol.
-        if matches!(next,Scene::FocusGap|Scene::ScreenCap) || (!loaded && self.failures<3) { self.events.suspend(); }
-        else if !self.scene.applies() || self.retry_handoff {
-            self.release()?;
-            if self.retry_handoff && self.scene.applies(){self.scene=Scene::Recovery;}
-        } else if let Err(err)=self.evaluate(p,input){
-            self.scene=Scene::Recovery;
-            self.release()?;return Err(err);
+        self.action=ControlAction::decide(next,loaded,self.failures,self.retry_handoff);
+        match self.action {
+            ControlAction::Hold => self.events.suspend(),
+            ControlAction::Handoff => {
+                self.release()?;
+                if self.retry_handoff && self.scene.applies(){self.scene=Scene::Recovery;}
+            }
+            ControlAction::Apply => {
+                if let Err(err)=self.evaluate(p,input){
+                    self.scene=Scene::Recovery;
+                    self.release()?;
+                    return Err(err);
+                }
+            }
         }
         self.last_daily=match self.scene {
             Scene::Normal if loaded && input.confirmed && input.screen==Some(true) => Some(input.now),
@@ -392,22 +346,19 @@ impl Daemon {
         }else{None};
         let frame=self.fas.step_prepared(&p.root,&self.cfg.fas,game,input.now);
         if let Some(summary)=frame.history {
-            lifecycle::write_atomic(&p.runtime,"fas.last",summary.as_bytes())?;
+            self.history.record(&self.owner,&p.runtime,input.now,summary.as_bytes())?;
         }
-        let mut text=self.status(p,input)?;
-        text.push_str(&frame.status);
+        let text=self.status(p,input,&frame.status)?;
         self.owner.publish(&text)?;Ok(text)
     }
     fn evaluate(&mut self,p:&Paths,input:&Input)->io::Result<()> {
         let now=input.now;
         let policies=self.e.topology()?;
         let mut goals=[0u32;16];
-        // A policy absent from this patrol must not inherit a running timer.
-        let previous=std::mem::take(&mut self.random_drop);
+        // Topology changes cannot transfer a dwell to an absent policy.
+        let mut seen = 0u16;
         debug_assert_eq!(self.scene,Scene::Normal);
         let eligible=!input.frame.camera && !input.frame.screen_off;
-        let allow_extra=eligible && self.cfg.cpumax_random_drop_pct>0 && now>0;
-        let allow_ramp=eligible && self.cfg.cpumax_half_step;
         self.events.stats.checks+=1;
         for policy in policies {
             let i=policy.id as usize;
@@ -415,39 +366,34 @@ impl Daemon {
             // the live floor independently before every actual down-write.
             let min=if input.frame.ai[..2]!=[0,0] {self.e.cpu_min(policy.id).unwrap_or(0)} else {0};
             let target=input.frame.cpu(&self.cfg,&policy,min);
-            if self.cpu[i].goal!=target { self.cpu_after[i]=0;self.errors[i]=0; }
-            self.cpu[i]=Report{goal:target,result:"pending"};
-            if target<=0 {self.cpu[i].result="floor";continue;}
-            // Keep the final ceiling armed throughout the ramp.
-            for (id,goal) in goals.iter_mut().enumerate(){if policy.members & (1<<id)!=0{*goal=target as u32;}}
-            let dwell=previous[i];
-            let mut extra=None;
-            if allow_extra && dwell.continuous(&policy,target,now) && self.e.holding_cpu(policy.id,target) {
-                if now<dwell.until {
-                    self.random_drop[i]=RandomDrop{last:now,..dwell};
-                    self.cpu[i].result="matched";
-                    continue;
-                }
-                extra=dwell.extra(&policy,self.cfg.cpumax_random_drop_pct);
+            seen |= 1 << i;
+            if target<=0 {
+                self.plans[i]=CpuPlan::default();
+                self.cpu[i]=Report::idle(target,"floor");
+                continue;
             }
-            if now>=self.cpu_after[i] {
-                if !self.before_submit(p)?{return Ok(());}
-                let result=self.e.patrol_cpu(policy.id,target,allow_ramp,extra)?;
-                self.events.stats.cpu+=u64::from(result.submitted);
-                // Intermediate success is not a final match or a Kin grant.
-                self.cpu[i].result=if result.actual.is_some_and(|actual|actual>target) {
-                    "pending"
-                } else if result.actual.is_some_and(|actual|actual<target) {
-                    "lower"
-                } else {observation(&result)};
-                if allow_extra && result.target==target && result.actual==Some(target)
-                    && matches!(result.status,Status::Applied|Status::Matched) && self.e.owns_cpu_request(policy.id) {
-                    self.random_drop[i]=RandomDrop::begin(&self.cfg,&policy,target,now);
+            for (id,goal) in goals.iter_mut().enumerate() {
+                if policy.members & (1<<id)!=0 { *goal=target as u32; }
+            }
+            let proposal=self.plans[i].propose(&self.cfg,&policy,target,now,eligible,
+                                                || self.e.holding_cpu(policy.id,target));
+            self.cpu[i]=match proposal {
+                Proposal::Waiting => Report::idle(target,"matched"),
+                Proposal::Backoff => Report::idle(target,"pending"),
+                Proposal::Patrol { half_step, extra } => {
+                    if !self.before_submit(p)? { return Ok(()); }
+                    let r=self.e.patrol_cpu(policy.id,target,half_step,extra)?;
+                    self.events.stats.cpu+=u64::from(r.submitted);
+                    self.plans[i].record(&self.cfg,&policy,now,eligible,r,
+                                         || self.e.owns_cpu_request(policy.id));
+                    Report::cpu(target,r)
                 }
-                if matches!(result.status,Status::Rejected|Status::Locked|Status::Unconfirmed){
-                    self.errors[i]=(self.errors[i]+1).min(5);self.cpu_after[i]=now+(150<<self.errors[i]);
-                }else if result.status==Status::Pending {self.cpu_after[i]=now+250;}
-                else {self.errors[i]=0;self.cpu_after[i]=if result.submitted{now+150}else{0};}
+            };
+        }
+        for i in 0..self.plans.len() {
+            if seen & (1<<i)==0 {
+                self.plans[i]=CpuPlan::default();
+                self.cpu[i]=Report::default();
             }
         }
         self.events.arm(now,goals);
@@ -467,7 +413,7 @@ impl Daemon {
         })?;
         if revoked {return self.revoke();}
         if let Some(r)=result {
-            self.gpu.result=observation(&r);
+            self.gpu=Report::gpu(self.gpu.goal,r);
             self.events.stats.gpu+=u64::from(r.submitted);
         }
         Ok(())
@@ -538,7 +484,7 @@ impl Daemon {
         }
     }
 
-    fn status(&self,paths:&Paths,input:&Input)->io::Result<String>{
+    fn status(&self,paths:&Paths,input:&Input,fas:&str)->io::Result<String>{
         let mut out=String::with_capacity(3072);
         let pending=self.e.pending();
         let holding=self.scene==Scene::FocusGap;
@@ -606,6 +552,18 @@ impl Daemon {
         self.kin_status(&mut out,paths,input,KinReadback{
             policies:&policies,rows:&rows,gpu:gpu.as_ref(),blocked,
         });
+        out.push_str(fas);
+        // Legacy including Kin and FAS goes first. Drop the entire optional
+        // extension, never a partial receipt, if the protocol budget is tight.
+        let legacy_len=out.len();
+        let _=writeln!(out,"control_action={}\nhistory_dropped={}",self.action.label(),self.history.dropped);
+        for row in &rows {
+            let id=row.policy.id;
+            self.cpu[id as usize].append(&mut out,Some(id),self.action,
+                                         row.state.max_khz.unwrap_or(0),row.result);
+        }
+        self.gpu.append(&mut out,None,self.action,measured,result);
+        if out.len()>8191 { out.truncate(legacy_len); }
         Ok(out)
     }
     pub fn idle_once(&mut self,_p:&Paths,delay:i32)->io::Result<()>{

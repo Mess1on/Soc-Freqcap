@@ -12,6 +12,7 @@ mod energy;
 mod model;
 mod read;
 mod smart;
+mod acquire;
 
 pub use model::kin_curves;
 use config::Config;
@@ -144,6 +145,7 @@ pub struct Monitor {
     adapt: adapt::Adapt,
     energy: energy::Energy,
     smart: smart::Smart,
+    sampler: acquire::Sampler,
     category: Option<bool>,
 }
 
@@ -193,16 +195,16 @@ impl Monitor {
         s.psi_pct = pressure.map_or(-1, Pressure::percent);
         self.energy.tick(&fs, c, now_ms, screen_off, daily, &mut s);
         self.adapt.tick(c, now, active, pressure, &mut s);
-        if edge { self.smart.strategy(c.smart); }
+        if edge { self.smart.strategy(c.smart); self.sampler = acquire::Sampler::default(); }
         let input = smart::Context {
             now_ms, screen_off, daily, fg_changed, classified, changed,
             waking: self.off && !screen_off,
         };
         self.smart.model.battery(c, &s);
-        if c.smart { self.smart.step(&fs, c, input, &mut s); }
+        if c.smart { self.sampler.step(&fs, c, input, &mut s, &mut self.smart); }
         if active {
             s.vendor = fs.vendor_caps();
-            if c.smart { s.domains = self.smart.domains(); }
+            if c.smart { s.domains = self.sampler.domains(); }
             s.measured_ms = if c.smart { self.smart.last_measurement() } else { self.thermal_ms };
         }
         if c.tuning_valid { s.tuning = Some(self.smart.model.snapshot(c, &s)); }

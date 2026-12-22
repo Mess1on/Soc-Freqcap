@@ -1,7 +1,23 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 //! R3 smart_tick / rust/smart transitions, specialized to enabled paths.
 //! App-list games hand back before this point. No current veto, no Min.
-use crate::{config::Config, cpu::Cpu, model::Model, read::Root, Sample};
+use crate::{config::Config, cpu::Policy, model::Model, Sample};
+
+pub(crate) struct Topology<'a> {
+    pub policies: &'a [Policy],
+    pub clusters: usize,
+}
+
+/// One real sample. None means reuse the previous measurement without
+/// advancing the FSM, the model's training window or the freshness clock.
+pub(crate) struct Demand {
+    pub busy: i32,
+    pub prime: i32,
+    pub pressure: u32,
+    pub fallback: i32,
+    pub again: i32,
+    pub below: bool,
+}
 
 const DEEP: i32 = 0;
 const LIGHT: i32 = 1;
@@ -163,7 +179,6 @@ fn prime_step(previous: i32, busy: i32) -> i32 {
 #[derive(Default)]
 pub(crate) struct Smart {
     fsm: Fsm,
-    cpu: Cpu,
     pub(super) model: Model,
     prime: Option<i32>,
     last: Option<i64>,
@@ -176,14 +191,7 @@ pub(crate) struct Smart {
 impl Smart {
     pub fn last_measurement(&self) -> Option<i64> { self.last }
 
-    pub fn domains(&self) -> Option<[(u32, i64, i64); 2]> {
-        let [little, big] = self.cpu.policies.as_slice() else { return None };
-        if little.tier != 3 || big.tier != 0 { return None; }
-        Some([little, big].map(|p| (p.id as u32, p.min, p.hw)))
-    }
-
     fn invalidate(&mut self) {
-        self.cpu = Cpu::default();
         self.last = None;
         self.prime = None;
         self.mask = 0;
@@ -198,27 +206,26 @@ impl Smart {
         self.model.cancel();
     }
 
-    fn sample(&mut self, root: &Root<'_>, c: &Config, x: Context, s: &mut Sample) {
+    fn advance(&mut self, d: Demand, c: &Config, x: Context, s: &mut Sample) {
         let now = x.now_ms;
-        let busy = self.cpu.sample(root, now, c.interval, c.psi_mod, s);
+        let busy = d.busy;
         let preheat = x.fg_changed && c.switch_tier > 0;
         if preheat || s.peak >= 85 {
             self.prime = None;
         } else if busy >= 0 {
-            self.prime = Some(prime_step(self.prime.unwrap_or(-1), self.cpu.prime));
+            self.prime = Some(prime_step(self.prime.unwrap_or(-1), d.prime));
         }
         let junction = s.temperature_milli / 1000;
         s.smart_temp = effective_temp(s);
-        s.gpu_busy = root.gpu_busy();
         let load = Load {
             busy,
-            fallback: if busy < 0 { root.load() } else { -1 },
-            again: if busy < 0 { root.load() } else { -1 },
-            below: busy >= 0 && s.peak < 70 && self.fsm.state >= MOD && self.cpu.below_half(root),
+            fallback: d.fallback,
+            again: d.again,
+            below: d.below,
             disputed: junction >= 100 && (6..47).contains(&s.skin_c),
         };
         self.fsm.step(c, x, load, s);
-        let pressure = self.cpu.pressure;
+        let pressure = d.pressure;
         let safe = safe_relief(c, s);
         if safe && (preheat || pressure != 0) && now >= self.cooldown {
             self.until = now.saturating_add(1500);
@@ -230,7 +237,7 @@ impl Smart {
         self.model.observe(c, x, s, self.fsm.state, pressure != 0);
     }
 
-    pub fn step(&mut self, root: &Root<'_>, c: &Config, x: Context, s: &mut Sample) {
+    pub fn begin(&mut self, c: &Config, x: Context, s: &Sample) {
         if x.changed {
             self.until = 0;
             self.mask = 0;
@@ -252,34 +259,42 @@ impl Smart {
             self.fsm.enter(MOD);
             self.fsm.session = self.fsm.tick;
         }
-        self.cpu.discover(root);
-        if !x.screen_off {
-            let fast = self.last.is_some_and(|last| x.now_ms - last < 1200);
-            if fast && !x.fg_changed && (self.mask == 0 || x.now_ms < self.until) {
-                let old = self.previous;
-                s.cpu_busy = old.cpu_busy;
-                s.cpu_weighted = old.cpu_weighted;
-                s.peak = old.peak;
-                s.gpu_busy = old.gpu_busy;
-                s.smart_temp = effective_temp(s);
-                if !safe_relief(c, s) { self.mask = 0; }
-            } else {
-                self.sample(root, c, x, s);
-            }
+    }
+
+    pub fn check_half(&self) -> bool { self.fsm.state >= MOD }
+
+    pub fn needs_sample(&self, x: Context) -> bool {
+        let fast = self.last.is_some_and(|last| x.now_ms - last < 1200);
+        x.daily && !x.screen_off && !(fast && !x.fg_changed && (self.mask == 0 || x.now_ms < self.until))
+    }
+
+    pub fn project(&mut self, c: &Config, x: Context, s: &mut Sample,
+                   topology: Topology<'_>, demand: Option<Demand>, memory: Option<i32>) {
+        if !x.daily { return; }
+        if let Some(d) = demand {
+            self.advance(d, c, x, s);
+        } else if !x.screen_off {
+            let old = self.previous;
+            s.cpu_busy = old.cpu_busy;
+            s.cpu_weighted = old.cpu_weighted;
+            s.peak = old.peak;
+            s.gpu_busy = old.gpu_busy;
+            s.smart_temp = effective_temp(s);
+            if !safe_relief(c, s) { self.mask = 0; }
         }
         s.fsm = self.fsm.state;
         s.prime = self.prime.unwrap_or(-1);
         s.wait = self.fsm.wait;
         s.relief_mask = self.mask;
-        s.alpha = self.model.alpha(root, c, x, s);
+        s.alpha = self.model.alpha(memory, c, x, s);
         let state = s.fsm as usize;
         let gpu = c.gpu_curve[state];
         s.smart_gpu = c.gpu.min(if gpu > 0 { gpu } else { crate::model::GPU_CURVE[state] });
         s.smart_cpu = std::array::from_fn(|tier| {
-            let effective = if tier == 0 && state < 4 && self.cpu.clusters != 1 && s.prime >= 0 {
+            let effective = if tier == 0 && state < 4 && topology.clusters != 1 && s.prime >= 0 {
                 state.min(s.prime as usize)
             } else { state };
-            Model::target(c, &self.cpu, tier, effective, s)
+            Model::target(c, &topology, tier, effective, s)
         });
     }
 }
@@ -287,6 +302,33 @@ impl Smart {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pressure_and_freshness_replay_without_a_filesystem() {
+        let c = Config::parse("STRATEGY=smart\nFSM_BOUNDS=1\nFSM_LEARN=1\n").unwrap();
+        let mut smart = Smart::default();
+        let mut x = Context { now_ms: 10_000, daily: true, ..Context::default() };
+        let mut s = Sample { temperature_milli: 40_000, capacity: 80, cpu_busy: 20,
+            gpu_busy: 5, ..Sample::default() };
+        let topology = || Topology { policies: &[], clusters: 0 };
+        smart.begin(&c, x, &s);
+        assert!(smart.needs_sample(x));
+        let d = Demand { busy: 20, prime: 20, pressure: 0, fallback: -1, again: -1, below: false };
+        smart.project(&c, x, &mut s, topology(), Some(d), None);
+        let initial = s.alpha;
+        for (dt, avg, delta) in [(100, 499, 0), (200, 500, 50), (350, 2000, 100)] {
+            x.now_ms = 10_000 + dt;
+            smart.begin(&c, x, &s);
+            assert!(!smart.needs_sample(x));
+            smart.project(&c, x, &mut s, topology(), None, Some(avg));
+            assert_eq!((s.alpha, smart.last_measurement()), (initial + delta, Some(10_000)));
+        }
+        x.now_ms = 11_200;
+        assert!(smart.needs_sample(x));
+        x.daily = false;
+        smart.begin(&c, x, &s);
+        assert_eq!(smart.last_measurement(), None);
+    }
 
     #[test]
     fn confirmation_pair_and_thermal_hold() {
