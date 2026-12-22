@@ -350,3 +350,47 @@ fn permission_only_checks_still_gate_every_axis() -> io::Result<()> {
     assert_eq!(f.read(MAX0)?.trim(), "3628800");
     Ok(())
 }
+
+#[test]
+fn half_step_downward_converges_without_raising_or_touching_min() -> io::Result<()> {
+    let f=Fixture::cpu()?;
+    let mut e=f.engine()?;
+    let p=e.topology()?.into_iter().find(|p|p.id==6).unwrap();
+    assert_eq!(p.snap(2_112_000),Some(2_112_000));
+    assert_eq!(e.patrol_cpu(6,2_112_000,true,None)?.status,Status::Pending);
+    std::thread::sleep(Duration::from_millis(215));
+    // First patrol after external max is hardware peak: current minus half-gap.
+    let a=e.patrol_cpu(6,2_112_000,true,None)?;
+    assert_eq!(a.target,2_438_400);
+    assert_eq!(f.read(MAX6)?.trim(),"2438400");
+    assert_eq!(f.read(MIN6)?.trim(),"883200");
+    // Next patrol halves the remaining gap, never raises and never writes Min.
+    std::thread::sleep(Duration::from_millis(215));
+    let b=e.patrol_cpu(6,2_112_000,true,None)?;
+    assert_eq!(b.target,2_112_000);
+    assert_eq!(f.read(MAX6)?.trim(),"2112000");
+    assert_eq!(f.read(MIN6)?.trim(),"883200");
+    assert!(e.handoff()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn half_step_sequence_matches_current_minus_target_div_two() {
+    let f=Fixture::cpu().unwrap();
+    let mut e=f.engine().unwrap();
+    let target=1_900_800;
+    // The mathematical midpoints are 2_764_800 and 2_064_000; the fixture
+    // lacks both OPPs, so each step snaps down to the nearest legal frequency.
+    let values=[3_628_800,2_227_200,1_996_800,1_900_800];
+    for (n,&before) in values[..values.len()-1].iter().enumerate() {
+        f.put(MAX0,&format!("{before}\n")).unwrap();
+        if n==0 { e.recover().unwrap(); }
+        let out=e.patrol_cpu(0,target,true,None).unwrap();
+        let next=out.target;
+        assert!(next<=before && next>=target, "step {n}: {before}->{next}");
+        if n+1<values.len() { assert_eq!(next,values[n+1]); }
+        std::thread::sleep(Duration::from_millis(215));
+    }
+    assert_eq!(f.read(MAX0).unwrap().trim(),"1900800");
+}
+

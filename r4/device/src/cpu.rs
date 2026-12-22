@@ -45,6 +45,13 @@ impl Policy {
     pub fn snap(&self, target_khz: i64) -> Option<i64> {
         self.frequencies.iter().copied().rev().find(|&v| v <= target_khz)
     }
+
+    // One step is exactly half of (current - final target). The selected OPP
+    // may be below the mathematical midpoint, but never below the final target.
+    fn half_step(&self, current: i64, base: i64) -> i64 {
+        let midpoint = current - (current - base) / 2;
+        self.snap(midpoint).unwrap_or(base).max(base)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,6 +149,17 @@ impl Engine {
         if id >= 16 { return None; }
         self.root.number(&format!("{}/scaling_min_freq", dir(id))).ok()
             .filter(|v| (1..=MAX).contains(v))
+    }
+
+    /// Cheap continuity check during the optional dwell. Never authorizes a
+    /// write: the actual decision reopens the node and synchronizes ownership.
+    pub fn holding_cpu(&self, id: u32, target: i64) -> bool {
+        if id >= 16 || target <= 0 { return false; }
+        let path = max_path(id);
+        self.journal.get(&path).is_some_and(|r| {
+            r.cpu && r.valid() && r.until == 0 && r.wanted == target
+                && self.root.node(&path).is_ok_and(|n| n.id == r.id && n.raw == target)
+        })
     }
 
     pub fn cpu(&self, id: u32) -> io::Result<CpuSnapshot> {
@@ -302,9 +320,9 @@ fn stable(slot: &mut Option<Sample>, mut sample: Sample, now: i64) -> bool {
     false
 }
 
-fn floor(root: &Root, p: &Policy, node: Node, target: i64) -> io::Result<()> {
+fn floor(root: &Root, p: &Policy, node: Node, base: i64, target: i64) -> io::Result<()> {
     let lo = root.number(&format!("{}/scaling_min_freq", dir(p.id)))?;
-    if p.hw_min > 0 && p.hw_min <= lo && lo < target && target < node.raw && node.raw <= p.hw_max {
+    if p.hw_min > 0 && p.hw_min <= lo && lo < base.min(target) && target < node.raw && node.raw <= p.hw_max {
         Ok(())
     } else {
         Err(invalid())
@@ -320,6 +338,15 @@ impl Engine {
     /// One normal-state evaluation. Clamp to a validated regular OPP; a
     /// looser new goal never undoes a previous, tighter application.
     pub fn apply_cpu(&mut self, id: u32, target_khz: i64) -> io::Result<Outcome> {
+        self.patrol_cpu(id, target_khz, false, None)
+    }
+
+    /// At most one write, based on the same fresh Max and OPP table that are
+    /// checked again by submit. `extra` is only a proposal for an owned cap
+    /// at exact equality, never a target for a raised or already lower Max.
+    pub fn patrol_cpu(
+        &mut self, id: u32, target_khz: i64, half_step: bool, extra: Option<i64>,
+    ) -> io::Result<Outcome> {
         if id >= 16 {
             return Err(invalid());
         }
@@ -333,24 +360,37 @@ impl Engine {
             }
         };
         let p = policy(&self.root, id)?;
-        let goal = p.snap(target_khz).unwrap_or(0);
-        let result = |s| Ok(Outcome::new(s, goal, Some(node.raw)));
+        let base = p.snap(target_khz).unwrap_or(0);
         if !self.can_apply()? {
             self.samples[index] = None;
-            return result(Status::Pending);
+            return Ok(Outcome::new(Status::Pending, base, Some(node.raw)));
         }
         let owner = self.sync(&path, node)?;
-        if goal == 0 || target_khz > MAX {
+        if base == 0 || target_khz > MAX {
             self.samples[index] = None;
-            return result(Status::Floor);
+            return Ok(Outcome::new(Status::Floor, base, Some(node.raw)));
         }
+        // A stale plan must not become an accidental extra step below its target.
+        if half_step && base != target_khz {
+            self.samples[index] = None;
+            return Ok(Outcome::new(Status::Unconfirmed, 0, Some(node.raw)));
+        }
+        let goal = if half_step && node.raw > base {
+            p.half_step(node.raw, base)
+        } else if node.raw == base && base == target_khz && matches!(owner, super::Ownership::Confirmed) {
+            extra.filter(|&v| v > 0 && v < base && v * 100 >= base * 90 && p.snap(v) == Some(v))
+                .unwrap_or(base)
+        } else {
+            base
+        };
+        let result = |s| Ok(Outcome::new(s, goal, Some(node.raw)));
         if node.raw <= goal || matches!(owner, super::Ownership::Pending) {
             self.samples[index] = None;
             return result(if node.raw < goal { Status::Lower }
                 else if matches!(owner, super::Ownership::Pending) { Status::Pending }
                 else { Status::Matched });
         }
-        if floor(&self.root, &p, node, goal).is_err() {
+        if floor(&self.root, &p, node, base, goal).is_err() {
             self.samples[index] = None;
             return result(Status::Floor);
         }
@@ -388,7 +428,7 @@ impl Engine {
                     return Err(invalid());
                 }
             }
-            floor(root, &p, node, goal)
+            floor(root, &p, node, base, goal)
         })?;
         self.outcome(&path, node, goal, submitted, Some)
     }
