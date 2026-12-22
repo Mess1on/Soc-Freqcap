@@ -4,7 +4,7 @@ use crate::{daemon::{Daemon, Input, Scene},lifecycle,mono_ms,Paths};
 use std::{fs,io,path::PathBuf,sync::atomic::{AtomicU64,Ordering},os::unix::fs::DirBuilderExt};
 const C:&str="sys/devices/system/cpu/cpufreq";
 const G:&str="sys/class/kgsl/kgsl-3d0/max_gpuclk";
-const CONF:&str="STRATEGY=cap\nCPU_PCT_BIG=46\nCPU_PCT_LITTLE=55\nGPU_PCT=70\nBOOT_FULL_S=0\nCPU_MIN_LOCK=1\nGOV_WALT_FOLLOW=1\nAPP_PROFILE=0\nFAS_ENABLED=0\n";
+const CONF:&str="STRATEGY=cap\nCPU_PCT_BIG=46\nCPU_PCT_LITTLE=55\nGPU_PCT=70\nBOOT_FULL_S=0\nCPU_MIN_LOCK=1\nGOV_WALT_FOLLOW=1\nAPP_PROFILE=0\nFAS_ENABLED=0\nCPUMAX_HALF_STEP=0\n";
 struct Mirror(Paths);
 impl Drop for Mirror {fn drop(&mut self){let _=fs::remove_dir_all(&self.0.root);}}
 impl Mirror {
@@ -490,3 +490,70 @@ fn smart_thermal_edge_and_fas_reload_are_visible_next_patrol() -> io::Result<()>
     assert!(d.finish()?.is_empty());
     Ok(())
 }
+
+#[test]
+fn random_external_cpumax_drop_waits_then_only_writes_max() -> io::Result<()> {
+    let m=Mirror::kin()?;
+    let cfg=format!("{CONF}CPUMAX_RANDOM_DROP_PCT=10\nCPUMAX_RANDOM_WAIT_MIN_S=10\nCPUMAX_RANDOM_WAIT_MAX_S=10\n");
+    fs::write(m.0.config(),&cfg)?;
+    // The module target is 46%/55%; external cpumax is at hardware max.
+    let mut d=Daemon::claim(&m.0)?;
+    let mut s=crate::service::Sampler::default();
+    m.put(WM,"mCurrentFocus=Window{a u0 dev.daily/.Main}\n")?;
+    let first=m.observe(&mut d,&mut s)?;
+    contains_all(&first,&["state=normal","cpu_result_0=matched","cpu_result_6=matched"]);
+    m.check("1900800","2112000","600000000");
+    // A platform raise must be pushed back to the module target immediately;
+    // it must not enter the random timer while Max is above the target.
+    m.put(&format!("{C}/policy0/scaling_max_freq"),"3628800")?;
+    m.put(&format!("{C}/policy6/scaling_max_freq"),"4608000")?;
+    let raised=m.observe(&mut d,&mut s)?;
+    contains_all(&raised,&["cpu_goal_0=1900800","cpu_goal_6=2112000"]);
+    std::thread::sleep(std::time::Duration::from_millis(220));
+    let restored=m.observe(&mut d,&mut s)?;
+    contains_all(&restored,&["cpu_goal_0=1900800","cpu_goal_6=2112000"]);
+    m.check("1900800","2112000","600000000");
+    assert_eq!(fs::read_to_string(m.0.root.join(format!("{C}/policy0/scaling_min_freq")))?.trim(),"787200");
+    assert_eq!(fs::read_to_string(m.0.root.join(format!("{C}/policy6/scaling_min_freq")))?.trim(),"883200");
+    // Only after Max is back at the module target does the random timer start.
+    let _waiting=m.observe(&mut d,&mut s)?;
+    let at=crate::service::elapsed_ms();
+    let input=Input{now:at+10_100,screen:Some(true),package:Some("dev.daily".into()),confirmed:true,source:"window".into(),..Input::default()};
+    let after=d.sampled(&m.0,&input,true)?;
+    let goal0=after.lines().find_map(|x|x.strip_prefix("cpu_goal_0=")).unwrap().parse::<i64>().unwrap();
+    let goal6=after.lines().find_map(|x|x.strip_prefix("cpu_goal_6=")).unwrap().parse::<i64>().unwrap();
+    assert!((1_000_000..=1_900_800).contains(&goal0));
+    assert!((1_000_000..=2_112_000).contains(&goal6));
+    assert_eq!(fs::read_to_string(m.0.root.join(format!("{C}/policy0/scaling_min_freq")))?.trim(),"787200");
+    assert_eq!(fs::read_to_string(m.0.root.join(format!("{C}/policy6/scaling_min_freq")))?.trim(),"883200");
+    assert!(d.finish()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn screen_off_does_not_create_new_half_step_or_random_write() -> io::Result<()> {
+    let m=Mirror::kin()?;
+    let cfg=format!("{CONF}CPUMAX_HALF_STEP=1\nCPUMAX_RANDOM_DROP_PCT=10\nCPUMAX_RANDOM_WAIT_MIN_S=10\nCPUMAX_RANDOM_WAIT_MAX_S=10\nSCREEN_POLICY=cap\n");
+    fs::write(m.0.config(),&cfg)?;
+    m.put(WM,"mCurrentFocus=Window{a u0 dev.daily/.Main}\n")?;
+    let mut d=Daemon::claim(&m.0)?;
+    let mut s=crate::service::Sampler::default();
+    let lit=m.observe(&mut d,&mut s)?;
+    contains_all(&lit,&["state=normal","screen=on"]);
+    m.check("1900800","2112000","600000000");
+    // External raise while the display turns off: handoff remains authoritative
+    // and the next dark patrol must not create a new step or random timer.
+    m.put(&format!("{C}/policy0/scaling_max_freq"),"3628800")?;
+    m.put(&format!("{C}/policy6/scaling_max_freq"),"4608000")?;
+    m.put("sys/class/backlight/panel0-backlight/brightness","0\n")?;
+    m.put("dev/soc_freqcap/dumpsys_power","mWakefulness=Dozing\n")?;
+    let off=m.observe(&mut d,&mut s)?;
+    contains_all(&off,&["screen=off"]);
+    assert_eq!(fs::read_to_string(m.0.root.join(format!("{C}/policy0/scaling_max_freq")))?.trim(),"3628800");
+    assert_eq!(fs::read_to_string(m.0.root.join(format!("{C}/policy6/scaling_max_freq")))?.trim(),"4608000");
+    assert_eq!(fs::read_to_string(m.0.root.join(format!("{C}/policy0/scaling_min_freq")))?.trim(),"787200");
+    assert_eq!(fs::read_to_string(m.0.root.join(format!("{C}/policy6/scaling_min_freq")))?.trim(),"883200");
+    assert!(d.finish()?.is_empty());
+    Ok(())
+}
+
