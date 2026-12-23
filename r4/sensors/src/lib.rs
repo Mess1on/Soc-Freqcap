@@ -30,6 +30,12 @@ pub struct Tuning {
     pub weight: i32,
     pub confidence: i32,
     pub generation: u32,
+    /// In-memory provenance only: `new` or `env_change` (config environment
+    /// changed and the model was reset). No persisted model exists.
+    pub origin: &'static str,
+    /// Committed learning sessions and gross observation weight counters.
+    pub sessions: i32,
+    pub observations: i32,
     pub note: &'static str,
     pub low_battery: bool,
     pub hot: bool,

@@ -784,6 +784,57 @@ fn continuous_owned_dwell_drops_once_and_restores_original_nodes() -> io::Result
     Ok(())
 }
 
+fn daily_quiet(m: &Mirror, d: &mut Daemon, now: i64) -> io::Result<String> {
+    let valid = d.prepare(&m.0).is_some();
+    let sample = sf_sensors::Sample { stat_power: "on", psi_pct: 0, ..Default::default() };
+    d.sampled(&m.0, &Input { now, screen: Some(true), package: Some("dev.daily".into()),
+        confirmed: true, source: "window".into(), sample, ..Input::default() }, valid)
+}
+
+#[test]
+fn random_drop_evidence_requires_quiet_sample_and_resets_on_unknown() -> io::Result<()> {
+    let m = random_mirror(true)?;
+    fs::write(m.0.config(), format!("{CONF}CPUMAX_RANDOM_DROP_PCT=10\nCPUMAX_RANDOM_WAIT_MIN_S=10\nCPUMAX_RANDOM_WAIT_MAX_S=10\nCPUMAX_RANDOM_EVIDENCE=1\n"))?;
+    let mut d = Daemon::claim(&m.0)?;
+    let t = mono_ms();
+    let first = daily_quiet(&m, &mut d, t)?;
+    contains_all(&first, &["rnd_ev=1", "rnd_why=ok", "cpu_result_6=matched"]);
+    m.check("1900800", "2112000", "600000000");
+    // Unknown evidence closes the gate and clears the dwell without writing.
+    let unknown = daily_at(&m, &mut d, t + 3000)?;
+    contains_all(&unknown, &["rnd_ev=0", "rnd_why=power_unknown", "cpu_submitted_6=0"]);
+    m.check("1900800", "2112000", "600000000");
+    // Quiet samples resume a fresh 10-second dwell; the old deadline cannot fire.
+    for i in 4..=13 {
+        let status = daily_quiet(&m, &mut d, t + i * 1000)?;
+        contains_all(&status, &["rnd_ev=1", "rnd_why=ok", "cpu_submitted_6=0"]);
+        m.check("1900800", "2112000", "600000000");
+    }
+    let due = daily_quiet(&m, &mut d, t + 14_000)?;
+    contains_all(&due, &["cpu_plan_6=1977600", "cpu_device_6=applied",
+        "cpu_convergence_6=extra", "cap_cpu_writes=4"]);
+    m.check("1785600", "1977600", "600000000");
+    assert!(d.finish()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn random_evidence_flag_off_keeps_legacy_timer_only_behavior() -> io::Result<()> {
+    let m = random_mirror(true)?;
+    let mut d = Daemon::claim(&m.0)?;
+    let t = mono_ms();
+    for i in 0..10 {
+        let status = daily_at(&m, &mut d, t + i * 1000)?;
+        contains_all(&status, &["rnd_ev=0", "rnd_why=off", "cpu_result_6=matched"]);
+        m.check("1900800", "2112000", "600000000");
+    }
+    let due = daily_at(&m, &mut d, t + 10_000)?;
+    contains_all(&due, &["cpu_plan_6=1977600", "cpu_convergence_6=extra", "cap_cpu_writes=4"]);
+    m.check("1785600", "1977600", "600000000");
+    assert!(d.finish()?.is_empty());
+    Ok(())
+}
+
 #[test]
 fn gap_resets_dwell_and_sparse_opps_never_overshoot() -> io::Result<()> {
     for candidate in [false, true] {

@@ -92,7 +92,10 @@ impl Model {
             || (c.smart && (s.smart_temp >= c.temp_in || s.smart_temp >= c.veto));
         Tuning {
             bounds: c.bounds, learn: c.learn, bias: c.bias, progress: c.progress, rate: c.rate,
-            weight: self.weight(c), confidence: self.confidence(), generation: self.generation, note,
+            weight: self.weight(c), confidence: self.confidence(), generation: self.generation,
+            origin: if self.generation == 0 { "new" } else { "env_change" },
+            sessions: self.sessions, observations: self.observations,
+            note,
             low_battery: self.low || (0..=c.low).contains(&s.capacity), hot,
         }
     }
@@ -267,9 +270,14 @@ mod tests {
 
     #[test]
     fn pressure_blocks_learning_stricter_caps_from_heat() {
-        let c = Config::parse("FSM_LEARN_RATE=1000").unwrap();
+                let c = Config::parse("FSM_LEARN_RATE=1000").unwrap();
         let mut model = Model::default();
         let s = Sample { stat_power: "sensor", cpu_busy: 85, smart_temp: 80, ..Sample::default() };
+        let fresh = model.snapshot(&c, &s);
+        assert_eq!((fresh.generation, fresh.origin, fresh.sessions, fresh.observations), (0, "new", 0, 0));
+        model.adopt();
+        let adopted = model.snapshot(&c, &s);
+        assert_eq!((adopted.generation, adopted.origin), (1, "env_change"));
         for i in 0..=12 {
             model.observe(&c, Context { now_ms: i * 5000, ..Context::default() }, &s, 4, true);
         }

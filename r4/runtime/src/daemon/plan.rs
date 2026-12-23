@@ -53,6 +53,14 @@ pub(super) struct CpuPlan {
     failures: u8,
 }
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct Gate {
+    /// Ordinary half-step patrol is allowed for this submission.
+    pub half_step: bool,
+    /// Random extra drop is allowed (already includes the optional quiet gate).
+    pub random: bool,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Proposal {
     Waiting,
@@ -64,13 +72,13 @@ impl CpuPlan {
     pub fn clear_dwell(&mut self) { self.dwell = RandomDrop::default(); }
 
     pub fn propose(&mut self, c: &Config, p: &Policy, goal: i64, now: i64,
-                   eligible: bool, holding: impl FnOnce() -> bool) -> Proposal {
+                   gate: Gate, holding: impl FnOnce() -> bool) -> Proposal {
         if self.goal != goal {
             *self = Self { goal, ..Self::default() };
         }
         let dwell = std::mem::take(&mut self.dwell);
         let mut extra = None;
-        if eligible && c.cpumax_random_drop_pct > 0 && now > 0
+        if gate.random && c.cpumax_random_drop_pct > 0 && now > 0
             && dwell.continuous(p, goal, now) && holding() {
             if now < dwell.until {
                 self.dwell = RandomDrop { last: now, ..dwell };
@@ -79,12 +87,12 @@ impl CpuPlan {
             extra = dwell.extra(p, c.cpumax_random_drop_pct);
         }
         if now < self.retry_at { return Proposal::Backoff; }
-        Proposal::Patrol { half_step: eligible && c.cpumax_half_step, extra }
+        Proposal::Patrol { half_step: gate.half_step && c.cpumax_half_step, extra }
     }
 
-    pub fn record(&mut self, c: &Config, p: &Policy, now: i64, eligible: bool,
+    pub fn record(&mut self, c: &Config, p: &Policy, now: i64, gate: Gate,
                   outcome: Outcome, owned: impl FnOnce() -> bool) {
-        if eligible && c.cpumax_random_drop_pct > 0 && now > 0 && outcome.target == self.goal
+        if gate.random && c.cpumax_random_drop_pct > 0 && now > 0 && outcome.target == self.goal
             && outcome.actual == Some(self.goal) && matches!(outcome.status, Status::Applied | Status::Matched)
             && owned() {
             self.dwell = RandomDrop::begin(c, p, self.goal, now);

@@ -13,7 +13,7 @@ mod plan;
 mod report;
 use control::ControlAction;
 use history::History;
-use plan::{CpuPlan, Proposal};
+use plan::{CpuPlan, Gate, Proposal};
 use report::Report;
 
 // These are observations from status(), never the previous write request.
@@ -70,8 +70,8 @@ fn metrics(out:&mut String, s:&sf_sensors::Sample) {
     let _=writeln!(out,"smart_cpu={}\nsmart_gpu={}\nsmart_temp={}\nprime={}\nfsmw={}\nrelief={}",
         s.cpu_busy,s.gpu_busy,s.smart_temp,s.prime,s.wait,s.relief_mask);
     if let Some(t)=s.tuning {
-        let _=writeln!(out,"fsm_bounds={}\nfsm_learn={}\nlearn_gen={}\nlearn_note={}\nacnf={}\nconf_model={}",
-            u8::from(t.bounds),u8::from(t.learn),t.generation,t.note,t.confidence,t.confidence);
+        let _=writeln!(out,"fsm_bounds={}\nfsm_learn={}\nlearn_gen={}\nlearn_origin={}\nlearn_sessions={}\nlearn_observations={}\nlearn_note={}\nacnf={}\nconf_model={}",
+            u8::from(t.bounds),u8::from(t.learn),t.generation,t.origin,t.sessions,t.observations,t.note,t.confidence,t.confidence);
         let _=writeln!(out,"battery_bias={}\nlearn_progress={}\nlearn_rate={}\nlearning_weight={}\nkin_hot={}\nkin_lowbat={}",
             t.bias,t.progress,t.rate,t.weight,u8::from(t.hot),u8::from(t.low_battery));
     }
@@ -149,6 +149,26 @@ impl Selector {
         Scene::Normal
     }
 }
+/// Optional quiet evidence for the extra random CPU cap drop. Unknown or
+/// stale inputs never authorize a new probe; a disabled gate keeps the old
+/// timer-only behavior (`off` counts as open).
+fn random_evidence(c: &Config, input: &Input) -> &'static str {
+    if !c.cpumax_random_evidence { return "off"; }
+    let s = &input.sample;
+    if s.charging { return "charging"; }
+    if !matches!(s.stat_power, "on" | "sensor") { return "power_unknown"; }
+    if s.psi_pct < 0 { return "psi_unknown"; }
+    if s.psi_pct > 10 { return "psi_high"; }
+    if c.smart {
+        let Some(at) = s.measured_ms else { return "stale"; };
+        let now = crate::service::elapsed_ms();
+        if !(0..=15_000).contains(&now.saturating_sub(at)) { return "stale"; }
+        if !(0..=1).contains(&s.fsm) { return "busy_stage"; }
+        if s.wait != 0 { return "waiting"; }
+    }
+    "ok"
+}
+
 #[derive(Default)]
 struct Stats {count:u64,lost:u64,wakes:u64,checks:u64,cpu:u64,gpu:u64,errno:i32}
 struct Watch {
@@ -492,6 +512,8 @@ impl Daemon {
         let mut seen = 0u16;
         debug_assert_eq!(self.scene,Scene::Normal);
         let eligible=!input.frame.camera && !input.frame.screen_off;
+        let evidence=random_evidence(&self.cfg,input);
+        let evidence_ok=matches!(evidence,"off"|"ok");
         self.events.stats.checks+=1;
         for policy in policies {
             let i=policy.id as usize;
@@ -539,8 +561,10 @@ impl Daemon {
             // A local trial owns its whole step. When merely monitoring,
             // keep ordinary half steps but never arm a second (random) drop.
             let extra_ok=eligible && !limiter_enabled && !requested && self.temporary[i].is_none();
-            if !extra_ok {self.plans[i].clear_dwell();}
-            let proposal=self.plans[i].propose(&self.cfg,&policy,target,now,eligible && trial.is_none(),
+            let random_ok=extra_ok && evidence_ok;
+            if !random_ok {self.plans[i].clear_dwell();}
+            let gate=Gate{half_step:eligible && trial.is_none(), random:random_ok};
+            let proposal=self.plans[i].propose(&self.cfg,&policy,target,now,gate,
                                                 || self.e.holding_cpu(policy.id,target));
             self.cpu[i]=match proposal {
                 Proposal::Waiting => Report::idle(target,"matched"),
@@ -552,7 +576,8 @@ impl Daemon {
                     if trial.is_some() && r.submitted {self.temporary[i]=trial;}
                     if park {self.min_state=if r.actual==Some(target){"active"}else{Report::gpu(target,r).result};}
                     self.events.stats.cpu+=u64::from(r.submitted);
-                    self.plans[i].record(&self.cfg,&policy,now,extra_ok,r,
+                    let record_gate=Gate{half_step:extra_ok, random:random_ok};
+                    self.plans[i].record(&self.cfg,&policy,now,record_gate,r,
                                          || self.e.owns_cpu_request(policy.id));
                     Report::cpu(target,r)
                 }
@@ -694,6 +719,8 @@ impl Daemon {
         let _=writeln!(out,"r4_scene=1\nscene_category={scene_cat}\nscene_stage={scene_stage}\nscene_core={scene_core}");
         self.controls.status(&mut out,self.min_state);
         self.limiter.status(&mut out);
+        let ev=random_evidence(&self.cfg,input);
+        let _=writeln!(out,"rnd_ev={}\nrnd_why={ev}",u8::from(ev=="ok"));
         self.threads.status(&mut out);
         let (policies,states)=self.e.patrol_snapshot()?;
         let mut rows=Vec::with_capacity(policies.len());
@@ -755,4 +782,39 @@ impl Daemon {
         Ok(())
     }
     pub fn uptime_ms(&self)->i64 {mono_ms().saturating_sub(self.started)}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Fields;
+
+    fn evidence(config: &str, sample: sf_sensors::Sample) -> &'static str {
+        let cfg = Config::parse(Fields::parse(config));
+        random_evidence(&cfg, &Input { sample, ..Input::default() })
+    }
+
+    #[test]
+    fn random_evidence_refuses_unknown_stale_and_busy_inputs() {
+        let now = crate::service::elapsed_ms();
+        let quiet = sf_sensors::Sample {
+            stat_power: "on", psi_pct: 3, charging: false, ..Default::default()
+        };
+        assert_eq!(evidence("CPUMAX_RANDOM_EVIDENCE=1\n", quiet), "ok");
+        assert_eq!(evidence("", quiet), "off");
+        assert_eq!(evidence("CPUMAX_RANDOM_EVIDENCE=1\n", sf_sensors::Sample::default()), "power_unknown");
+        assert_eq!(evidence("CPUMAX_RANDOM_EVIDENCE=1\n", sf_sensors::Sample {
+            stat_power: "plugged", psi_pct: 0, ..Default::default() }), "power_unknown");
+        assert_eq!(evidence("CPUMAX_RANDOM_EVIDENCE=1\n", sf_sensors::Sample {
+            stat_power: "on", psi_pct: 11, ..Default::default() }), "psi_high");
+        assert_eq!(evidence("CPUMAX_RANDOM_EVIDENCE=1\n", sf_sensors::Sample {
+            stat_power: "on", psi_pct: -1, ..Default::default() }), "psi_unknown");
+        let smart = "CPUMAX_RANDOM_EVIDENCE=1\nSTRATEGY=smart\n";
+        assert_eq!(evidence(smart, sf_sensors::Sample { psi_pct: 3, ..quiet }), "stale");
+        let fresh = sf_sensors::Sample { psi_pct: 3, measured_ms: Some(now), fsm: 1, wait: 0, ..quiet };
+        assert_eq!(evidence(smart, fresh), "ok");
+        assert_eq!(evidence(smart, sf_sensors::Sample { fsm: 2, ..fresh }), "busy_stage");
+        assert_eq!(evidence(smart, sf_sensors::Sample { wait: 1, ..fresh }), "waiting");
+        assert_eq!(evidence(smart, sf_sensors::Sample { measured_ms: Some(now - 15_001), ..fresh }), "stale");
+    }
 }

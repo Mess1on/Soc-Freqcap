@@ -319,7 +319,7 @@ daypart 六段：睡(0-6) / 醒(6-9) / 上午(9-12) / 白天(12-17) / 傍晚(17-
 - 厂商软钳：headroom 可信且软钳时 +40，不去硬拼厂商热钳；
 - alpha 不再钳 0..1000，频率侧由 `fsm_scale_khz` 钳到 [本机最低, 本机峰值]。
 
-持久化：`run/smart_learn.conf` 原子替换，保留旧桶格式并附配置代际。`alpha` / `acnf` / `abkt` 分别是生效值、置信度与当前桶；`learn_gen` 与 `learn_note` 表示学习代际和结果。
+持久化：`run/smart_learn.conf` 原子替换，保留旧桶格式并附配置代际。`alpha` / `acnf` / `abkt` 分别是生效值、置信度与当前桶；`learn_gen` 与 `learn_note` 表示学习代际和结果；`learn_origin` 区分 `new`（本进程新模型）与 `env_change`（配置环境变化后已重置），`learn_sessions` / `learn_observations` 是已提交会话数和观测权重累计。
 智能监控中的整机放电量只积分明确放电、亮屏且模块日用工作的有效样本；会报告覆盖时长，读不到或中断不补零。它不是 CPU/GPU 分项，也不是任务能效结论。
 
 ### 旧版限频跟随下限（`CAP_MIN_FOLLOW`）
@@ -619,6 +619,16 @@ MediaProvider 的一套权限，root 写进去的文件应用侧未必读得到�
 | `THREAD_DELAY_SEC` | 0 | 可信前台会话开始后至少等待 0–10 秒再分配。0 表示无额外延迟，不跳过负载采样 |
 
 「系统」表示不调整该类线程。手动选区依然遵守负载、原有亲和性和至少两核限制。双簇机没有独立中间区，单峰机可能只有一颗峰值核，此时手动指定相应区域会让回系统。推荐先用自动，不要跨机型套用核号。
+
+### 随机下压证据门控（`CPUMAX_RANDOM_EVIDENCE`，默认 0）
+
+`CPUMAX_RANDOM_EVIDENCE=1` 时，`CPUMAX_RANDOM_DROP_PCT` 的额外随机下压不再只看连续持有时间，还必须先有新鲜静载证据：
+
+- 非充电放电（`stat_power` 为 `on` 或 `sensor`），且功耗/PSI 读数有效；
+- `/proc/pressure/cpu` 的 `some avg10` 换算值不超过 10%；
+- 智能模式还要求传感器快照新鲜（≤15 秒）、FSM 处于 `DEEP` 或 `LIGHT` 且 `fsmw=0`。
+
+任一条件不满足（包括读数未知、采样过期或负载偏高）都会清空本轮随机计时且不写入；恢复静载后需要重新连续满足 10 秒。`rnd_ev` 表示门控是否打开，`rnd_why` 给出 `ok` / `off` / `power_unknown` / `psi_unknown` / `psi_high` / `stale` / `busy_stage` / `waiting` / `charging`。默认 `0` 保持旧的时间触发行为；该门控只影响随机额外下压，不改变半差阶梯、回读和所有权检查。
 
 ### 辅助调速器（`LIMITER`）
 

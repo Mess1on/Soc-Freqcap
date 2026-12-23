@@ -111,6 +111,8 @@ pub struct Config {
     pub boot:i32,
     /// One half-gap step per patrol. Zero restores the direct limiter.
     pub cpumax_half_step:bool,
+    /// Optional quiet-load evidence before arming or firing a random drop.
+    pub cpumax_random_evidence:bool,
     /// Optional extra drop after continuous equality, independent of stepping.
     pub cpumax_random_drop_pct:i32,
     pub cpumax_random_wait_min_s:i32,
@@ -152,6 +154,7 @@ impl Config {
         let boot=f.number("BOOT_FULL_S",0,600,60);
         // Existing installs need no migration. An explicit 0 keeps direct caps.
         let cpumax_half_step=f.on("CPUMAX_HALF_STEP",true);
+        let cpumax_random_evidence=f.on("CPUMAX_RANDOM_EVIDENCE",false);
         // Randomization is opt-in for old configs. Its timer does not pace the ramp.
         let cpumax_random_drop_pct=f.number("CPUMAX_RANDOM_DROP_PCT",0,10,0);
         let cpumax_random_wait_min_s=f.number("CPUMAX_RANDOM_WAIT_MIN_S",10,60,10);
@@ -171,7 +174,7 @@ impl Config {
         let (profile_id,profile)=profile(f,app_profile).unwrap_or_default();
         let scenes=crate::scenes::Rules::parse(f);
         Self {fas:sf_fas::Prepared::default(),fields,strength,smart,cpu,fixed,gpu,fixed_gpu,interval,grace,boot,
-              cpumax_half_step,cpumax_random_drop_pct,cpumax_random_wait_min_s,cpumax_random_wait_max_s,
+              cpumax_half_step,cpumax_random_evidence,cpumax_random_drop_pct,cpumax_random_wait_min_s,cpumax_random_wait_max_s,
               soff_interval,idle_interval,idle_current_ma,idle_hold,quiet_night,quiet_night_s,quiet_start,quiet_end,app_profile,
               games:Box::default(),modes:BTreeMap::new(),profile,profile_id,scenes,
               cat:[44,55,50,0,100,100].map(|n|([n;4],0)),members:BTreeMap::new(),stamp:0}
@@ -321,6 +324,8 @@ mod tests {
     fn random_cpumax_window_is_bounded(){
         let c=Config::parse(Fields::parse("CPUMAX_RANDOM_DROP_PCT=10\nCPUMAX_RANDOM_WAIT_MIN_S=10\nCPUMAX_RANDOM_WAIT_MAX_S=60\n"));
         assert_eq!((c.cpumax_random_drop_pct,c.cpumax_random_wait_min_s,c.cpumax_random_wait_max_s),(10,10,60));
+        assert!(!c.cpumax_random_evidence);
+        assert!(Config::parse(Fields::parse("CPUMAX_RANDOM_EVIDENCE=1\n")).cpumax_random_evidence);
         let c=Config::parse(Fields::parse("CPUMAX_RANDOM_DROP_PCT=90\nCPUMAX_RANDOM_WAIT_MIN_S=60\nCPUMAX_RANDOM_WAIT_MAX_S=10\n"));
         assert_eq!((c.cpumax_random_drop_pct,c.cpumax_random_wait_min_s,c.cpumax_random_wait_max_s),(0,10,60));
     }
