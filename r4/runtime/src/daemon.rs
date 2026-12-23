@@ -348,7 +348,11 @@ impl Daemon {
         let continuing=game && self.scene==Scene::Game && self.session==input.package && !self.retry_handoff;
         if !continuing {self.trial=Default::default();}
         if self.game_cap.is_some() && !continuing {self.release()?;}
-        if !daily {
+        // 智能场景的超大核覆盖由 evaluate 每轮维护；不能在其他智能帧
+        // 先释放再重建，否则每次采样都会让核心闪断。
+        let scene_core_kept = loaded && next == Scene::Normal && self.cfg.smart
+            && self.cfg.scene_limits(input).is_some_and(|r| r.core != 0);
+        if !daily && !scene_core_kept {
             self.controls.set_scene_core(0, false);
             // Re-online CPUs and restore task groups before restoring affinity.
             self.controls.release(p)?;
