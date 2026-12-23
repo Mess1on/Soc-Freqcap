@@ -66,7 +66,9 @@ class Application:
         total_tokens = None
         try:
             result, total_tokens = provider.suggest(payload)
-            if "context" in payload and "strategy" not in payload:
+            if "domain" in payload:
+                result = dict(result, domain=payload["domain"], scope="domain")
+            elif "context" in payload and "strategy" not in payload:
                 context = payload["context"]
                 result = dict(result, strategy=context["config"]["strategy"], scope="device")
                 if "app" in context:
@@ -241,7 +243,7 @@ class Handler(BaseHTTPRequestHandler):
             context = payload.get('context')
             if not context:
                 raise ApiError(400, 'INVALID_TUNE_REQUEST', 'Device context is required.')
-            if 'strategy' not in payload:
+            if 'strategy' not in payload and 'domain' not in payload:
                 current = payload['telemetry'].get('current', {})
                 if 'app' in context:
                     if current:

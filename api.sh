@@ -46,7 +46,7 @@ fi
 
 # AI operations only work on a configured installation, never trigger migration.
 case "${1:-}" in
-  ai_snapshot|ai_apply|ai_context|ai_mode|ai_app_apply|ai_cap_apply)
+  ai_snapshot|ai_apply|ai_context|ai_mode|ai_app_apply|ai_cap_apply|ai_domain_get|ai_domain_apply)
     [ -f "$CONF" ] || { echo 'E/NO_CONF' >&2; exit 4; } ;;
 esac
 
@@ -60,7 +60,7 @@ DS_SH="$ROOT/scripts/deep_sleep.sh"
 # 搬而不是复制：模块目录里不留副本，升级时才不会拿旧默认值盖掉新数据。
 # 排除名单操作（包括已移除的旧命令）不能顺带搬走或初始化任何配置。
 _fas_cmd=0
-case "${1:-}" in fas_*|kin_*) _fas_cmd=1 ;; esac
+case "${1:-}" in fas_*|kin_*|ai_domain_*) _fas_cmd=1 ;; esac
 if [ "$_fas_cmd" = 0 ] && { [ ! -d "$DATA" ] || [ ! -f "$CONF" ]; }; then
   mkdir -p "$DATA" 2>/dev/null
   # 恢复默认要用出厂那份；模块目录里的 socfreq.conf 随后会被搬走/删掉，
@@ -79,7 +79,7 @@ if [ "$_fas_cmd" = 0 ] && { [ ! -d "$DATA" ] || [ ! -f "$CONF" ]; }; then
 fi
 # run/ 由守护写（journal、status），list_installed 也要在此放临时文件，
 case "${1:-}" in
-  ai_snapshot|ai_apply|ai_context|ai_mode|ai_app_apply|ai_cap_apply|fas_*|kin_*) ;;
+  ai_snapshot|ai_apply|ai_context|ai_mode|ai_app_apply|ai_cap_apply|ai_domain_get|ai_domain_apply|fas_*|kin_*) ;;
   *)
     mkdir -p "$RUN" 2>/dev/null
     chmod 0700 "$RUN" 2>/dev/null ;;
@@ -3219,6 +3219,12 @@ case "${1:-}" in
       [ ! -L "$WRITE_LOCK/pid" ] || die WRITE 5
     [ -z "$AI_ROOT" ] || ai_fixture_ok || die AI_INACTIVE 8
     . "$ROOT/scripts/kin_strategy.sh" || die KIN_UNAVAILABLE 4 ;;
+  ai_domain_get|ai_domain_apply)
+    [ -f "$CONF" ] || die NO_CONF 4
+    [ ! -L "$DATA" ] && ai_plain_path "$CONF" && [ ! -L "$WRITE_LOCK" ] &&
+      [ ! -L "$WRITE_LOCK/pid" ] || die WRITE 5
+    [ -z "$AI_ROOT" ] || ai_fixture_ok || die AI_INACTIVE 8
+    . "$ROOT/scripts/ai_domain.sh" || die DOMAIN_UNAVAILABLE 4 ;;
   fas_games) [ ! -L "$DATA" ] || die BAD_EXCLUDED ;;
   fas_game)
     [ -d "$DATA" ] && [ ! -L "$DATA" ] && [ ! -L "$WRITE_LOCK" ] &&
@@ -3226,7 +3232,7 @@ case "${1:-}" in
 esac
 # 所有会改配置/名单/系统状态的入口共用一把锁，覆盖整个读改写过程。
 case "${1:-}" in
-  conf_sync|conf_set|conf_set_many|conf_import_many|ai_apply|ai_app_apply|ai_cap_apply|kin_apply|preset_apply|games_add|games_del|fas_game|\
+  conf_sync|conf_set|conf_set_many|conf_import_many|ai_apply|ai_app_apply|ai_cap_apply|ai_domain_apply|kin_apply|preset_apply|games_add|games_del|fas_game|\
   modes_set|modes_del|cat_set|cat_set_many|cat_move|app_scene_set|reset_all|pkg|ovr_clear|ds_set|\
   ds_white_add|ds_white_del|ds_seed_builtin|start|stop|restart|pause|resume|safemode_off|reconcile_owner|recover_stalled|scene_recover)
     api_write_lock ;;
@@ -3271,6 +3277,8 @@ case "${1:-}" in
   ai_mode) [ "$#" -eq 1 ] || die BAD_ARGS; ai_live_strategy ;;
   ai_app_apply) shift; cmd_ai_app_apply "$@" ;;
   ai_cap_apply) shift; cmd_ai_cap_apply "$@" ;;
+  ai_domain_get) shift; cmd_ai_domain_get "$@" ;;
+  ai_domain_apply) shift; cmd_ai_domain_apply "$@" ;;
   conf_import_many) shift; cmd_conf_import_many "$@" ;;
   fas_games|fas_game) cmd_fas "$@" ;;
   # 默认只列"这台机上真装了的"。要用全量预设名单时传 all。
