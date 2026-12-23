@@ -432,6 +432,7 @@ impl Daemon {
                 } else if self.game_cap.is_some(){self.release()?;}
             } else if self.game_cap.is_some(){self.release()?;}
         }
+        self.threads.refresh_rules(p)?;
         let thread_key=if game.is_some(){"THREAD_ALLOC_GAME"}else{"THREAD_ALLOC"};
         if active.is_some() && self.game_cap.is_none() {
             frame.status=if exclusive {
@@ -441,7 +442,11 @@ impl Daemon {
         }
         if (game.is_some() || (daily && self.scene==Scene::Normal)) && !exclusive && !self.retry_handoff
             && self.controls.offline()==0 && self.cfg.enabled(thread_key) && self.permitted(p) {
-            self.threads.step(p,&self.cfg,input,game.is_some(),&self.topology)?;
+            if let Some(generation)=self.stamp {
+                let (owner,cfg)=(&self.owner,&self.cfg);
+                self.threads.step(p,cfg,input,game.is_some(),generation,
+                    || Self::authorized(owner,cfg,Some(generation),p))?;
+            } else {self.threads.yield_tasks(p)?;}
         }else if !exclusive {self.threads.yield_tasks(p)?;}
         let text=self.status(p,input,&frame.status)?;
         self.owner.publish(&text)?;Ok(text)
@@ -459,7 +464,8 @@ impl Daemon {
             let stamp=self.stamp;
             let permit=||Self::authorized(owner,cfg,stamp,p);
             // Return an old affinity before changing the task's allowed mask.
-            if cfg.enabled("BIG_OFFLINE") || self.controls.cpuset_change(p,cfg,&self.topology) {
+            if scene_core==2 || (scene_core==0 && cfg.enabled("BIG_OFFLINE"))
+                || self.controls.cpuset_change(p,cfg,&self.topology) {
                 self.threads.yield_tasks(p)?;
             }
             if self.threads.has_pending() {

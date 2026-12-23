@@ -392,8 +392,8 @@ st_status() {
   [ -n "$_hw" ] || die "DUMP" 3
   # 高级能力只能由状态文件声明，不能让硬件导出里的同名字段绕过白名单。
   case "$_hw" in
-    *fas_tune_api*|*r4_scene*|*scene_category*|*scene_stage*|*scene_core*)
-      printf '%s\n' "$_hw" | sed -E '/^[[:space:]]*(fas_tune_api|r4_scene|scene_category|scene_stage|scene_core)[[:space:]]*=/d' ;;
+    *fas_tune_api*|*r4_scene*|*scene_category*|*scene_stage*|*scene_core*|*ta_rules_*|*ta_custom*)
+      printf '%s\n' "$_hw" | sed -E '/^[[:space:]]*(fas_tune_api|r4_scene|scene_category|scene_stage|scene_core|ta_rules_api|ta_rules_count|ta_custom)[[:space:]]*=/d' ;;
     *) printf '%s\n' "$_hw" ;;
   esac
   _disabled=$(module_disabled && echo 1 || echo 0)
@@ -406,7 +406,7 @@ st_status() {
     # export 已由核心查过锁与真实进程，旧 status 文件不能证明 daemon 仍在。
     if printf '%s\n' "$_hw" | grep -Fxq 'alive=0'; then break; fi
     [ -f "$_f" ] || continue
-    _st=$(grep -E '^(sf_options|r4_(boost|offline|offline_state|min|min_state|kernel|cpuset|limiter|threads|fas)|kt_cpuset_active|kt_cpuset_state|cap_only|cpu_downonly|cpu_control|min_control|control_action|history_dropped|cpu_(plan|device|submitted|convergence)_[0-9]+|gpu_(plan|device|submitted|convergence)|cpu_goal_[0-9]+|cpu_result_[0-9]+|cap_events|cap_event_count|cap_event_lost|cap_event_errno|cap_event_wakes|cap_event_checks|cap_cpu_writes|cap_gpu_writes|walt_cap_active|walt_cap_pending|game_cap|state|screen|soff|soff_keep|soff_game|game_pkg|reason|fg|fgsrc|fgtype|alpha|acnf|abkt|app_mode|app_big|app_little|app_gpu|pid|capbe|dlt|batt|bcut|stall|psib|avg10|psiv|temp|skin|adpf|cur|pw|chg|psi|th|psifrz|strat|ntier|smart|fsm|prime|still|sup|cat|src|gsrc|fsmrs|fsmw|hr|hrv|hrs|hrh|catcpu|catgpu|lrn|lim|lmsrc|lmwhy|limt0|liml0|limt1|liml1|limt2|liml2|supup|supfall|supbusy|suprel|supstuck0|supstuck1|supstuck2|supstuck3|tick|fgprobe|gminw|cminw|cminf|cminpaused|cming|kt_active|kt_writes|lmwant|ta_(tune_api|state|why|scene|active|pending|maint|io|render|work|candidates)|gbo|gbo_src|gbo_detail|handoff_pending|learn_gen|learn_note|energy_mj|energy_seconds|stat_(power|meter|on_ms|off_ms|off_uah|idle_ms|idle_uah|trials|releases|sleep_caps|gpu_yields|cpu_ms)|telemetry_ms|relief|smart_cpu|smart_gpu|smart_temp|cpu_cap[0-9]+|gpu_cap|gpu_result|kin_protocol|kin_profile|kin_tune_axes|kin_fresh|kin_loaded|kin_overlay|smart_tuning_protocol|battery_bias|learn_progress|learn_rate|learning_weight|fsm_bounds|fsm_learn|fas_(api|tune_api|mode|state|reason|fps|frames|avg|low|policy|base|target|actual|effective|pending|exclusive|last_pkg|last_fps|last_avg|last_low|last_frames|last_reason|last_applied|at)|r4_scene|scene_category|scene_stage|scene_core)=' "$_f" 2>/dev/null | tr '\000' '?')
+    _st=$(grep -E '^(sf_options|r4_(boost|offline|offline_state|min|min_state|kernel|cpuset|limiter|threads|fas)|kt_cpuset_active|kt_cpuset_state|cap_only|cpu_downonly|cpu_control|min_control|control_action|history_dropped|cpu_(plan|device|submitted|convergence)_[0-9]+|gpu_(plan|device|submitted|convergence)|cpu_goal_[0-9]+|cpu_result_[0-9]+|cap_events|cap_event_count|cap_event_lost|cap_event_errno|cap_event_wakes|cap_event_checks|cap_cpu_writes|cap_gpu_writes|walt_cap_active|walt_cap_pending|game_cap|state|screen|soff|soff_keep|soff_game|game_pkg|reason|fg|fgsrc|fgtype|alpha|acnf|abkt|app_mode|app_big|app_little|app_gpu|pid|capbe|dlt|batt|bcut|stall|psib|avg10|psiv|temp|skin|adpf|cur|pw|chg|psi|th|psifrz|strat|ntier|smart|fsm|prime|still|sup|cat|src|gsrc|fsmrs|fsmw|hr|hrv|hrs|hrh|catcpu|catgpu|lrn|lim|lmsrc|lmwhy|limt0|liml0|limt1|liml1|limt2|liml2|supup|supfall|supbusy|suprel|supstuck0|supstuck1|supstuck2|supstuck3|tick|fgprobe|gminw|cminw|cminf|cminpaused|cming|kt_active|kt_writes|lmwant|ta_(tune_api|rules_api|rules_count|custom|state|why|scene|active|pending|maint|io|render|work|candidates)|gbo|gbo_src|gbo_detail|handoff_pending|learn_gen|learn_note|energy_mj|energy_seconds|stat_(power|meter|on_ms|off_ms|off_uah|idle_ms|idle_uah|trials|releases|sleep_caps|gpu_yields|cpu_ms)|telemetry_ms|relief|smart_cpu|smart_gpu|smart_temp|cpu_cap[0-9]+|gpu_cap|gpu_result|kin_protocol|kin_profile|kin_tune_axes|kin_fresh|kin_loaded|kin_overlay|smart_tuning_protocol|battery_bias|learn_progress|learn_rate|learning_weight|fsm_bounds|fsm_learn|fas_(api|tune_api|mode|state|reason|fps|frames|avg|low|policy|base|target|actual|effective|pending|exclusive|last_pkg|last_fps|last_avg|last_low|last_frames|last_reason|last_applied|at)|r4_scene|scene_category|scene_stage|scene_core)=' "$_f" 2>/dev/null | tr '\000' '?')
     [ -n "$_st" ] && break
   done
   if [ -n "$_st" ]; then
@@ -3223,6 +3223,41 @@ cmd_ai_cap_apply() {
   printf 'OK %s\n' "$#"
 }
 
+# 线程规则独立保存，不随普通配置导入或自动启用。解析、核号检查和分区共用守护实现。
+thread_rules() {
+  local dest="$DATA/thread_rules.conf" src=/dev/null hash tmp item
+  [ -d "$DATA" ] && [ ! -L "$DATA" ] && [ ! -L "$dest" ] && [ -x "$BIN" ] || die RULES 4
+  if [ -e "$dest" ]; then
+    [ -f "$dest" ] && [ "$(stat -c %h "$dest")" = 1 ] && [ "$(stat -c %s "$dest")" -le 98304 ] || die RULES 4
+    src=$dest
+  fi
+  hash=$(sha256sum <"$src") || die READ 4
+  hash=${hash%% *}
+  [ "${#hash}" = 64 ] || die READ 4
+  if [ "$1" = thread_rules_get ]; then
+    [ "$#" = 1 ] || die BAD_ARGS
+    "$BIN" thread-rules-check <"$src" || die RULES 4
+    printf 'stamp=%s\n' "$hash"
+    return
+  fi
+  [ "$#" -ge 2 ] && [ "$#" -le 130 ] || die BAD_ARGS
+  [ "$2" = "$hash" ] || die STALE 8
+  shift 2
+  for item in "$@"; do
+    case "$item" in ''|*[!a-zA-Z0-9_.,:\|\-]*) die BAD_ARGS ;; esac
+  done
+  umask 077
+  tmp=$(mktemp "$DATA/.thread_rules.XXXXXX") || die WRITE 5
+  if { for item in "$@"; do printf '%s\n' "$item" || break; done; } >"$tmp" &&
+     [ "$(wc -l <"$tmp")" = "$#" ] && chmod 0600 "$tmp" &&
+     "$BIN" thread-rules-check <"$tmp" >/dev/null &&
+     [ ! -L "$dest" ] && mv -fT -- "$tmp" "$dest"; then
+    printf 'OK %s\n' "$#"
+  else
+    rm -f "$tmp"; die RULES 5
+  fi
+}
+
 # Kin and all AI mutations share the same authorization and lock checks.
 case "${1:-}" in
   kin_context|kin_prepare|kin_apply|ai_apply|ai_app_apply|ai_cap_apply)
@@ -3244,7 +3279,7 @@ case "${1:-}" in
 esac
 # 所有会改配置/名单/系统状态的入口共用一把锁，覆盖整个读改写过程。
 case "${1:-}" in
-  conf_sync|conf_set|conf_set_many|conf_import_many|ai_apply|ai_app_apply|ai_cap_apply|ai_domain_apply|kin_apply|preset_apply|games_add|games_del|fas_game|\
+  thread_rules_get|thread_rules_set|conf_sync|conf_set|conf_set_many|conf_import_many|ai_apply|ai_app_apply|ai_cap_apply|ai_domain_apply|kin_apply|preset_apply|games_add|games_del|fas_game|\
   modes_set|modes_del|cat_set|cat_set_many|cat_move|app_scene_set|reset_all|pkg|ovr_clear|ds_set|\
   ds_white_add|ds_white_del|ds_seed_builtin|start|stop|restart|pause|resume|safemode_off|reconcile_owner|recover_stalled|scene_recover)
     api_write_lock ;;
@@ -3259,6 +3294,7 @@ if [ -e "$SCENE_TX" ] || [ -L "$SCENE_TX" ]; then
 fi
 _r4_explicit=0
 case "${1:-}" in
+  thread_rules_get|thread_rules_set) thread_rules "$@" ;;
   ping)       cmd_ping ;;
   status)     st_status ;;
   log)        st_log "${2:-}" ;;

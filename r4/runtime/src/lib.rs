@@ -165,6 +165,12 @@ pub fn dispatch(p:&Paths,args:&[OsString])->Option<i32> {
     }
     let mut out=io::stdout().lock();
     match cmd {
+        b"thread-rules-check" => {
+            let mut raw=Vec::new();
+            if args.len()!=1 || io::stdin().take(98305).read_to_end(&mut raw).is_err() || raw.len()>98304 { return Some(2); }
+            let Some(result)=threads::inspect(p,&raw) else {return Some(2)};
+            if out.write_all(result.as_bytes()).is_err() { return Some(1); }
+        }
         b"owner-status" => {let _=writeln!(out,"alive={}",u8::from(current_owner(p).is_some()));}
         b"version" => {let _=writeln!(out,"socfreqd {VERSION}");}
         b"status" => {
