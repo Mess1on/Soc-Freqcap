@@ -103,6 +103,30 @@ fn six_plus_two_regular_peak_not_boost_handback() -> io::Result<()> {
 }
 
 #[test]
+fn temporary_exit_keeps_baseline_and_original_owner() -> io::Result<()> {
+    let f = Fixture::cpu()?;
+    let mut e = f.engine()?;
+    assert_eq!(e.apply_cpu(6, 2438400)?.status, Status::Pending);
+    std::thread::sleep(Duration::from_millis(215));
+    assert_eq!(e.apply_cpu(6, 2438400)?.status, Status::Applied);
+    assert_eq!(e.apply_cpu(6, 2112000)?.status, Status::Applied);
+    e.set_screen_off(true);
+    f.put(MAX6, "1632000\n")?;
+    assert!(!e.withdraw_cpu(6, 2112000, 2438400)?);
+    assert_eq!(f.read(MAX6)?, "1632000\n");
+    f.put(MAX6, "2112000\n")?;
+    assert!(e.withdraw_cpu(6, 2112000, 2438400)?);
+    assert_eq!(f.read(MAX6)?, "2438400\n");
+    assert!(e.withdraw_cpu(6, 2112000, 2438400)?);
+    assert!(e.owns_cpu_request(6));
+    assert!(f.read(JOURNAL)?.contains("4396800 2438400 2438400 1 0 "));
+    drop(e);
+    assert!(f.engine()?.recover()?.is_empty());
+    assert_eq!(f.read(MAX6)?, "4396800\n");
+    Ok(())
+}
+
+#[test]
 fn lower_matched_floor_and_msm_never_claimed() -> io::Result<()> {
     let f = Fixture::cpu()?;
     let mut e = f.engine()?;

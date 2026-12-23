@@ -127,6 +127,23 @@ fn rate(fps: f64) -> String {
 }
 
 impl Observer {
+    /// Private evidence for an explicitly requested trial. Raw frame timings
+    /// and process identity are never sent over the public status protocol.
+    pub fn evidence(&self) -> Option<(i32,u64,i64,&[i64])> {
+        let s = self.session.as_ref()?;
+        let (leader, birth) = s.leader?;
+        if s.frames.fps() == 0 {return None;}
+        let source = Source::new(&self.root)?;
+        let dump = source.dump(Dump::Thermal)?;
+        for (key,value) in [("IsStatusOverride:","false"),("Thermal Status:","0"),("HAL Ready:","true")] {
+            let mut lines=dump.lines().filter_map(|l|l.trim().strip_prefix(key));
+            if lines.next()?.trim()!=value || lines.next().is_some(){return None;}
+        }
+        let game=self.game.as_deref()?;
+        if source.identity(game)? != s.leader || gate(&source,&s.config,game).ok()? != s.gate {return None;}
+        Some((leader.pid,birth,s.frames.period(),&s.frames.batch))
+    }
+
     fn finish(&mut self, reason: &'static str) {
         let Some(s) = self.session.take() else { return };
         if s.owner.is_none() && s.leader.is_none() { return; }

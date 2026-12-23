@@ -97,6 +97,11 @@ pub fn png_dim(head: &[u8]) -> Option<(i32, i32)> {
 }
 
 pub fn webp_dim(head: &[u8]) -> Option<(i32, i32)> {
+    webp_raw_dim(head).filter(|&(w,h)| w > 0 && h > 0)
+}
+
+/// VP8 writes both fields before rejecting an image with a zero dimension.
+pub fn webp_raw_dim(head: &[u8]) -> Option<(i32, i32)> {
     if head.len() < 30 || &head[..4] != b"RIFF" || &head[8..12] != b"WEBP" {
         return None;
     }
@@ -114,7 +119,7 @@ pub fn webp_dim(head: &[u8]) -> Option<(i32, i32)> {
         ),
         _ => return None,
     };
-    (w > 0 && h > 0).then_some((w, h))
+    Some((w, h))
 }
 
 pub fn score_pixels(name: &[u8], head: &[u8]) -> i32 {

@@ -232,6 +232,7 @@ impl Epoch {
 #[derive(Default)]
 pub(crate) struct Frames {
     ring: Ring,
+    pub(crate) batch: Vec<i64>,
     cadence: Cadence,
     epoch: Epoch,
     last: Option<Stats>,
@@ -246,6 +247,7 @@ impl Frames {
 
     pub fn sample(&mut self, text: &str, now_ns: i64) -> Result<(), &'static str> {
         let batch = self.ring.decode(text, now_ns)?;
+        self.batch.clone_from(&batch);
         if batch.is_empty() { return Ok(()); }
         if !self.cadence.learn(&batch, self.ring.period) {
             self.cadence = Cadence::default();

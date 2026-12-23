@@ -41,7 +41,7 @@ pub(crate) fn runtime_identity(dir:&Path)->io::Result<(u64,u64)> {
     Ok((info.dev(), info.ino()))
 }
 pub fn write_atomic(dir:&Path,name:&str,data:&[u8])->io::Result<()> {
-    if !matches!(name,"heartbeat"|"status"|"topology.saved"|"state"|"pause"|"cores.state"|"fas.last") {
+    if !matches!(name,"heartbeat"|"status"|"topology.saved"|"state"|"pause"|"cores.state"|"fas.last"|"controls.saved"|"affinity.saved") {
         return Err(fail("unsupported output"));
     }
     let tmp=dir.join(format!(".{name}.{}.{}",std::process::id(),mono_ms()));
@@ -124,7 +124,11 @@ fn old_state(p:&Paths)->bool {
 }
 pub fn clean_shutdown(owner:&Owner,engine:&mut Engine)->io::Result<()> {
     if !owner.alive(){return Err(fail("lost singleton identity; retained recovery journal"));}
+    let controls = crate::controls::Controls::recover(&owner.paths);
+    let threads = crate::threads::Threads::default().release(&owner.paths);
     let remaining=handback(engine)?;
+    controls?;
+    threads?;
     if !remaining.is_empty() || old_state(&owner.paths){return Err(fail("unconfirmed old requests; retained for recovery"));}
     if !owner.alive(){return Err(fail("lost singleton identity"));}
     for path in [owner.paths.data.join("state"),owner.paths.status(),owner.paths.runtime.join("heartbeat")] {
@@ -137,6 +141,29 @@ pub fn request_stop(paths:&Paths,uninstall:bool)->io::Result<()> {
 }
 fn cooperative(err:&io::Error)->bool {
     matches!(err.raw_os_error(),Some(libc::ENOSYS | libc::ESRCH))
+}
+// Like R3, a logging failure must not prevent restoration. Keep a single
+// checked append descriptor; never follow a link or open a FIFO for writing.
+fn uninstall_log(data:&Path)->Option<File> {
+    let path=data.join("socfreqd.log");
+    let private=|m:&fs::Metadata| m.is_file() && m.nlink()==1;
+    match path.symlink_metadata() {
+        Ok(m) if !private(&m)=>return None,
+        Err(e) if e.kind()!=io::ErrorKind::NotFound=>return None,
+        _=>{}
+    }
+    let file=OpenOptions::new().append(true).create(true).mode(0o600)
+        .custom_flags(libc::O_CLOEXEC|libc::O_NOFOLLOW|libc::O_NONBLOCK).open(path).ok()?;
+    let m=file.metadata().ok()?;
+    (private(&m) && m.uid()==data.metadata().ok()?.uid()).then_some(file)
+}
+fn log_cleanup(log:&mut Option<File>,message:std::fmt::Arguments<'_>) {
+    let Some(f)=log else {return;};
+    if let Some(t)=crate::service::local_time() {
+        let line=format!("[{:04}/{:02}/{:02} {:02}:{:02}:{:02}] {message}\n",
+            1900+t.tm_year,1+t.tm_mon,t.tm_mday,t.tm_hour,t.tm_min,t.tm_sec);
+        let _=f.write_all(line.as_bytes());
+    }
 }
 fn quiesce(paths:&Paths,uninstall:bool,restart:bool)->io::Result<()> {
     private(&paths.data)?;
@@ -165,10 +192,12 @@ fn quiesce(paths:&Paths,uninstall:bool,restart:bool)->io::Result<()> {
                 if rc!=0 {
                     let err=io::Error::last_os_error();
                     if !cooperative(&err){return Err(err);}
-                }else if !uninstall {println!("sent SIGTERM to pid {n}");}
+                }else if !uninstall && !restart {println!("sent SIGTERM to pid {n}");}
             }
         }
-    }else if !uninstall {println!("not running");}
+    }else if !uninstall && !restart {println!("not running");}
+    let mut log=if uninstall {uninstall_log(&paths.data)} else {None};
+    log_cleanup(&mut log,format_args!("卸载清理 pid={}",std::process::id()));
     let limit=std::time::Instant::now()+Duration::from_secs(5);
     let owner=loop {
         match Owner::acquire(paths){
@@ -178,6 +207,7 @@ fn quiesce(paths:&Paths,uninstall:bool,restart:bool)->io::Result<()> {
         }
     };
     let mut engine=Engine::new(&paths.root)?;
+    log_cleanup(&mut log,format_args!("停止，恢复启动前状态"));
     clean_shutdown(&owner,&mut engine)?;
     if uninstall {
         if paths.data.join("pause").is_file(){fs::remove_file(paths.data.join("pause"))?;}
@@ -245,6 +275,28 @@ mod tests {
         drop(a);let b=Owner::acquire(&p).unwrap();assert!(super::super::same_object(&first,&p.lock().metadata().unwrap()));
         fs::write(p.data.join("pause"),"").unwrap();assert!(b.should_stop());drop(b);
         fs::remove_dir_all(&p.root).unwrap();
+    }
+    #[test]
+    fn uninstall_appends_audit_without_following_links() {
+        let p=fixture("uninstall");
+        request_stop(&p,false).unwrap();
+        let log=p.data.join("socfreqd.log");
+        assert!(paused(&p) && !log.exists());
+        fs::write(&log,"previous\n").unwrap();
+        request_stop(&p,true).unwrap();
+        let text=fs::read_to_string(&log).unwrap();
+        let lines:Vec<_>=text.lines().collect();
+        assert_eq!(lines.len(),3);
+        assert_eq!(lines[0],"previous");
+        assert!(lines[1].ends_with(&format!("] 卸载清理 pid={}",std::process::id())));
+        assert!(lines[2].ends_with("] 停止，恢复启动前状态"));
+        assert!(!paused(&p) && fs::read(p.lock()).unwrap().is_empty());
+        fs::remove_file(&log).unwrap();
+        fs::write(p.config(),"keep").unwrap();
+        std::os::unix::fs::symlink(p.config(),log).unwrap();
+        request_stop(&p,true).unwrap();
+        assert_eq!(fs::read(p.config()).unwrap(),b"keep");
+        fs::remove_dir_all(p.root).unwrap();
     }
     #[test]
     fn fail_closed_on_unresolved_prior_journal(){

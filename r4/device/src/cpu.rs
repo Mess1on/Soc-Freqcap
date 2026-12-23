@@ -338,9 +338,9 @@ fn stable(slot: &mut Option<Sample>, mut sample: Sample, now: i64) -> bool {
     false
 }
 
-fn floor(root: &Root, p: &Policy, node: Node, base: i64, target: i64) -> io::Result<()> {
+fn floor(root: &Root, p: &Policy, node: Node, base: i64, target: i64, park: bool) -> io::Result<()> {
     let lo = root.number(&format!("{}/scaling_min_freq", dir(p.id)))?;
-    if p.hw_min > 0 && p.hw_min <= lo && lo < base.min(target) && target < node.raw && node.raw <= p.hw_max {
+    if p.hw_min > 0 && p.hw_min <= lo && (lo < base.min(target) || (park && lo == target && target == base && target == p.hw_min)) && target < node.raw && node.raw <= p.hw_max {
         Ok(())
     } else {
         Err(invalid())
@@ -359,11 +359,57 @@ impl Engine {
         self.patrol_cpu(id, target_khz, false, None)
     }
 
+    // Explicit BIG_MIN only: never write scaling_min_freq. An exact hardware
+    // minimum is allowed only if it is also the current, verified floor.
+    pub fn park_peak(&mut self, id: u32) -> io::Result<Outcome> {
+        let p = self.topology()?.into_iter().find(|p| p.id == id && p.tier == 0).ok_or_else(invalid)?;
+        self.apply_ceiling(id, p.hw_min, true, false, None)
+    }
+
+    /// Retire only a temporary tightening, never an external lower limit. The
+    /// saved pre-session Max remains the final handback target across a crash.
+    pub fn withdraw_cpu(&mut self, id: u32, trial: i64, base: i64) -> io::Result<bool> {
+        if id >= 16 || !self.can_apply()? { return Ok(false); }
+        let path = max_path(id);
+        let Ok(node) = self.root.node(&path) else { return Ok(false) };
+        match self.sync(&path, node)? {
+            super::Ownership::Pending => return Ok(false),
+            super::Ownership::New => return Ok(true),
+            super::Ownership::Confirmed => {}
+        }
+        let row = self.journal.get(&path).cloned().ok_or_else(invalid)?;
+        // A previous withdrawal can become visible after its readback window.
+        // sync() has now confirmed the staged baseline, not the older trial.
+        if row.wanted != trial { return Ok(row.wanted == base); }
+        if base >= row.before || base <= 0 {
+            if !self.restore(&row)? { return Ok(false); }
+            self.journal.set(&self.root, &path, None)?;
+            return Ok(true);
+        }
+        if base <= trial { return Ok(true); }
+        let p = policy(&self.root, id)?;
+        if !p.frequencies.contains(&base) || release_check(&self.root, id, base).is_err() {
+            return Ok(false);
+        }
+        let root = &self.root;
+        let submitted = self.journal.withdraw_cpu(root, node, row, base, || {
+            if policy(root, id)? != p { return Err(invalid()); }
+            release_check(root, id, base)
+        })?;
+        Ok(self.outcome(&path, node, base, submitted, Some)?.status == Status::Applied)
+    }
+
     /// At most one write, based on the same fresh Max and OPP table that are
     /// checked again by submit. `extra` is only a proposal for an owned cap
     /// at exact equality, never a target for a raised or already lower Max.
     pub fn patrol_cpu(
         &mut self, id: u32, target_khz: i64, half_step: bool, extra: Option<i64>,
+    ) -> io::Result<Outcome> {
+        self.apply_ceiling(id, target_khz, false, half_step, extra)
+    }
+
+    fn apply_ceiling(
+        &mut self, id: u32, target_khz: i64, park: bool, half_step: bool, extra: Option<i64>,
     ) -> io::Result<Outcome> {
         if id >= 16 {
             return Err(invalid());
@@ -403,7 +449,7 @@ impl Engine {
                 else if matches!(owner, super::Ownership::Pending) { Status::Pending }
                 else { Status::Matched });
         }
-        if floor(&self.root, &p, node, base, goal).is_err() {
+        if floor(&self.root, &p, node, base, goal, park).is_err() {
             self.samples[index] = None;
             return result(Status::Floor);
         }
@@ -441,7 +487,7 @@ impl Engine {
                     return Err(invalid());
                 }
             }
-            floor(root, &p, node, base, goal)
+            floor(root, &p, node, base, goal, park)
         })?;
         self.outcome(&path, node, goal, submitted, Some)
     }

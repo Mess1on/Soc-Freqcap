@@ -10,8 +10,8 @@ use std::io::{self, BufRead, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-pub use android::{appinfo_iconpath, appinfo_iconpath_into, appinfo_label, appinfo_label_into, pool_str};
-pub use icon::{icon_from_apk, png_dim, png_raw_dim, score_name, score_pixels, webp_dim};
+pub use android::{appinfo_iconpath, appinfo_iconpath_into, appinfo_label, appinfo_label_into, pool_str, pool_str_into};
+pub use icon::{icon_from_apk, png_dim, png_raw_dim, score_name, score_pixels, webp_dim, webp_raw_dim};
 
 fn cstr(bytes: &[u8]) -> &[u8] {
     bytes.split(|&b| b == 0).next().unwrap_or_default()

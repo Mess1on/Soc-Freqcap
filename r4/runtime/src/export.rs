@@ -17,7 +17,7 @@ pub fn prop(key:&str)->String {
     unsafe{CStr::from_ptr(b.as_ptr())}.to_string_lossy().into_owned()
 }
 #[cfg(not(target_os="android"))]
-pub fn prop(_key:&str)->String { String::new() }
+pub fn prop(key:&str)->String { super::props_fallback::getprop_fallback(key) }
 
 pub fn soc_name()->String {
     for k in ["ro.soc.model","ro.board.platform","ro.chipname","ro.product.model"] {
@@ -26,7 +26,7 @@ pub fn soc_name()->String {
     }
     "未知".into()
 }
-fn locked()->bool {
+pub(crate) fn locked()->bool {
     ["ro.product.brand","ro.product.manufacturer"].iter().any(|key|{
         let v=prop(key).to_ascii_lowercase(); ["honor","huawei","samsung"].iter().any(|s|v.starts_with(s))
     })

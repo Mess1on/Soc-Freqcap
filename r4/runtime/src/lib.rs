@@ -10,12 +10,22 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub mod config;
+// 旧版适配器用于主机时序对照；设备侧只使用 sf_sensors::Monitor。
+#[cfg(not(target_os="android"))]
+pub mod adapt;
 pub mod cores;
 pub mod load;
 pub mod export;
+#[cfg(not(target_os="android"))]
+pub mod props_fallback;
 pub mod policy;
 pub mod lifecycle;
 pub mod daemon;
+mod controls;
+mod scenes;
+mod threads;
+mod frame_control;
+mod limiter;
 mod service;
 mod overrides;
 #[cfg(test)]

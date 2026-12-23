@@ -3,7 +3,7 @@
 //! hint to obtain a new, complete input, never permission to write hardware.
 use crate::{config::{Config, Mode}, lifecycle::{self,Owner},mono_ms,policy::Frame,Paths,VERSION};
 use policy_core::GpuPlan;
-use sf_device::{CpuSnapshot, Engine, GpuAxis, GpuSnapshot, Pending, Policy};
+use sf_device::{CpuSnapshot, Engine, GpuAxis, GpuSnapshot, Pending, Policy, Status};
 use sf_events::Events;
 use std::{fmt::Write, io, time::Duration};
 
@@ -212,6 +212,15 @@ pub struct Daemon {
     e:Engine,
     events:Watch,
     fas:sf_fas::Observer,
+    controls:crate::controls::Controls,
+    threads:crate::threads::Threads,
+    limiter:crate::limiter::Limiter,
+    temporary:[Option<i64>;16],
+    min_state:&'static str,
+    trial:crate::frame_control::Controller,
+    game_cap:Option<(u32,i64,i64)>,
+    session:Option<String>,
+    topology:Vec<Policy>,
     stamp:Option<[u64;9]>,
     cfg:Config,
     started:i64,
@@ -230,11 +239,17 @@ impl Daemon {
     pub fn claim(paths:&Paths)->io::Result<Self>{
         let owner=Owner::acquire(paths)?;
         if paths.root == std::path::Path::new("/") {owner.register()?;}
+        crate::controls::Controls::recover(paths)?;
+        let mut threads=crate::threads::Threads::default();
+        threads.release(paths)?;
         let mut engine=Engine::new(&paths.root)?;
         let pending=engine.recover()?;
+        let topology=engine.topology()?;
+        let controls=crate::controls::Controls::discover(paths,&topology);
         let cfg=Config::load(paths)?;
         let started=mono_ms();
-        Ok(Self {owner,selector:Selector::default(),scene:Scene::Recovery,e:engine,
+        Ok(Self {owner,controls,threads,topology,limiter:Default::default(),temporary:[None;16],
+            min_state:"off",trial:Default::default(),game_cap:None,session:None,selector:Selector::default(),scene:Scene::Recovery,e:engine,
             events:Watch::new(paths.root==std::path::Path::new("/")),fas:sf_fas::Observer::default(),stamp:None,cfg,started,tick:0,
             retry_handoff:!pending.is_empty(),gpu:Report::default(),gpu_request:0,cpu:[Report::default();16],
             failures:0,last_daily:None,plans:[CpuPlan::default();16],
@@ -247,6 +262,7 @@ impl Daemon {
         if before[0]!=0 && self.stamp==Some(before) {self.failures=0;return true;}
         if let Ok(cfg)=Config::load(p) {
             if stamps()==before && before[0]!=0 && cfg.valid_strategy() {
+                self.controls.reset_conflicts();
                 self.cfg=cfg;self.stamp=Some(before);self.failures=0;self.last_daily=None;
                 self.plans=[CpuPlan::default();16];return true;
             }
@@ -255,14 +271,21 @@ impl Daemon {
     }
     fn before_submit(&mut self,p:&Paths)->io::Result<bool> {
         if self.permitted(p){return Ok(true);}
-        self.revoke()?;Ok(false)
+        self.revoke(p)?;Ok(false)
     }
-    fn revoke(&mut self)->io::Result<()> {
+    fn release_all(&mut self,p:&Paths)->io::Result<()> {
+        if !self.owner.alive(){return Err(io::ErrorKind::AlreadyExists.into());}
+        self.controls.release(p)?;
+        self.threads.yield_tasks(p)?;
+        self.release()?;
+        Ok(())
+    }
+    fn revoke(&mut self,p:&Paths)->io::Result<()> {
         self.action=ControlAction::Hold;
         self.plans.fill(CpuPlan::default());
         self.scene=Scene::Recovery;
         self.events.suspend();
-        if self.owner.should_stop(){self.release()?;}
+        if self.owner.should_stop(){self.release_all(p)?;}
         Ok(())
     }
     fn release(&mut self)->io::Result<Pending>{
@@ -271,6 +294,7 @@ impl Daemon {
         self.events.suspend();self.cpu=[Report::default();16];self.gpu=Report::default();self.gpu_request=0;
         self.plans=[CpuPlan::default();16];
         self.retry_handoff=true;
+        self.temporary=[None;16];self.game_cap=None;
         let left=self.e.handoff()?;
         self.retry_handoff=!left.is_empty() && !left.only_masked();Ok(left)
     }
@@ -316,12 +340,32 @@ impl Daemon {
         if !matches!(self.scene,Scene::Recovery|Scene::FocusGap) && !self.scene.applies() && next.applies(){
             self.e.defer_cpu(Duration::from_secs(3));
         }
+        let game=next==Scene::Game && loaded && input.confirmed && input.screen==Some(true)
+            && !input.boot && !input.camera && !input.frame.camera && input.package.as_deref()
+                .is_some_and(|s|self.cfg.is_game(s) && self.cfg.mode(s)!=Mode::Full);
+        let daily=next==Scene::Normal && !self.retry_handoff && loaded && !self.cfg.smart
+            && !input.camera && !input.frame.camera && input.confirmed && input.screen==Some(true);
+        let continuing=game && self.scene==Scene::Game && self.session==input.package && !self.retry_handoff;
+        if !continuing {self.trial=Default::default();}
+        if self.game_cap.is_some() && !continuing {self.release()?;}
+        if !daily {
+            self.controls.set_scene_core(0, false);
+            // Re-online CPUs and restore task groups before restoring affinity.
+            self.controls.release(p)?;
+            self.limiter=Default::default();
+        }
+        if (!game && !daily) || self.session!=input.package || self.scene!=next {self.threads.yield_tasks(p)?;}
+        self.session.clone_from(&input.package);
         if next!=Scene::Normal || self.scene!=Scene::Normal || !loaded || input.frame.camera {
             for plan in &mut self.plans { plan.clear_dwell(); }
         }
+        self.min_state="off";
         self.scene=next;
         self.e.set_screen_off(input.screen!=Some(true));
         self.action=ControlAction::decide(next,loaded,self.failures,self.retry_handoff);
+        // Only a confirmed continuation may hold the separate, opt-in FAS lease.
+        // The normal coordinator cannot Apply on a game frame.
+        if continuing && self.game_cap.is_some() {self.action=ControlAction::Hold;}
         match self.action {
             ControlAction::Hold => self.events.suspend(),
             ControlAction::Handoff => {
@@ -329,9 +373,9 @@ impl Daemon {
                 if self.retry_handoff && self.scene.applies(){self.scene=Scene::Recovery;}
             }
             ControlAction::Apply => {
-                if let Err(err)=self.evaluate(p,input){
+                if let Err(err)=self.evaluate(p,input,daily){
                     self.scene=Scene::Recovery;
-                    self.release()?;
+                    self.release_all(p)?;
                     return Err(err);
                 }
             }
@@ -341,19 +385,98 @@ impl Daemon {
             Scene::FocusGap => self.last_daily,
             _ => None,
         };
-        let game=if loaded && input.screen==Some(true) && self.scene==Scene::Game && input.confirmed && self.e.pending().is_empty() {
-            input.package.as_deref().filter(|s|self.cfg.is_game(s) && self.cfg.mode(s)!=Mode::Full)
-        }else{None};
-        let frame=self.fas.step_prepared(&p.root,&self.cfg.fas,game,input.now);
+        let game=if game && (self.e.pending().is_empty() || self.game_cap.is_some()) {
+            input.package.as_deref()
+        } else {None};
+        let mut frame=self.fas.step_prepared(&p.root,&self.cfg.fas,game,input.now);
         if let Some(summary)=frame.history {
             self.history.record(&self.owner,&p.runtime,input.now,summary.as_bytes())?;
         }
+        let active=game.filter(|_|self.cfg.opted("FAS_OBSERVE") && self.cfg.fields.get("FAS_OBSERVE")==Some("0")
+            && self.cfg.fields.get("FAS_ENABLED")==Some("1") && self.permitted(p));
+        // Acquire exclusivity before collecting the baseline. Excluded games,
+        // observation-only sessions and cooldowns do not claim affinity.
+        let active=active.filter(|_|frame.status.lines().any(|line|line=="fas_state=observe"));
+        let plan=if let Some(pkg)=active {
+            if self.trial.ready(pkg,input.now) {self.threads.yield_tasks(p)?;}
+            if self.threads.has_pending() { None } else {
+                self.trial.decide(p,&self.cfg,input,&frame.status,&self.e,&self.fas)
+            }
+        } else {self.trial=Default::default();None};
+        if self.game_cap.is_some() && (plan!=self.game_cap || !self.permitted(p)) {self.release()?;}
+        let exclusive=active.is_some_and(|pkg|self.trial.ready(pkg,input.now));
+        if let Some((id,base,target))=plan {
+            let expected=if self.game_cap.is_some(){target}else{base};
+            if self.e.cpu(id)?.max_khz==Some(expected) && self.permitted(p) && !self.retry_handoff {
+                if self.game_cap.is_none() {
+                    let got=self.e.apply_cpu(id,target)?;
+                    if got.status==Status::Applied && got.actual==Some(target) && self.e.owns_cpu_request(id) {
+                        self.game_cap=plan;
+                    } else {self.release()?;}
+                }
+                if self.game_cap.is_some() && self.e.cpu(id)?.max_khz==Some(target) && self.permitted(p) {
+                    let tier=self.topology.iter().find(|pol|pol.id==id).ok_or(io::ErrorKind::InvalidData)?.tier;
+                    let mut status=String::new();
+                    for line in frame.status.lines() {
+                        if let Some((key,_))=line.split_once('=') {
+                            if matches!(key,"fas_effective"|"fas_exclusive"|"fas_state"|"fas_policy"|"fas_actual"|"fas_target"|"fas_base"|"fas_reason") {continue;}
+                        }
+                        let _=writeln!(status,"{line}");
+                    }
+                    let _=writeln!(status,"fas_effective=1\nfas_exclusive=1\nfas_state=trial\nfas_reason=trial\nfas_policy=policy{id}\nfas_actual={target}\nfas_base={base}\nfas_target={target}\ncpu_cap0={tier},{target},{target},{target},fas,0,{base}");
+                    frame.status=status;
+                } else if self.game_cap.is_some(){self.release()?;}
+            } else if self.game_cap.is_some(){self.release()?;}
+        }
+        let thread_key=if game.is_some(){"THREAD_ALLOC_GAME"}else{"THREAD_ALLOC"};
+        if active.is_some() && self.game_cap.is_none() {
+            frame.status=if exclusive {
+                frame.status.replace("fas_state=observe\n","fas_state=baseline\n")
+                    .replace("fas_exclusive=0\n","fas_exclusive=1\n")
+            } else {frame.status.replace("fas_state=observe\n","fas_state=cooldown\n")};
+        }
+        if (game.is_some() || (daily && self.scene==Scene::Normal)) && !exclusive && !self.retry_handoff
+            && self.controls.offline()==0 && self.cfg.enabled(thread_key) && self.permitted(p) {
+            self.threads.step(p,&self.cfg,input,game.is_some(),&self.topology)?;
+        }else if !exclusive {self.threads.yield_tasks(p)?;}
         let text=self.status(p,input,&frame.status)?;
         self.owner.publish(&text)?;Ok(text)
     }
-    fn evaluate(&mut self,p:&Paths,input:&Input)->io::Result<()> {
+    fn evaluate(&mut self,p:&Paths,input:&Input,daily:bool)->io::Result<()> {
         let now=input.now;
-        let policies=self.e.topology()?;
+        let scene_limit=self.cfg.scene_limits(input);
+        let scene_core=scene_limit.map_or(0,|r|r.core);
+        let controls_run=daily || (self.cfg.smart && scene_core != 0);
+        self.controls.set_scene_core(scene_core, !daily && self.cfg.smart);
+        if controls_run {
+            if !self.before_submit(p)? { return Ok(()); }
+            let cfg=&self.cfg;
+            let owner=&self.owner;
+            let stamp=self.stamp;
+            let permit=||Self::authorized(owner,cfg,stamp,p);
+            // Return an old affinity before changing the task's allowed mask.
+            if cfg.enabled("BIG_OFFLINE") || self.controls.cpuset_change(p,cfg,&self.topology) {
+                self.threads.yield_tasks(p)?;
+            }
+            if self.threads.has_pending() {
+                // 系统正在切换任务组，先恢复原有核心和分组，不发起新的放置事务。
+                self.controls.release(p)?;
+            } else {
+                self.controls.step(p,cfg,&self.topology,permit)?;
+            }
+        }
+        let mut policies=self.e.topology()?;
+        // A fully offline policy may vanish. Do not reclassify the remaining
+        // cluster as the new prime domain or write a cap against a missing node.
+        if self.controls.offline()!=0 {
+            for pol in &mut policies {
+                if let Some(old)=self.topology.iter().find(|x|x.id==pol.id && x.hw_max==pol.hw_max){pol.tier=old.tier;}
+            }
+        }
+        let limiter_enabled=daily && self.cfg.enabled("LIMITER") && self.cfg.fields.on("LIMITER_APPS",true);
+        if limiter_enabled {
+            self.limiter.sample(p,&self.cfg,input,&policies);
+        }else{self.limiter=Default::default();}
         let mut goals=[0u32;16];
         // Topology changes cannot transfer a dwell to an absent policy.
         let mut seen = 0u16;
@@ -362,11 +485,39 @@ impl Daemon {
         self.events.stats.checks+=1;
         for policy in policies {
             let i=policy.id as usize;
-            // Only per-app AI needs a floor for planning. apply_cpu() checks
-            // the live floor independently before every actual down-write.
-            let min=if input.frame.ai[..2]!=[0,0] {self.e.cpu_min(policy.id).unwrap_or(0)} else {0};
-            let target=input.frame.cpu(&self.cfg,&policy,min);
+            if self.controls.offline() & policy.members!=0 {continue;}
+            let min_requested=if !daily {scene_core==3} else {match scene_core {3=>true,1|2=>false,_=>self.cfg.enabled("BIG_MIN") && !self.cfg.enabled("BIG_OFFLINE")}};
+            let requested=min_requested && self.controls.min
+                && policy.members & self.controls.peak_mask()!=0 && policy.tier==0;
+            // The limiter needs Min, Cur and Max from the same policy snapshot.
+            // AI and BIG_MIN alone only need Min. The writer rechecks the floor.
+            let live=if limiter_enabled && !requested {Some(self.e.cpu(policy.id)?)}else{None};
+            let min=match live {
+                Some(cpu)=>cpu.min_khz,
+                None if requested || input.frame.ai[..2]!=[0,0]=>self.e.cpu_min(policy.id),
+                None=>None,
+            }.unwrap_or(0);
+            let base=input.frame.cpu(&self.cfg,&policy,min);
+            let park=requested && min>0 && min==policy.hw_min;
+            if requested && !park {self.min_state="floor";}
+            let trial=if park {Some(policy.hw_min)}else{
+                live.and_then(|cpu|self.limiter.target(&policy,base,min,cpu.cur_khz.unwrap_or(0),cpu.max_khz.unwrap_or(0)))
+            };
+            let target=trial.unwrap_or(base);
+            // 场景上限只下压当前有效目标，不覆盖应用倍率、热控、FAS 或硬件下限。
+            let target=if target>0 {scene_limit.map_or(target,|r|r.ceiling(policy.tier as usize,policy.hw_max,target)).max(policy.hw_min)} else {target};
             seen |= 1 << i;
+            // Keep the trial identity separately: the last receipt is cleared
+            // when an offline policy disappears, even if its lease is still live.
+            if let Some(old)=self.temporary[i].filter(|&old|trial!=Some(old)) {
+                if !self.before_submit(p)? {return Ok(());}
+                if !self.e.withdraw_cpu(policy.id,old,base)? {
+                    self.cpu[i]=Report::idle(old,"pending");
+                    self.plans[i]=CpuPlan::default();continue;
+                }
+                self.temporary[i]=None;
+                self.plans[i]=CpuPlan::default();
+            }
             if target<=0 {
                 self.plans[i]=CpuPlan::default();
                 self.cpu[i]=Report::idle(target,"floor");
@@ -375,16 +526,23 @@ impl Daemon {
             for (id,goal) in goals.iter_mut().enumerate() {
                 if policy.members & (1<<id)!=0 { *goal=target as u32; }
             }
-            let proposal=self.plans[i].propose(&self.cfg,&policy,target,now,eligible,
+            // A local trial owns its whole step. When merely monitoring,
+            // keep ordinary half steps but never arm a second (random) drop.
+            let extra_ok=eligible && !limiter_enabled && !requested && self.temporary[i].is_none();
+            if !extra_ok {self.plans[i].clear_dwell();}
+            let proposal=self.plans[i].propose(&self.cfg,&policy,target,now,eligible && trial.is_none(),
                                                 || self.e.holding_cpu(policy.id,target));
             self.cpu[i]=match proposal {
                 Proposal::Waiting => Report::idle(target,"matched"),
                 Proposal::Backoff => Report::idle(target,"pending"),
                 Proposal::Patrol { half_step, extra } => {
                     if !self.before_submit(p)? { return Ok(()); }
-                    let r=self.e.patrol_cpu(policy.id,target,half_step,extra)?;
+                    let r=if park {self.e.park_peak(policy.id)?}
+                        else {self.e.patrol_cpu(policy.id,target,half_step,extra)?};
+                    if trial.is_some() && r.submitted {self.temporary[i]=trial;}
+                    if park {self.min_state=if r.actual==Some(target){"active"}else{Report::gpu(target,r).result};}
                     self.events.stats.cpu+=u64::from(r.submitted);
-                    self.plans[i].record(&self.cfg,&policy,now,eligible,r,
+                    self.plans[i].record(&self.cfg,&policy,now,extra_ok,r,
                                          || self.e.owns_cpu_request(policy.id));
                     Report::cpu(target,r)
                 }
@@ -400,7 +558,7 @@ impl Daemon {
         self.gpu=Report::default();self.gpu_request=0;
         let mut revoked=false;
         let result=self.e.plan_gpu(|g| {
-            match input.frame.gpu(&self.cfg,g) {
+            match input.frame.gpu(&self.cfg,g,scene_limit.map_or(0,|r|i32::from(r.pct[4]))) {
                 GpuPlan::Invalid=>self.gpu.result="invalid",
                 GpuPlan::Reject{requested}=>{self.gpu_request=requested;self.gpu.result="rejected";}
                 GpuPlan::Cap{requested,target}=>{
@@ -411,7 +569,7 @@ impl Daemon {
             }
             None
         })?;
-        if revoked {return self.revoke();}
+        if revoked {return self.revoke(p);}
         if let Some(r)=result {
             self.gpu=Report::gpu(self.gpu.goal,r);
             self.events.stats.gpu+=u64::from(r.submitted);
@@ -488,7 +646,7 @@ impl Daemon {
         let mut out=String::with_capacity(3072);
         let pending=self.e.pending();
         let holding=self.scene==Scene::FocusGap;
-        let restoring=self.retry_handoff || (!holding && !self.scene.applies() && !pending.is_empty());
+        let restoring=self.retry_handoff || (!holding && !self.scene.applies() && self.game_cap.is_none() && !pending.is_empty());
         let pkg=input.package.as_deref().filter(|v|input.screen==Some(true) && crate::config::valid_package(v)).unwrap_or("-");
         let game=self.scene==Scene::Game;
         let listed=self.cfg.is_game(pkg);
@@ -499,7 +657,8 @@ impl Daemon {
         let src=if input.source.len()<32 && input.source.bytes().all(|b|b.is_ascii_alphabetic() || b==b'_') {&input.source}else{"sys"};
         let category=input.frame.category.and_then(|i|crate::config::GROUPS.get(i)).copied().unwrap_or("-");
         let active=self.scene.applies() && !restoring && self.failures==0;
-        let _=writeln!(out,"cap_only=1\ncpu_downonly=1\nstrat={}\nfg={pkg}\nfgsrc={src}\ncat={category}\ngame_cap=0\nhandoff_pending={}\nwalt_cap_pending={}\ncpu_control={}\ncap_pending={}\nboot_full={}\ninterval={}",u8::from(self.cfg.smart),u8::from(restoring),u8::from(pending.walt),if restoring || holding {"pending"}else{"downonly"},pending.settling,self.cfg.boot,self.cfg.interval);
+        let game_cap=u8::from(self.game_cap.is_some());
+        let _=writeln!(out,"cap_only=1\ncpu_downonly=1\nstrat={}\nfg={pkg}\nfgsrc={src}\ncat={category}\ngame_cap={game_cap}\nhandoff_pending={}\nwalt_cap_pending={}\ncpu_control={}\ncap_pending={}\nboot_full={}\ninterval={}",u8::from(self.cfg.smart),u8::from(restoring),u8::from(pending.walt),if restoring || holding {"pending"}else{"downonly"},pending.settling,self.cfg.boot,self.cfg.interval);
         metrics(&mut out,&input.sample);
         let fgtype=if listed {0} else {match category {
             "video"=>2,"social"=>4,"reading"|"news"=>5,"audio"=>1,_=>-1,
@@ -516,11 +675,21 @@ impl Daemon {
         let fsm=if self.cfg.smart && (input.sample.measured_ms.is_some() || input.sample.fsm==5) {input.sample.fsm} else {-1};
         let _=writeln!(out,"fgtype={fgtype}\nsrc={cpu_src}\ngsrc={gpu_src}\ncatcpu={}\ncatgpu={}\nsmart={fsm}\nfsm={fsm}\nkin_protocol=3\nprofile={}\nconfig_failures={}",
             cat.0[0],cat.1,if self.cfg.profile_id.is_empty(){"-"}else{&self.cfg.profile_id},self.failures);
-        let _=writeln!(out,"ver={VERSION}\nstate={}\nreason={}\npid={}\ntick={}\nscreen={}\nmin_control=system\ncap_events={}\ncap_event_count={}\ncap_event_lost={}\ncap_event_errno={}\ncap_event_wakes={}\ncap_cpu_writes={}\ncap_gpu_writes={}\ncap_event_checks={}\nwalt_cap_active=0\ncminw=0\nkt_active=0\nkt_writes=0\n",self.scene.state(),self.scene.reason(),std::process::id(),self.tick,match input.screen {Some(true)=>"on",Some(false)=>"off",None=>"unknown"},self.events.backend(),self.events.stats.count+self.events.stream_seen(),self.events.stats.lost+self.events.stream_lost(),self.events.stats.errno,self.events.stats.wakes,self.events.stats.cpu,self.events.stats.gpu,self.events.stats.checks);
+        let _=writeln!(out,"ver={VERSION}\nstate={}\nreason={}\npid={}\ntick={}\nscreen={}\nmin_control=system\ncap_events={}\ncap_event_count={}\ncap_event_lost={}\ncap_event_errno={}\ncap_event_wakes={}\ncap_cpu_writes={}\ncap_gpu_writes={}\ncap_event_checks={}\nwalt_cap_active=0\ncminw=0\n",self.scene.state(),self.scene.reason(),std::process::id(),self.tick,match input.screen {Some(true)=>"on",Some(false)=>"off",None=>"unknown"},self.events.backend(),self.events.stats.count+self.events.stream_seen(),self.events.stats.lost+self.events.stream_lost(),self.events.stats.errno,self.events.stats.wakes,self.events.stats.cpu,self.events.stats.gpu,self.events.stats.checks);
+        let (scene_cat,scene_stage,scene_core)=match self.cfg.scene_limits(input) {
+            Some(r) if self.cfg.smart => ("-",r.label(true),i32::from(r.core)),
+            Some(r) => (r.label(false),"-",i32::from(r.core)),
+            None => ("-","-",-1),
+        };
+        let _=writeln!(out,"r4_scene=1\nscene_category={scene_cat}\nscene_stage={scene_stage}\nscene_core={scene_core}");
+        self.controls.status(&mut out,self.min_state);
+        self.limiter.status(&mut out);
+        self.threads.status(&mut out);
         let (policies,states)=self.e.patrol_snapshot()?;
         let mut rows=Vec::with_capacity(policies.len());
         for (p,state) in policies.iter().zip(states) {
             let id=p.id as usize;
+            let active=active && self.controls.offline() & p.members==0;
             let goal=if active{self.cpu[id].goal}else{0};
             let max=state.max_khz.unwrap_or(0);
             let result=match (active,self.cpu[id].result) {
@@ -548,7 +717,7 @@ impl Daemon {
         let journal_ok=!restoring && !pending.walt && !pending.msm && !pending.mtk && !pending.fault
             && pending.masked==0 && pending.settling==0;
         let gpu_clamp=result=="lower" || (measured>0 && measured<goal);
-        let blocked=!journal_ok || gpu_clamp || gpu.is_none() || matches!(result,"pending"|"unconfirmed"|"invalid");
+        let blocked=self.controls.has_effects() || self.temporary.iter().any(Option::is_some) || !journal_ok || gpu_clamp || gpu.is_none() || matches!(result,"pending"|"unconfirmed"|"invalid");
         self.kin_status(&mut out,paths,input,KinReadback{
             policies:&policies,rows:&rows,gpu:gpu.as_ref(),blocked,
         });
@@ -566,13 +735,13 @@ impl Daemon {
         if out.len()>8191 { out.truncate(legacy_len); }
         Ok(out)
     }
-    pub fn idle_once(&mut self,_p:&Paths,delay:i32)->io::Result<()>{
-        if self.owner.should_stop(){let _=self.release()?;return Ok(());}
+    pub fn idle_once(&mut self,p:&Paths,delay:i32)->io::Result<()>{
+        if self.owner.should_stop(){self.release_all(p)?;return Ok(());}
         let now=mono_ms();self.owner.heartbeat(now)?;
         let _=self.events.wait(delay.clamp(0,1600))?;
         // Pause/disable/signal require release; a lost lock must never restore.
         if !self.owner.alive(){return Err(io::ErrorKind::AlreadyExists.into());}
-        if self.owner.should_stop(){let _=self.release()?;}
+        if self.owner.should_stop(){self.release_all(p)?;}
         Ok(())
     }
     pub fn uptime_ms(&self)->i64 {mono_ms().saturating_sub(self.started)}

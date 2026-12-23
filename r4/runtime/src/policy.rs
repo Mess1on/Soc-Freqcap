@@ -52,7 +52,8 @@ impl Frame {
         }
         cpu_goal(p.opps.as_bytes(),CpuInput{hw:p.hw_max,dynamic:raw,raw:0,cat_cap:i64::from(cat),cat_raw:scale(cat),pct:c.cpu[t],tier:t as i32,app_big:app[1],app_little:app[2],app_pct:app[0],screen_off:self.screen_off,strategy:i32::from(c.smart),ai_fixed:c.fixed[t]})
     }
-    pub fn gpu(&self,c:&Config,g:&GpuSnapshot)->GpuPlan {
+    /// `scene_pct` 仅能进一步下压，0 表示跟随常规目标。
+    pub fn gpu(&self,c:&Config,g:&GpuSnapshot,scene_pct:i32)->GpuPlan {
         let f=&c.fields;
         let app=match self.mode {Mode::Target{gpu,..} if !self.screen_off=>gpu,_=>0};
         let cat=self.category.and_then(|id|c.cat.get(id)).map_or(0,|v|v.1);
@@ -68,6 +69,10 @@ impl Frame {
         if !self.screen_off && self.ai[2]>0 {
             if let Some(opp)=g.snap(g.hw_max*i64::from(self.ai[2])/100).filter(|&o|o>g.min_hz.unwrap_or(g.hw_min).max(g.hw_min)) {hz=hz.min(opp);}
         }
-        gpu_plan(&g.frequencies,g.hw_max,g.hw_min,c.gpu,requested,hz)
+        let (scene_hz,requested)=if !self.screen_off && (1..=100).contains(&scene_pct) {
+            let max=g.hw_max*i64::from(scene_pct)/100;
+            (gpu_frequency(&g.frequencies,g.hw_max,g.hw_min,scene_pct).min(hz),requested.min(max))
+        } else {(hz,requested)};
+        gpu_plan(&g.frequencies,g.hw_max,g.hw_min,c.gpu,requested,scene_hz)
     }
 }

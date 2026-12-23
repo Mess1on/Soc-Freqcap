@@ -313,6 +313,28 @@ impl Journal {
         if row.cpu {
             self.set(root, path, Some(Row { preparing: true, ..row.clone() }))?;
         }
+        self.commit(root, current, row, old, check)
+    }
+
+    pub fn withdraw_cpu(
+        &mut self, root: &Root, current: Node, old: Row, goal: i64,
+        check: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<bool> {
+        if !old.cpu || old.until != 0 || old.observe(current) != Observation::Owned
+            || self.get(&old.path) != Some(&old) || goal <= current.raw || goal >= old.before {
+            return Err(invalid());
+        }
+        let mut row = old.clone();
+        row.previous = current.raw;
+        row.wanted = goal;
+        row.until = now_ms().saturating_add(WINDOW);
+        self.commit(root, current, row, None, check)
+    }
+
+    fn commit(&mut self, root: &Root, current: Node, row: Row, previous: Option<Row>,
+              check: impl FnOnce() -> io::Result<()>) -> io::Result<bool> {
+        let path = row.path.as_str();
+        let wanted = row.wanted;
         let next = self.replace(path, Some(row.clone()))?;
         let bytes = next.iter().map(Row::line).collect::<String>();
         if let Err(e) = stage(self.checked(root)?, &bytes) {
@@ -327,8 +349,8 @@ impl Journal {
             check()
         });
         if result.is_err() {
-            if row.cpu {
-                if let Err(e) = self.set(root, path, old) {
+            if row.cpu && wanted < current.raw {
+                if let Err(e) = self.set(root, path, previous) {
                     self.fault = true;
                     return Err(e);
                 }

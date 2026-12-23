@@ -51,7 +51,8 @@ impl Fields {
             let line=l.trim_start_matches(|c:char|c.is_ascii_whitespace());
             if line.is_empty() || line.starts_with('#'){continue;}
             let Some((key,val))=line.split_once('=') else {continue;};
-            let auth=key.starts_with("KIN_PROFILE_") || matches!(key,"STRATEGY"|"FAS_ENABLED"|"FAS_OBSERVE"|"THREAD_ALLOC"|"THREAD_ALLOC_GAME");
+            let auth=key.starts_with("KIN_PROFILE_") || key.starts_with("R4_OPT_") || key.starts_with("KT_") ||
+                key.starts_with("THREAD_") || key.starts_with("FAS_") || matches!(key,"STRATEGY"|"KERNEL_TUNE"|"LIMITER"|"LIMITER_APPS"|"BIG_MIN"|"BIG_OFFLINE"|"GPU_BOOST_OFF");
             if key.trim_end()=="FAS_OBSERVE" && key!="FAS_OBSERVE" {fields.insert("FAS_OBSERVE".into(),None);continue;}
             let duplicate=fields.contains_key(key);
             if !auth && (val.is_empty() || duplicate) {continue;}
@@ -129,6 +130,7 @@ pub struct Config {
     pub modes:BTreeMap<String,Mode>,
     pub cat:[([i32;4],i32);6],
     pub members:BTreeMap<String,usize>,
+    pub(crate) scenes:crate::scenes::Rules,
     pub stamp:u64,
 }
 pub(crate) fn kin_stamp(id: [u64; 9], balanced: bool) -> String {
@@ -167,13 +169,20 @@ impl Config {
         let quiet_end=f.number("QUIET_NIGHT_END",0,23,7);
         let app_profile=f.on("APP_PROFILE",true);
         let (profile_id,profile)=profile(f,app_profile).unwrap_or_default();
+        let scenes=crate::scenes::Rules::parse(f);
         Self {fas:sf_fas::Prepared::default(),fields,strength,smart,cpu,fixed,gpu,fixed_gpu,interval,grace,boot,
               cpumax_half_step,cpumax_random_drop_pct,cpumax_random_wait_min_s,cpumax_random_wait_max_s,
               soff_interval,idle_interval,idle_current_ma,idle_hold,quiet_night,quiet_night_s,quiet_start,quiet_end,app_profile,
-              games:Box::default(),modes:BTreeMap::new(),profile,profile_id,
+              games:Box::default(),modes:BTreeMap::new(),profile,profile_id,scenes,
               cat:[44,55,50,0,100,100].map(|n|([n;4],0)),members:BTreeMap::new(),stamp:0}
     }
     pub fn raw(&self)->&str { self.fas.raw() }
+    // These settings existed (often enabled by default) before R4 could
+    // execute them. Only a new, explicit control transaction grants access.
+    pub(crate) fn opted(&self,key:&str)->bool {
+        self.fields.get("STRATEGY")==Some("cap") && self.fields.get(&format!("R4_OPT_{key}"))==Some("1")
+    }
+    pub(crate) fn enabled(&self,key:&str)->bool {self.opted(key) && self.fields.get(key)==Some("1")}
     pub(crate) fn valid_strategy(&self)->bool {
         !self.fields.contains("STRATEGY") || matches!(self.fields.get("STRATEGY"),Some("cap"|"smart"))
     }

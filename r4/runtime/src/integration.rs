@@ -47,8 +47,11 @@ impl Mirror {
         assert!(!self.0.runtime.join("soc-walt.saved").exists());
     }
     fn tick(&self,d:&mut Daemon,name:&str,delta:i64)->io::Result<String>{
+        self.tick_at(d,name,mono_ms()+delta)
+    }
+    fn tick_at(&self,d:&mut Daemon,name:&str,now:i64)->io::Result<String>{
         let ok=d.prepare(&self.0).is_some();
-        let input=Input{now:mono_ms()+delta,screen:Some(true),package:Some(name.into()),confirmed:true,source:"window".into(),..Input::default()};
+        let input=Input{now,screen:Some(true),package:Some(name.into()),confirmed:true,source:"window".into(),..Input::default()};
         d.sampled(&self.0,&input,ok)
     }
 }
@@ -321,17 +324,18 @@ fn scene_fullscreen_is_daily_but_overlay_cannot_authorize_kin() -> io::Result<()
 fn focus_gap_neither_restores_nor_writes_and_is_bounded() -> io::Result<()> {
     let m = Mirror::new()?;
     let mut d = Daemon::claim(&m.0)?;
-    m.tick(&mut d, "dev.daily", 0)?;
+    // Tie the scripted gaps to the sample time, not to how long the fixture I/O took.
     let at = mono_ms();
+    m.tick_at(&mut d, "dev.daily", at)?;
     for dt in [1, 440, 880] {
         let text = d.sampled(&m.0, &Input { now: at + dt, ..Input::default() }, true)?;
         contains_all(&text, &["state=unknown", "screen=unknown", "reason=focus_wait", "cpu_control=pending", "kin_fresh=0", "cap_cpu_writes=2", "cap_gpu_writes=1"]);
         no_kin_write(&text);
         m.check("1900800", "2112000", "600000000");
     }
-    let resumed = m.tick(&mut d, "dev.chat", 1050)?;
+    let resumed = m.tick_at(&mut d, "dev.chat", at + 1050)?;
     contains_all(&resumed, &["state=normal", "cpu_result_6=matched", "cap_cpu_writes=2", "cap_gpu_writes=1"]);
-    let at = mono_ms()+1050;
+    let at = at+1050;
     let miss = |dt| Input { now: at + dt, screen: Some(true), ..Input::default() };
     contains_all(&d.sampled(&m.0, &miss(300), true)?, &["reason=focus_wait"]);
     m.put(&format!("{C}/policy6/scaling_max_freq"), "1632000")?;
@@ -348,16 +352,17 @@ fn focus_gap_neither_restores_nor_writes_and_is_bounded() -> io::Result<()> {
 fn gpu_transition_respects_system_floor_then_recaps_without_touching_min() -> io::Result<()> {
     let m = Mirror::new()?;
     let mut d = Daemon::claim(&m.0)?;
-    m.tick(&mut d, "dev.daily", 0)?;
+    let at = mono_ms();
+    m.tick_at(&mut d, "dev.daily", at)?;
     let min = G.replace("max_gpuclk", "min_gpuclk");
     // The platform can replace a limit and raise Min while launching a window.
     m.put(G, "900000000")?;
     m.put(&min, "700000000")?;
-    let miss = Input { now:mono_ms()+200, ..Input::default() };
+    let miss = Input { now:at+200, ..Input::default() };
     let gap = d.sampled(&m.0, &miss, true)?;
     contains_all(&gap, &["reason=focus_wait", "cap_gpu_writes=1"]);
     no_kin_write(&gap);
-    let held = m.tick(&mut d, MONITOR, 400)?;
+    let held = m.tick_at(&mut d, MONITOR, at+400)?;
     contains_all(&held, &["gpu_result=floor", "gpu_goal=600000000", "cap_gpu_writes=1"]);
     no_kin_write(&held);
     assert_eq!(fs::read_to_string(m.0.root.join(&min))?, "700000000");
@@ -365,11 +370,11 @@ fn gpu_transition_respects_system_floor_then_recaps_without_touching_min() -> io
     m.put(&min, "300000000")?;
     // The device writer has a real monotonic anti-chatter guard after a write.
     std::thread::sleep(std::time::Duration::from_millis(210));
-    let restored = m.tick(&mut d, MONITOR, 700)?;
+    let restored = m.tick_at(&mut d, MONITOR, at+700)?;
     contains_all(&restored, &["gpu_result=matched", "cap_gpu_writes=2"]);
     m.check("1900800", "2112000", "600000000");
     m.put(G, "300000000")?;
-    contains_all(&m.tick(&mut d, MONITOR, 1000)?, &["gpu_result=lower", "cap_gpu_writes=2"]);
+    contains_all(&m.tick_at(&mut d, MONITOR, at+1000)?, &["gpu_result=lower", "cap_gpu_writes=2"]);
     assert!(d.finish()?.is_empty());
     m.check("3628800", "4608000", "300000000");
     Ok(())
@@ -380,8 +385,9 @@ fn real_handoff_preempts_transient_hold() -> io::Result<()> {
     for (name, reason) in [("dev.game", "game"), ("dev.full", "app_full"), ("dev.camera", "camera"), ("dev.dark", "screen")] {
         let m = Mirror::new()?;
         let mut d = Daemon::claim(&m.0)?;
-        m.tick(&mut d, "dev.daily", 0)?;
-        let miss = Input { now:mono_ms()+200, ..Input::default() };
+        let at=mono_ms();
+        m.tick_at(&mut d, "dev.daily", at)?;
+        let miss = Input { now:at+200, ..Input::default() };
         contains_all(&d.sampled(&m.0, &miss, true)?, &["reason=focus_wait"]);
         let input = Input { now:mono_ms()+400, screen:Some(reason!="screen"), package:(reason!="screen").then(||name.to_owned()),
             confirmed:true, camera:reason=="camera", source:"window".into(), ..Input::default() };
@@ -470,6 +476,85 @@ fn incomplete_scene_transaction_never_loads() -> io::Result<()> {
 }
 
 #[test]
+fn optional_controls_require_consent_and_release_on_game_or_crash() -> io::Result<()> {
+    let m=Mirror::new()?;
+    let boost="sys/class/kgsl/kgsl-3d0/dcvs_boost";
+    let up=format!("{C}/policy0/walt/up_rate_limit_us");
+    let cpu=|i|format!("sys/devices/system/cpu/cpu{i}/online");
+    m.put("sys/devices/system/cpu/present","0-7")?;
+    m.put("sys/devices/system/cpu/online","0-7")?;
+    m.put(boost,"1")?;m.put(&up,"200")?;
+    for i in [0,6,7]{m.put(&cpu(i),"1")?;}
+    let legacy=format!("{CONF}KERNEL_TUNE=2\nGPU_BOOST_OFF=1\nBIG_OFFLINE=1\n");
+    let opt=format!("{legacy}R4_OPT_KERNEL_TUNE=1\nR4_OPT_GPU_BOOST_OFF=1\nR4_OPT_BIG_OFFLINE=1\n");
+    fs::write(m.0.config(),&legacy)?;
+    let state=||[boost.to_owned(),up.clone(),cpu(0),cpu(6),cpu(7)].map(|f|fs::read_to_string(m.0.root.join(f)).unwrap().trim().to_string());
+    let mut d=Daemon::claim(&m.0)?;
+    let s=m.tick(&mut d,"dev.daily",10)?;
+    contains_all(&s,&["r4_boost=1","r4_kernel=1","r4_offline=1"]);
+    assert_eq!(state(),["1","200","1","1","1"]);
+    fs::write(m.0.config(),&opt)?;
+    let s=m.tick(&mut d,"dev.daily",40)?;
+    contains_all(&s,&["gbo=active","kt_active=1","r4_offline_state=offline"]);
+    assert_eq!(state(),["0","750","1","0","0"]);
+    assert!(m.0.runtime.join("controls.saved").exists());
+    drop(d);
+    let mut d=Daemon::claim(&m.0)?;
+    assert_eq!(state(),["1","200","1","1","1"]);
+    m.tick(&mut d,"dev.daily",100)?;
+    m.put(&up,"320")?;
+    m.tick(&mut d,"dev.game",400)?;
+    assert_eq!(state(),["1","320","1","1","1"]);
+    assert!(!m.0.runtime.join("controls.saved").exists());
+    d.finish()?; Ok(())
+}
+
+#[test]
+fn custom_tuning_and_foreign_offline_are_independent() -> io::Result<()> {
+    let m=Mirror::new()?;
+    m.put("sys/devices/system/cpu/present","0-7")?;
+    m.put("sys/devices/system/cpu/online","0-6")?;
+    for (cpu,v) in [(6,"1"),(7,"0")] {m.put(&format!("sys/devices/system/cpu/cpu{cpu}/online"),v)?;}
+    let dir=format!("{C}/policy0/walt");
+    let knobs=["up_rate_limit_us","down_rate_limit_us","hispeed_load"];
+    for (k,v) in knobs.iter().zip(["0","0","90"]) {m.put(&format!("{dir}/{k}"),v)?;}
+    let values=||knobs.map(|k|fs::read_to_string(m.0.root.join(format!("{dir}/{k}"))).unwrap().trim().to_owned());
+    let cfg=format!("{CONF}KERNEL_TUNE=3\nR4_OPT_KERNEL_TUNE=1\nKT_UP1=630\nKT_DN1=1200\nKT_HISPEED=85\nBIG_OFFLINE=1\nR4_OPT_BIG_OFFLINE=1\n");
+    fs::write(m.0.config(),cfg)?;
+    let mut d=Daemon::claim(&m.0)?;
+    let s=m.tick(&mut d,"dev.daily",30)?;
+    contains_all(&s,&["kt_active=1","r4_offline_state=blocked"]);
+    assert_eq!(values(),["630","1200","85"]);
+    m.put(&format!("{dir}/hispeed_load"),"87")?;
+    m.tick(&mut d,"dev.full",510)?;
+    assert_eq!(values(),["0","0","87"]);
+    for (id,v) in [(6,"1"),(7,"0")] {
+        assert_eq!(fs::read_to_string(m.0.root.join(format!("sys/devices/system/cpu/cpu{id}/online")))?.trim(),v);
+    }
+    assert!(d.finish()?.is_empty());Ok(())
+}
+
+#[test]
+fn prime_min_caps_only_max_and_respects_a_higher_floor() -> io::Result<()> {
+    let m=Mirror::new()?;
+    m.put("sys/devices/system/cpu/present","0-7")?;
+    fs::write(m.0.config(),format!("{CONF}BIG_MIN=1\nR4_OPT_BIG_MIN=1\n"))?;
+    let mut d=Daemon::claim(&m.0)?;
+    let s=m.tick(&mut d,"dev.daily",10)?;
+    contains_all(&s,&["r4_min_state=floor","cpu_max_khz_6=2112000","cpu_min_khz_6=883200"]);
+    m.put(&format!("{C}/policy6/scaling_min_freq"),"768000")?;
+    let s=m.tick(&mut d,"dev.daily",300)?;
+    contains_all(&s,&["r4_min_state=active","cpu_max_khz_6=768000","cpu_min_khz_6=768000"]);
+    fs::write(m.0.config(),CONF)?;
+    let s=m.tick(&mut d,"dev.daily",700)?;
+    contains_all(&s,&["cpu_max_khz_6=2112000","cpu_min_khz_6=768000"]);
+    assert!(d.device().owns_cpu_request(6));
+    d.finish()?;
+    assert_eq!(fs::read_to_string(m.0.root.join(format!("{C}/policy6/scaling_max_freq")))?.trim(),"4608000");
+    Ok(())
+}
+
+#[test]
 fn smart_thermal_edge_and_fas_reload_are_visible_next_patrol() -> io::Result<()> {
     let m = Mirror::kin()?;
     let mut d = Daemon::claim(&m.0)?;
@@ -488,6 +573,94 @@ fn smart_thermal_edge_and_fas_reload_are_visible_next_patrol() -> io::Result<()>
     fs::write(m.0.config(), format!("{smart}FAS_ENABLED=1\n"))?;
     contains_all(&m.observe(&mut d, &mut s)?, &["fas_state=off"]);
     assert!(d.finish()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn limiter_without_ai_uses_live_floor_and_withdraws_to_base() -> io::Result<()> {
+    let m=Mirror::new()?;
+    let base=CONF.replace("CPU_PCT_LITTLE=55","CPU_PCT_LITTLE=56");
+    fs::write(m.0.config(),format!("{base}LIMITER=1\nR4_OPT_LIMITER=1\n"))?;
+    m.put(&format!("{C}/policy0/cpuinfo_cur_freq"),"1996800")?;
+    m.put("proc/pressure/cpu","some avg10=0.00 total=1000\n")?;
+    let mut d=Daemon::claim(&m.0)?;
+    let mut input=Input{now:mono_ms(),screen:Some(true),package:Some("dev.daily".into()),
+        confirmed:true,source:"window".into(),..Input::default()};
+    input.sample.stat_power="on";
+    input.sample.psi_pct=0;
+    for i in 1..=5 {
+        m.put("proc/stat",&format!("cpu0 {} 0 0 {}\n",10*i,90*i))?;
+        assert!(d.prepare(&m.0).is_some());
+        d.sampled(&m.0,&input,true)?;
+        m.check(if i<5 {"1996800"}else{"1900800"},"2112000","600000000");
+        input.now+=1000;
+    }
+    fs::write(m.0.config(),base)?;
+    assert!(d.prepare(&m.0).is_some());
+    d.sampled(&m.0,&input,true)?;
+    m.check("1996800","2112000","600000000");
+    assert!(d.finish()?.is_empty());
+    m.check("3628800","4608000","900000000");
+    Ok(())
+}
+
+#[test]
+fn limiter_rejects_next_opp_at_live_floor_without_ai() -> io::Result<()> {
+    let m=Mirror::new()?;
+    let base=CONF.replace("CPU_PCT_LITTLE=55","CPU_PCT_LITTLE=56");
+    fs::write(m.0.config(),format!("{base}LIMITER=1\nR4_OPT_LIMITER=1\n"))?;
+    // 硬件下限 384000，但在用下限正好为下一档；即使负载平稳也不得试压。
+    let dir=format!("{C}/policy0");
+    m.put(&format!("{dir}/scaling_min_freq"),"1900800")?;
+    m.put(&format!("{dir}/cpuinfo_cur_freq"),"1996800")?;
+    m.put("proc/pressure/cpu","some avg10=0.00 total=1000\n")?;
+    let mut d=Daemon::claim(&m.0)?;
+    let mut input=Input{now:mono_ms(),screen:Some(true),package:Some("dev.daily".into()),
+        confirmed:true,source:"window".into(),..Input::default()};
+    input.sample.stat_power="on";
+    input.sample.psi_pct=0;
+    for i in 1..=8 {
+        m.put("proc/stat",&format!("cpu0 {} 0 0 {}\n",10*i,90*i))?;
+        assert!(d.prepare(&m.0).is_some());
+        let s=d.sampled(&m.0,&input,true)?;
+        contains_all(&s,&["cpu_min_khz_0=1900800","cpu_max_khz_0=1996800","cpu_goal_0=1996800","lim=0"]);
+        input.now+=1000;
+    }
+    assert!(d.finish()?.is_empty());
+    assert_eq!(fs::read_to_string(m.0.root.join(format!("{dir}/scaling_min_freq")))?.trim(),"1900800");
+    Ok(())
+}
+
+#[test]
+fn opt_in_offline_and_boost_hand_back_on_screen_off_full_and_stop() -> io::Result<()> {
+    for exit in ["screen", "full", "stop", "camera", "disable"] {
+        let m=Mirror::new()?;
+        let boost="sys/class/kgsl/kgsl-3d0/dcvs_boost";
+        let online=|id|format!("sys/devices/system/cpu/cpu{id}/online");
+        m.put("sys/devices/system/cpu/present","0-7")?;
+        m.put("sys/devices/system/cpu/online","0-7")?;
+        m.put(boost,"1")?;
+        for id in [0,6,7] {m.put(&online(id),"1")?;}
+        let opt=format!("{CONF}GPU_BOOST_OFF=1\nR4_OPT_GPU_BOOST_OFF=1\nBIG_OFFLINE=1\nR4_OPT_BIG_OFFLINE=1\n");
+        fs::write(m.0.config(),&opt)?;
+        let mut d=Daemon::claim(&m.0)?;
+        let s=m.tick(&mut d,"dev.daily",10)?;
+        contains_all(&s,&["gbo=active","r4_offline_state=offline"]);
+        let values=|| [boost.to_owned(),online(6),online(7)].map(|path|fs::read_to_string(m.0.root.join(path)).unwrap().trim().to_string());
+        assert_eq!(values(),["0","0","0"]);
+        if exit!="stop" {
+            if exit=="disable" {fs::write(m.0.config(),CONF)?;}
+            let input=Input{now:mono_ms()+900,screen:Some(exit!="screen"),camera:exit=="camera",
+                package:Some(if exit=="full" {"dev.full"}else{"dev.daily"}.into()),confirmed:true,..Input::default()};
+            let ok=d.prepare(&m.0).is_some();
+            let s=d.sampled(&m.0,&input,ok)?;
+            contains_all(&s,&["gbo=off","r4_offline_state=off"]);
+            assert_eq!(values(),["1","1","1"],"{exit}");
+        }
+        assert!(d.finish()?.is_empty());
+        assert_eq!(values(),["1","1","1"],"{exit}");
+        assert!(!m.0.runtime.join("controls.saved").exists());
+    }
     Ok(())
 }
 

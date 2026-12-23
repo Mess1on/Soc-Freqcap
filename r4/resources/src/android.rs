@@ -60,7 +60,6 @@ fn utf16(bytes: &[u8], max: usize) -> Option<Vec<u8>> {
     for decoded in char::decode_utf16(units) {
         let mut buf = [0; 4];
         let encoded = match decoded {
-            Ok('\0') => break,
             Ok(c) => c.encode_utf8(&mut buf).as_bytes(),
             Err(err) => {
                 // u16_to_u8 preserves a lone surrogate's three bytes. Do not
@@ -83,6 +82,28 @@ fn utf16(bytes: &[u8], max: usize) -> Option<Vec<u8>> {
 // Capacity is the C destination size, including the trailing NUL. All offset
 // lookups are relative to the pool, not to the rest of the containing file.
 pub fn pool_str(pool: &[u8], index: u32, capacity: usize) -> Option<Vec<u8>> {
+    let raw = pool_bytes(pool, index, capacity)?;
+    Some(cstr(&raw).to_vec())
+}
+
+// A resource reference writes directly into the caller buffer. Keep its
+// bytes after an embedded NUL; ordinary name/path lookups are C strings.
+fn pool_bytes(pool: &[u8], index: u32, capacity: usize) -> Option<Vec<u8>> {
+    decode_pool(pool, index, capacity).filter(|value| !value.is_empty() && value[0] != 0)
+}
+
+/// R3 pool_str writes the entire decoded prefix, even after embedded NULs.
+/// Its boolean return only describes the first byte, not the write length.
+pub fn pool_str_into(pool: &[u8], index: u32, out: &mut [u8]) -> i32 {
+    let Some(first) = out.first_mut() else { return 0; };
+    *first = 0;
+    let Some(bytes) = decode_pool(pool, index, out.len()) else { return 0; };
+    out[..bytes.len()].copy_from_slice(&bytes);
+    out[bytes.len()] = 0;
+    i32::from(out[0] != 0)
+}
+
+fn decode_pool(pool: &[u8], index: u32, capacity: usize) -> Option<Vec<u8>> {
     let chunk = Chunk::parse(pool)?;
     let p = chunk.data;
     let max = capacity.checked_sub(1)?;
@@ -97,11 +118,11 @@ pub fn pool_str(pool: &[u8], index: u32, capacity: usize) -> Option<Vec<u8>> {
         // Android UTF-8 prefixes encode both UTF-16 units and bytes.
         let (_, rest) = length8(data)?;
         let (bytes, rest) = length8(rest)?;
-        cstr(rest.get(..bytes.min(max))?).to_vec()
+        rest.get(..bytes.min(max))?.to_vec()
     } else {
         utf16(data, max)?
     };
-    (!value.is_empty()).then_some(value)
+    Some(value)
 }
 
 struct Table<'a> {
@@ -120,6 +141,11 @@ impl<'a> Table<'a> {
     }
 
     fn resolve(&self, id: u32, cap: usize) -> Option<Vec<u8>> {
+        let raw = self.resolve_bytes(id, cap)?;
+        Some(cstr(&raw).to_vec())
+    }
+
+    fn resolve_bytes(&self, id: u32, cap: usize) -> Option<Vec<u8>> {
         let package = id >> 24;
         let ty = (id >> 16) & 255;
         let entry = (id & 65535) as usize;
@@ -135,7 +161,7 @@ impl<'a> Table<'a> {
                     continue;
                 }
                 if let Some(idx) = string_index(block, entry) {
-                    if let Some(text) = pool_str(self.strings, idx, cap) {
+                    if let Some(text) = pool_bytes(self.strings, idx, cap) {
                         return Some(text);
                     }
                 }
@@ -180,7 +206,14 @@ struct Element<'a> {
 
 impl<'a> Xml<'a> {
     fn open(bytes: &'a [u8]) -> Option<Self> {
-        let root = Chunk::parse(bytes)?;
+        // R3 falls back to the actual XML size for zero or oversized totals.
+        // Keep nested chunks (including ARSC entries) strictly bounded.
+        let size = le32(bytes, 4)? as usize;
+        let root = if size == 0 || size > bytes.len() {
+            let header = usize::from(le16(bytes, 2)?);
+            if !(8..=bytes.len()).contains(&header) { return None; }
+            Chunk { kind: le16(bytes, 0)?, header, data: bytes }
+        } else { Chunk::parse(bytes)? };
         if root.kind != 3 {
             return None;
         }
@@ -377,7 +410,12 @@ fn scan(xml: &Xml<'_>, table: Option<&Table<'_>>, label_cap: usize) -> Info {
             .or_else(|| fallback.and_then(|v| v.resolve(table, cap)))
             .unwrap_or_default()
     };
-    let label = pick(chosen.label, app.label, label_cap);
+    let resolve_label = |v: Value| match v {
+        Value::Resource(id) => table?.resolve_bytes(id, label_cap),
+        _ => v.resolve(table, label_cap),
+    };
+    let label = chosen.label.and_then(resolve_label)
+        .or_else(|| app.label.and_then(resolve_label)).unwrap_or_default();
     let mut icon = pick(chosen.icon, app.icon, PATH);
     if icon.iter().any(|&b| matches!(b, b'\r' | b'\n' | b'\t' | b' ')) {
         icon.clear();
@@ -449,7 +487,7 @@ pub fn appinfo_label_into(path: &Path, out: &mut [u8]) -> i32 {
     let n = info.label.len().min(out.len() - 1);
     out[..n].copy_from_slice(&info.label[..n]);
     out[n] = 0;
-    scrub(out, n);
+    scrub(out, cstr(&info.label[..n]).len());
     i32::from(out[0] != 0 || !info.icon.is_empty())
 }
 

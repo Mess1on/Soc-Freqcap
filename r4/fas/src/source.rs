@@ -10,6 +10,7 @@ use std::path::{Component, Path};
 mod android;
 
 pub(crate) enum Dump<'a> {
+    Thermal,
     Displays,
     Visible,
     List,
@@ -117,6 +118,7 @@ impl Source {
 
     pub fn dump(&self, cmd: Dump<'_>) -> Option<String> {
         let (file, limit) = match cmd {
+            Dump::Thermal => ("thermalservice", 128 * 1024),
             Dump::Displays => ("window_displays", 384 * 1024),
             Dump::Visible => ("window_visible", 384 * 1024),
             Dump::List => ("surface_list", 384 * 1024),

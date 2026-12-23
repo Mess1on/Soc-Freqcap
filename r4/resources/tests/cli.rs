@@ -223,6 +223,10 @@ fn pixel_scores_and_webp_formats() {
     head[23..].copy_from_slice(&[0x9d, 1, 0x2a, 128, 0, 128, 0]);
     assert_eq!(webp_dim(&head), Some((128, 128)));
     assert_eq!(webp_dim(&head[..29]), None);
+    let mut zero = head;
+    zero[26] = 0;
+    assert_eq!(sf_resources::webp_raw_dim(&zero), Some((0, 128)));
+    assert_eq!(webp_dim(&zero), None);
     assert_eq!(score_pixels(b"res/x.webp", &head), 9);
 }
 
@@ -444,6 +448,13 @@ fn filter(split: bool) -> Vec<u8> {
 
 #[test]
 fn pool_boundaries_surrogates_and_truncated_prefix() {
+    let p = pool(&["a\0b", "\0b"], false);
+    let mut out = [127; 6];
+    assert_eq!(sf_resources::pool_str_into(&p, 0, &mut out), 1);
+    assert_eq!(out, [97, 0, 98, 0, 127, 127]);
+    assert_eq!(pool_str(&p, 0, 6), Some(vec![97]));
+    assert_eq!(sf_resources::pool_str_into(&p, 1, &mut out), 0);
+    assert_eq!(out, [0, 98, 0, 0, 127, 127]);
     for utf8 in [false, true] {
         let p = pool(&["中文🌍", &"a".repeat(130)], utf8);
         assert_eq!(pool_str(&p, 0, 128).unwrap(), "中文🌍".as_bytes());
@@ -547,4 +558,41 @@ fn metadata_output_capacity_and_success_contract() {
     assert_eq!(appinfo_iconpath_into(&apk.0, &mut out[..1]), 0);
     assert_eq!(appinfo_iconpath_into(&apk.0, &mut out[..4]), 1);
     assert_eq!(&out[..5], b"res\0\xa5");
+}
+
+#[test]
+fn metadata_xml_extent_and_reference_buffer() {
+    let mut manifest = xml(&element(3, &[(0, 1, RID), (1, 3, 11)], &[]), true);
+    let mut pkg = chunk(0x200, 288, &block(0, &[0]));
+    w32(&mut pkg, 8, 0x7f);
+    let mut strings = pool(&["A\0B"], false);
+    strings.extend(pkg);
+    let mut table = chunk(2, 12, &strings);
+    w32(&mut table, 8, 1);
+    w32(&mut manifest, 4, 0);
+    let mut z = Zip::default();
+    z.add("AndroidManifest.xml", &manifest, false);
+    z.add("resources.arsc", &table, false);
+    z.add("res/app.png", b"data", false);
+    let apk = Apk::write(&z.finish(false));
+    apk.info("A", "res/app.png");
+    let mut out = [0xa5; 128];
+    assert_eq!(sf_resources::appinfo_label_into(&apk.0, &mut out), 1);
+    assert_eq!(&out[..5], b"A\0B\0\xa5");
+}
+
+#[test]
+fn resource_entry_cannot_read_another_type() {
+    let mut first = block(0, &[0]);
+    first.truncate(96);
+    w32(&mut first, 4, 96);
+    w16(&mut first, 88, 104);
+    let mut second = block(0, &[3]);
+    w32(&mut second, 8, 2);
+    first.extend(second);
+    let mut z = Zip::default();
+    z.add("AndroidManifest.xml", &xml(&element(3, &[(0, 1, RID)], &[]), true), false);
+    z.add("resources.arsc", &arsc(&first), false);
+    let apk = Apk::write(&z.finish(false));
+    assert!(sf_resources::appinfo_label(&apk.0).is_empty());
 }

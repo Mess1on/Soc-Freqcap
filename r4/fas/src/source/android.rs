@@ -27,6 +27,7 @@ impl Drop for Guard {
 pub(super) fn run(cmd: Dump<'_>, limit: usize, deadline: Instant) -> Option<Vec<u8>> {
     let mut command = Command::new("/system/bin/dumpsys");
     match cmd {
+        Dump::Thermal => command.arg("thermalservice"),
         Dump::Displays => command.args(["window", "displays"]),
         Dump::Visible => command.args(["window", "visible"]),
         Dump::List => command.args(["SurfaceFlinger", "--list"]),

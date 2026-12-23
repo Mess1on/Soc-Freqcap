@@ -153,6 +153,26 @@ FAS_TUNE_KEYS='FAS_MARGIN_60_X10 FAS_TARGET_PM FAS_CORRECT FAS_LOW_FPS FAS_OBSER
 THREAD_TUNE_KEYS='THREAD_SCAN_SEC THREAD_DELAY_SEC THREAD_MAINT THREAD_IO THREAD_RENDER THREAD_WORK'
 KEYS="$KEYS $FAS_TUNE_KEYS $THREAD_TUNE_KEYS"
 
+# 只在配置入口构造场景白名单，不能让 cfg_set 的通用整数分支绕过授权事务。
+SCENE_KEYS=
+case "${1:-}" in
+  conf_get|conf_sync|conf_export|conf_keys|conf_set|conf_set_many|conf_import_many)
+    for _sc in VIDEO SOCIAL READING NEWS AUDIO DEEP LIGHT MOD HEAVY SUSTAIN GAME; do
+      for _axis in BIG MID2 MID LITTLE GPU CORE; do
+        SCENE_KEYS="$SCENE_KEYS SCENE_${_sc}_$_axis"
+      done
+    done ;;
+esac
+
+scene_validate() {
+  case "$1" in *[!A-Z0-9_]*) die BAD_KEY ;; esac
+  case "$SCENE_KEYS " in *" $1 "*) ;; *) die BAD_KEY ;; esac
+  case "$1" in
+    *_CORE) case "$2" in [0-3]) ;; *) die RANGE ;; esac ;;
+    *) case "$2" in [0-9]|[1-9][0-9]|100) ;; *) die RANGE ;; esac ;;
+  esac
+}
+
 is_tune_key() {
   for _ft in $FAS_TUNE_KEYS $THREAD_TUNE_KEYS; do [ "$1" = "$_ft" ] && return 0; done
   return 1
@@ -244,7 +264,7 @@ ensure_final_newline() {
 conf_put() {
   [ -f "$CONF" ] || : > "$CONF" || return 1
   case "$1" in
-    FAS_*|THREAD_*|STRATEGY|CPU_PCT_BIG|CPU_PCT_MID2|CPU_PCT_MID|CPU_PCT_LITTLE|GPU_PCT)
+    R4_OPT_*|GPU_BOOST_OFF|BIG_OFFLINE|BIG_MIN|KERNEL_TUNE|KT_CPUSET|LIMITER|KT_*|FAS_*|THREAD_*|STRATEGY|CPU_PCT_BIG|CPU_PCT_MID2|CPU_PCT_MID|CPU_PCT_LITTLE|GPU_PCT)
       # 缩进或注释中的同名文本不能阻止写入；只有手动改百分比才清除相应的智能设置。
       awk -v k="$1" -v v="$2" '
         { line=$0
@@ -372,7 +392,8 @@ st_status() {
   [ -n "$_hw" ] || die "DUMP" 3
   # 高级能力只能由状态文件声明，不能让硬件导出里的同名字段绕过白名单。
   case "$_hw" in
-    *fas_tune_api*) printf '%s\n' "$_hw" | sed '/^[[:space:]]*fas_tune_api[[:space:]]*=/d' ;;
+    *fas_tune_api*|*r4_scene*|*scene_category*|*scene_stage*|*scene_core*)
+      printf '%s\n' "$_hw" | sed -E '/^[[:space:]]*(fas_tune_api|r4_scene|scene_category|scene_stage|scene_core)[[:space:]]*=/d' ;;
     *) printf '%s\n' "$_hw" ;;
   esac
   _disabled=$(module_disabled && echo 1 || echo 0)
@@ -385,7 +406,7 @@ st_status() {
     # export 已由核心查过锁与真实进程，旧 status 文件不能证明 daemon 仍在。
     if printf '%s\n' "$_hw" | grep -Fxq 'alive=0'; then break; fi
     [ -f "$_f" ] || continue
-    _st=$(grep -E '^(sf_options|cap_only|cpu_downonly|cpu_control|min_control|control_action|history_dropped|cpu_(plan|device|submitted|convergence)_[0-9]+|gpu_(plan|device|submitted|convergence)|cpu_goal_[0-9]+|cpu_result_[0-9]+|cap_events|cap_event_count|cap_event_lost|cap_event_errno|cap_event_wakes|cap_event_checks|cap_cpu_writes|cap_gpu_writes|walt_cap_active|walt_cap_pending|game_cap|state|screen|soff|soff_keep|soff_game|game_pkg|reason|fg|fgsrc|fgtype|alpha|acnf|abkt|app_mode|app_big|app_little|app_gpu|pid|capbe|dlt|batt|bcut|stall|psib|avg10|psiv|temp|skin|adpf|cur|pw|chg|psi|th|psifrz|strat|ntier|smart|fsm|prime|still|sup|cat|src|gsrc|fsmrs|fsmw|hr|hrv|hrs|hrh|catcpu|catgpu|lrn|lim|lmsrc|lmwhy|limt0|liml0|limt1|liml1|limt2|liml2|supup|supfall|supbusy|suprel|supstuck0|supstuck1|supstuck2|supstuck3|tick|fgprobe|gminw|cminw|cminf|cminpaused|cming|kt_active|kt_writes|lmwant|ta_(tune_api|state|why|scene|active|pending|maint|io|render|work|candidates)|gbo|gbo_src|gbo_detail|handoff_pending|learn_gen|learn_note|energy_mj|energy_seconds|stat_(power|meter|on_ms|off_ms|off_uah|idle_ms|idle_uah|trials|releases|sleep_caps|gpu_yields|cpu_ms)|telemetry_ms|relief|smart_cpu|smart_gpu|smart_temp|cpu_cap[0-9]+|gpu_cap|gpu_result|kin_protocol|kin_profile|kin_tune_axes|kin_fresh|kin_loaded|kin_overlay|smart_tuning_protocol|battery_bias|learn_progress|learn_rate|learning_weight|fsm_bounds|fsm_learn|fas_(api|tune_api|mode|state|reason|fps|frames|avg|low|policy|base|target|actual|effective|pending|exclusive|last_pkg|last_fps|last_avg|last_low|last_frames|last_reason|last_applied|at))=' "$_f" 2>/dev/null | tr '\000' '?')
+    _st=$(grep -E '^(sf_options|r4_(boost|offline|offline_state|min|min_state|kernel|cpuset|limiter|threads|fas)|kt_cpuset_active|kt_cpuset_state|cap_only|cpu_downonly|cpu_control|min_control|control_action|history_dropped|cpu_(plan|device|submitted|convergence)_[0-9]+|gpu_(plan|device|submitted|convergence)|cpu_goal_[0-9]+|cpu_result_[0-9]+|cap_events|cap_event_count|cap_event_lost|cap_event_errno|cap_event_wakes|cap_event_checks|cap_cpu_writes|cap_gpu_writes|walt_cap_active|walt_cap_pending|game_cap|state|screen|soff|soff_keep|soff_game|game_pkg|reason|fg|fgsrc|fgtype|alpha|acnf|abkt|app_mode|app_big|app_little|app_gpu|pid|capbe|dlt|batt|bcut|stall|psib|avg10|psiv|temp|skin|adpf|cur|pw|chg|psi|th|psifrz|strat|ntier|smart|fsm|prime|still|sup|cat|src|gsrc|fsmrs|fsmw|hr|hrv|hrs|hrh|catcpu|catgpu|lrn|lim|lmsrc|lmwhy|limt0|liml0|limt1|liml1|limt2|liml2|supup|supfall|supbusy|suprel|supstuck0|supstuck1|supstuck2|supstuck3|tick|fgprobe|gminw|cminw|cminf|cminpaused|cming|kt_active|kt_writes|lmwant|ta_(tune_api|state|why|scene|active|pending|maint|io|render|work|candidates)|gbo|gbo_src|gbo_detail|handoff_pending|learn_gen|learn_note|energy_mj|energy_seconds|stat_(power|meter|on_ms|off_ms|off_uah|idle_ms|idle_uah|trials|releases|sleep_caps|gpu_yields|cpu_ms)|telemetry_ms|relief|smart_cpu|smart_gpu|smart_temp|cpu_cap[0-9]+|gpu_cap|gpu_result|kin_protocol|kin_profile|kin_tune_axes|kin_fresh|kin_loaded|kin_overlay|smart_tuning_protocol|battery_bias|learn_progress|learn_rate|learning_weight|fsm_bounds|fsm_learn|fas_(api|tune_api|mode|state|reason|fps|frames|avg|low|policy|base|target|actual|effective|pending|exclusive|last_pkg|last_fps|last_avg|last_low|last_frames|last_reason|last_applied|at)|r4_scene|scene_category|scene_stage|scene_core)=' "$_f" 2>/dev/null | tr '\000' '?')
     [ -n "$_st" ] && break
   done
   if [ -n "$_st" ]; then
@@ -504,7 +525,7 @@ cfg_get() {
   # 一次 awk 读完整份配置：逐键起 sed 会产生两百多次进程。
   # 安卓 awk 可能在 NUL 处截断，把残缺数字误读为合法值；先把 NUL 标成非法字符。
   _cfg_stream=$(LC_ALL=C tr '\000' '?' < "$CONF") || die "NO_CONF" 4
-  printf '%s\n' "$_cfg_stream" | FORMAT="${1:-ui}" KEYS="$KEYS CPU_GOVERNOR" awk "$TUNE_AWK"'
+  printf '%s\n' "$_cfg_stream" | FORMAT="${1:-ui}" KEYS="$KEYS CPU_GOVERNOR$SCENE_KEYS" awk "$TUNE_AWK"'
     BEGIN {
       mode = ENVIRON["FORMAT"]
       n = split(ENVIRON["KEYS"], ks, " ")
@@ -516,6 +537,18 @@ cfg_get() {
       k = substr($0, 1, i - 1)
       # 与 cfg_get 一样只跳过行首空白，空赋值不占位，非空坏值不向后找替代值。
       t = k; sub(/^[[:space:]]+/, "", t)
+      # 场景键不剥引号、注释或值首尾空白；空行赋值同样计入重复。
+      if (t ~ /^(R4_OPT_)?SCENE_/) {
+        raw = substr($0,i+1)
+        if (sub(/[[:space:]]+$/, "", t)) raw = ""
+        if (t ~ /^SCENE_/) {
+          if (t in want && ++scene_count[t]==1) val[t]=raw
+          next
+        }
+        if (++opt_count[t]==1) opt[t]=raw
+        next
+      }
+      if (t ~ /^R4_OPT_/) { if (++opt_count[t]==1) opt[t]=substr($0,i+1); next }
       if (t ~ /^FAS_OBSERVE[[:space:]]+$/) { invalid_switch["FAS_OBSERVE"]=1; next }
       if (t ~ /^(FAS_ENABLED|FAS_OBSERVE|THREAD_ALLOC|THREAD_ALLOC_GAME)$/) {
         val[t]=substr($0,i+1)
@@ -546,6 +579,16 @@ cfg_get() {
       if (!strategies || val["FAS_ENABLED"] !~ /^1$/) val["FAS_ENABLED"] = "0"
       for (i = 1; i <= n; i++) {
         k = ks[i]
+        if (k ~ /^SCENE_/) {
+          # 缺省的键不进备份；备份也不携带授权字段。
+          if (mode=="export" && !(k in val)) continue
+          a="R4_OPT_" k
+          if (scene_count[k]!=1 || opt_count[a]!=1 || opt[a] !~ /^1$/ ||
+              (k ~ /_CORE$/ ? val[k] !~ /^[0-3]$/ : val[k] !~ /^(0|[1-9][0-9]?|100)$/)) val[k]="0"
+        }
+        # Legacy files contain enabled defaults, not consent to new hardware writes.
+        if (mode == "ui" && k ~ /^(GPU_BOOST_OFF|BIG_OFFLINE|BIG_MIN|KERNEL_TUNE|KT_CPUSET|LIMITER|THREAD_ALLOC|THREAD_ALLOC_GAME|FAS_OBSERVE)$/ &&
+            (opt_count["R4_OPT_" k]!=1 || opt["R4_OPT_" k] !~ /^1$/)) val[k]=(k=="FAS_OBSERVE"?"1":"0")
         if (mode == "export" && (!(k in val) ||
             (val[k] == "" && k !~ /^(CPU_GOVERNOR|SCREEN_STATE_PATH|BATT_CURRENT_PATH|CAMERA_HOLD_PKGS)$/))) continue
         print k "=" ((k in val) ? val[k] : "")
@@ -758,7 +801,36 @@ cmd_conf_set_many() {
   done
   # 逐键写主文件会在中途失败时留下"半份新配置"：UI 报错回退，核心却已经读到
   # 新值。改成在临时副本上写完、全部校验通过后只 mv 一次（同 import_many）。
-  cmd_conf_import_many "$@"
+  _r4_explicit=1 cmd_conf_import_many "$@"
+}
+
+# 仅处理经 scene_validate 校验的键值。一次生成整批配置和逐项授权，
+# 不逐键启动进程；验证暂存文件后，仍由原来的持锁事务统一发布。
+scene_batch() {
+  LC_ALL=C SCENE_ITEMS="$_scene_items" SCENE_OPT="$_r4_explicit" awk -v verify="$1" '
+    BEGIN {
+      n=split(ENVIRON["SCENE_ITEMS"],items," ")
+      for (i=1; i<=n; i++) {
+        split(items[i],pair,"="); key[i]=k=pair[1]
+        value[k]=pair[2]; value["R4_OPT_" k]=ENVIRON["SCENE_OPT"]
+      }
+    }
+    {
+      p=index($0,"="); k=p ? substr($0,1,p-1) : ""
+      gsub(/^[[:space:]]+|[[:space:]]+$/,"",k)
+      if (k in value) {
+        if (verify && (++seen[k]>1 || $0 != k "=" value[k])) bad=1
+      } else if (!verify) print
+    }
+    END {
+      if (verify) {
+        for (k in value) if (seen[k]!=1) bad=1
+        exit bad+0
+      }
+      for (i=1; i<=n; i++) {
+        k=key[i]; print k "=" value[k]; print "R4_OPT_" k "=" value["R4_OPT_" k]
+      }
+    }' "$2"
 }
 
 # 导入/批量保存共用事务：在临时副本验证全部字段，只一次原子替换。
@@ -766,9 +838,16 @@ cmd_conf_import_many() {
   [ "$#" -gt 0 ] || die "BAD_ARGS"
   _strength=0 _caps=0
   _auth_keys=' '
+  _scene_items=
   for _kv in "$@"; do
+    case "$_kv" in
+      SCENE_*=*)
+        scene_validate "${_kv%%=*}" "${_kv#*=}"
+        _scene_items="$_scene_items $_kv" ;;
+      SCENE_*) die BAD_KV ;;
+    esac
     case "${_kv%%=*}" in
-      STRATEGY|THREAD_*|FAS_ENABLED|FAS_OBSERVE)
+      SCENE_*|STRATEGY|THREAD_*|FAS_ENABLED|FAS_OBSERVE|GPU_BOOST_OFF|BIG_OFFLINE|BIG_MIN|KERNEL_TUNE|KT_CPUSET|LIMITER)
         case "$_auth_keys" in *" ${_kv%%=*} "*) die BAD_KV ;; esac
         _auth_keys="$_auth_keys${_kv%%=*} " ;;
     esac
@@ -799,8 +878,16 @@ cmd_conf_import_many() {
     esac
   done
   export TH_HIGH_FINAL TH_LOW_FINAL BATT_CRIT_FINAL BATT_LOW_FINAL PSI_GAIN_FINAL PSI_STEP_FINAL TH_MAX_FINAL TH_STEP_FINAL
-  _tmp="$CONF.import.$$"
-  cp -f "$CONF" "$_tmp" 2>/dev/null || die "WRITE" 5
+  if [ -n "$_scene_items" ]; then
+    # awk 可能将 NUL 后的整行截断；损坏的快照不重写。
+    [ -f "$CONF" ] && [ ! -L "$CONF" ] || die WRITE 5
+    LC_ALL=C tr -d '\000' < "$CONF" | cmp -s - "$CONF" || die WRITE 5
+    _tmp=$(mktemp "$CONF.import.XXXXXX") || die WRITE 5
+    scene_batch 0 "$CONF" > "$_tmp" && chmod 0644 "$_tmp" || { rm -f "$_tmp"; die WRITE 5; }
+  else
+    _tmp="$CONF.import.$$"
+    cp -f "$CONF" "$_tmp" 2>/dev/null || die "WRITE" 5
+  fi
   _orig="$CONF"
   CONF="$_tmp"
   _n=0
@@ -808,6 +895,7 @@ cmd_conf_import_many() {
     case "$_kv" in *=*) ;; *) CONF="$_orig"; rm -f "$_tmp"; die "BAD_KV" ;; esac
     _k=${_kv%%=*}; _v=${_kv#*=}
     [ -n "$_k" ] || { CONF="$_orig"; rm -f "$_tmp"; die "BAD_KV"; }
+    case "$_k" in SCENE_*) _n=$((_n + 1)); continue ;; esac
     # 旧模式不能推断新开关，连原来的调频模式也不能自动授权。
     case "$_kv" in FAS_MODE=0|FAS_MODE=1|FAS_MODE=2) continue ;; esac
     # 老备份仍可导入，但这些已移除的选项不落盘也不重新启用。
@@ -829,12 +917,24 @@ cmd_conf_import_many() {
       printf '%s %s\n' "${_err:-E/WRITE}" "$_k" >&2
       return 7
     fi
+    case "$_k" in
+      GPU_BOOST_OFF|BIG_OFFLINE|BIG_MIN|KERNEL_TUNE|KT_CPUSET|LIMITER|THREAD_ALLOC|THREAD_ALLOC_GAME|FAS_OBSERVE)
+        # Imports cannot authorize a new control. Store consent in the same rename.
+        conf_put "R4_OPT_$_k" "${_r4_explicit:-0}" || { CONF="$_orig"; rm -f "$_tmp"; die WRITE 5; } ;;
+    esac
     _n=$((_n + 1))
   done
+  if [ "$(conf_read BIG_OFFLINE)" = 1 ] && [ "$(conf_read BIG_MIN)" = 1 ] &&
+     [ "$(conf_read R4_OPT_BIG_OFFLINE)" = 1 ] && [ "$(conf_read R4_OPT_BIG_MIN)" = 1 ]; then
+    CONF="$_orig"; rm -f "$_tmp"; die BAD_KV
+  fi
   if [ "$_clear_strength" = 1 ] && ! (cfg_set PERF_STRENGTH 0 >/dev/null); then
     CONF="$_orig"; rm -f "$_tmp"; die "WRITE" 5
   fi
   CONF="$_orig"
+  if [ -n "$_scene_items" ] && ! scene_batch 1 "$_tmp"; then
+    rm -f "$_tmp"; die VERIFY 6
+  fi
   if [ "$_n" -eq 0 ]; then
     rm -f "$_tmp"
   else
@@ -3139,6 +3239,7 @@ if [ -e "$SCENE_TX" ] || [ -L "$SCENE_TX" ]; then
        if [ -e "$SCENE_TX" ]; then scene_restore || die RECOVERY 5; fi ;;
   esac
 fi
+_r4_explicit=0
 case "${1:-}" in
   ping)       cmd_ping ;;
   status)     st_status ;;
@@ -3149,9 +3250,12 @@ case "${1:-}" in
   conf_get|conf_sync) cfg_get ;;
   conf_export) cfg_get export ;;
   conf_keys)
-    for _k in $KEYS; do printf '%s\n' "$_k"; done ;;
+    for _k in $KEYS $SCENE_KEYS; do printf '%s\n' "$_k"; done ;;
   conf_set)
     case "${2:-}" in
+      SCENE_*|GPU_BOOST_OFF|BIG_OFFLINE|BIG_MIN|KERNEL_TUNE|KT_CPUSET|LIMITER|THREAD_ALLOC|THREAD_ALLOC_GAME|FAS_OBSERVE)
+        [ "$#" -eq 3 ] || die BAD_ARGS
+        cmd_conf_set_many "$2=$3" >/dev/null && printf 'OK %s=%s\n' "$2" "$3" ;;
       FAS_*|THREAD_*) [ "$#" -eq 3 ] || die BAD_ARGS; cfg_set "$2" "$3" ;;
       CPU_PCT_BIG|CPU_PCT_MID2|CPU_PCT_MID|CPU_PCT_LITTLE|GPU_PCT)
         _single_cap=1 cmd_conf_set_many "$2=${3:-}" >/dev/null && printf 'OK %s=%s\n' "$2" "${3:-}" ;;

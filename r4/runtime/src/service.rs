@@ -75,6 +75,7 @@ impl Sampler {
         let daily=eligible && !scan;
         let category=if daily {c.category(name)} else {None};
         self.sensors.set_classified(category.is_some());
+        // Monitor 已按配置和场景计算过 PSI、电量与温控，不能用另一套历史算法覆盖。
         let sample=self.sensors.step_prepared(&p.root,self.parsed.as_ref(),ts,off,daily,changed);
         let mut ai=[0;3];
         if daily && mode==Mode::Global && !camera && !focus.overlay {
@@ -98,7 +99,7 @@ impl Sampler {
         let delay=if input.screen==Some(false) {
             let light=sample.stat_power=="off" && (0..i64::from(c.idle_current_ma)).contains(&sample.current_ma);
             self.idle_cycles=if light {self.idle_cycles.saturating_add(1)}else{0};
-            off_period(c,self.idle_cycles,local_hour())*1000
+            off_period(c,self.idle_cycles,local_time().map(|tm|tm.tm_hour))*1000
         }else{self.idle_cycles=0;if game {410}else{350}};
         // Keep the existing failure-count semantics when the config changes
         // while slow foreground/sensor reads are in progress.
@@ -107,14 +108,14 @@ impl Sampler {
     }
 }
 
-fn local_hour()->Option<i32>{
+pub(crate) fn local_time()->Option<libc::tm>{
     // Android's localtime_r uses the system timezone even on env_clear restart.
     let mut tm=std::mem::MaybeUninit::<libc::tm>::uninit();
     // SAFETY: the time pointer and output live until return. Only read on success.
     unsafe {
         let t=libc::time(std::ptr::null_mut());
         if t<0 || libc::localtime_r(&t,tm.as_mut_ptr()).is_null(){return None;}
-        Some(tm.assume_init().tm_hour)
+        Some(tm.assume_init())
     }
 }
 fn off_period(c:&Config,cycles:i32,hour:Option<i32>)->i32 {
