@@ -113,7 +113,7 @@ impl AdaptController {
                     if s.base_warm < 2 { return; }
                     s.base = s.base_min;
                 } else {
-                    let dt = dt.max(0).min(PSI_TAU);
+                    let dt = dt.clamp(0, PSI_TAU);
                     s.base = (s.base.saturating_mul(PSI_TAU - dt)
                         .saturating_add(stall.saturating_mul(dt)).saturating_add(PSI_TAU / 2)) / PSI_TAU;
                     s.base = s.base.max(0);
@@ -152,6 +152,7 @@ impl AdaptController {
             .saturating_sub(s.th_steps.saturating_mul(c.th_step)).saturating_sub(s.batt_cut);
         s.delta = raw.clamp(-c.down_max, c.up_max);
     }
+    #[allow(clippy::too_many_arguments)]
     pub fn apply_gated(&mut self, c: &AdaptConfig, stall: i32, temp_m: i32, charging: bool,
                        now: i32, dt: i32, allow_base: bool) {
         self.apply_cap(c, stall, temp_m, charging, -1, now, dt, allow_base)
@@ -160,6 +161,7 @@ impl AdaptController {
                  now: i32, dt: i32) { self.apply_gated(c, stall, temp_m, charging, now, dt, true); }
     /// Advance from a real sampler observation. `advance=false` samples are
     /// intentionally discarded from step state (game/full/screen handoff).
+    #[allow(clippy::too_many_arguments)]
     pub fn tick(&mut self, c: &AdaptConfig, now: i32, stall: i32, temp_m: i32,
                charging: bool, capacity: i32, allow_base: bool, advance: bool,
                screen_off: bool) -> bool {

@@ -509,7 +509,7 @@ impl Daemon {
             };
             let target=trial.unwrap_or(base);
             // 场景上限只下压当前有效目标，不覆盖应用倍率、热控、FAS 或硬件下限。
-            let target=if target>0 {scene_limit.map_or(target,|r|r.ceiling(policy.tier as usize,policy.hw_max,target)).max(policy.hw_min)} else {target};
+            let target=if target>0 {scene_limit.map_or(target,|r|r.ceiling(policy.tier,policy.hw_max,target)).max(policy.hw_min)} else {target};
             seen |= 1 << i;
             // Keep the trial identity separately: the last receipt is cleared
             // when an offline policy disappears, even if its lease is still live.
