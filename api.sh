@@ -971,10 +971,18 @@ _cpu_count() {
 _preset_match() {
   PRESET_FILE=
   PRESET_SOC=
-  [ -d "$ROOT/adapt" ] || return 1
+  PRESET_BODY=
   [ -r "$ROOT/scripts/soc_preset.sh" ] || return 2
   . "$ROOT/scripts/soc_preset.sh"
   PRESET_SOC=$(soc_detect)
+  # 精简安装包按芯片、核数和机型在内置表中选择，不把表内容当作脚本执行。
+  if [ -r "$ROOT/scripts/defaults.ini" ] && command -v soc_preset_key >/dev/null && command -v sf_section >/dev/null; then
+    PRESET_FILE=$(soc_preset_key "$ROOT/scripts/defaults.ini" "$PRESET_SOC" "${SF_TEST_CORES:-$(_cpu_count)}") || return 2
+    PRESET_BODY=$(sf_section "$ROOT/scripts/defaults.ini" "adapt/$PRESET_FILE") || return 2
+    [ -n "$PRESET_BODY" ] || return 2
+    return 0
+  fi
+  [ -d "$ROOT/adapt" ] || return 1
   PRESET_FILE=$(soc_preset_file "$ROOT/adapt" "$PRESET_SOC" "${SF_TEST_CORES:-$(_cpu_count)}")
   if [ -z "$PRESET_FILE" ] && [ -f "$ROOT/adapt/_generic.conf" ]; then
     PRESET_FILE="$ROOT/adapt/_generic.conf"
@@ -982,8 +990,12 @@ _preset_match() {
   [ -n "$PRESET_FILE" ]
 }
 
+_preset_source() {
+  if [ -n "$PRESET_BODY" ]; then printf '%s\n' "$PRESET_BODY"; else cat "$PRESET_FILE"; fi
+}
+
 _preset_val() {
-  sed -n "s/^$1=//p" "$PRESET_FILE" 2>/dev/null | head -n 1 | tr -d ' \r\t'
+  _preset_source | sed -n "s/^$1=//p" | head -n 1 | tr -d ' \r\t'
 }
 
 # 某档（sav/bal）的 CPU/GPU 百分比；文件没写就回退到 default_*。
@@ -1004,7 +1016,7 @@ preset_get() {
     else printf 'none=1\nsoc=%s\n' "${PRESET_SOC:-未知}"; fi
     return 0
   fi
-  _title=$(sed -n 's/^# *//p' "$PRESET_FILE" | head -n 1)
+  _title=$(_preset_source | sed -n 's/^# *//p' | head -n 1)
   printf 'none=0\nsoc=%s\nname=%s\ntitle=%s\n' \
     "${PRESET_SOC:-未知}" "$(basename "$PRESET_FILE" .conf)" "$_title"
   # 两档分别输出：sav_* / bal_*。旧调用方读的 big/mid/… 仍保留，
