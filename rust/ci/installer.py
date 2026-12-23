@@ -40,7 +40,7 @@ with tempfile.TemporaryDirectory() as tmp:
     def prepare():
         if mod.exists():shutil.rmtree(mod)
         with zipfile.ZipFile('candidate/r4-preview.bin') as z:
-            assert len(z.namelist())==60 and not z.testzip()
+            assert len(z.namelist())==61 and not z.testzip()
             assert all(p in z.namelist() for p in ['socfreqd','scripts/ai_workload.sh','scripts/kin_strategy.sh'])
             z.extractall(mod)
         # Only the disposable copy is rewritten. No device or production path is run.
