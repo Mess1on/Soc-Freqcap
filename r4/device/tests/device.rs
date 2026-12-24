@@ -2,7 +2,7 @@
 use sf_device::{Engine, GpuAxis, Status};
 use std::fs;
 use std::io;
-use std::os::unix::fs::{symlink, DirBuilderExt, MetadataExt};
+use std::os::unix::fs::{symlink, DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -291,6 +291,39 @@ fn kgsl_mhz_and_reversed_power_levels_never_bypass_a_lower_axis() -> io::Result<
     assert_eq!(f.read(&pwr)?, "1\n");
     assert!(e.handoff()?.is_empty());
     assert_eq!(f.read(&pwr)?, "0\n");
+    Ok(())
+}
+
+#[test]
+fn read_only_kgsl_axes_prefer_writable_gpu_max_clock_and_restore() -> io::Result<()> {
+    let f = Fixture::new()?;
+    let table = format!("{KGSL}/gpu_available_frequencies");
+    let max = format!("{KGSL}/max_gpuclk");
+    let pwr = format!("{KGSL}/max_pwrlevel");
+    let clock = "sys/kernel/gpu/gpu_max_clock";
+    let floor = "sys/kernel/gpu/gpu_min_clock";
+    f.put(&table, "160000000 461000000 900000000 1200000000\n")?;
+    f.put(&max, "300000000")?;
+    f.put(&pwr, "0")?;
+    f.put(clock, "1200")?;
+    f.put(floor, "160")?;
+    fs::set_permissions(f.0.join(&max), fs::Permissions::from_mode(0o444))?;
+    fs::set_permissions(f.0.join(&pwr), fs::Permissions::from_mode(0o444))?;
+    let mut e = f.engine()?;
+    let g = e.gpu()?.unwrap();
+    assert_eq!((g.path, g.axis, g.max_hz), ("/sys/kernel/gpu/gpu_max_clock", GpuAxis::Mhz, Some(1_200_000_000)));
+    assert_eq!(e.apply_gpu(461_000_000)?.status, Status::Lower);
+    assert_eq!(f.read(clock)?.trim(), "1200");
+    fs::set_permissions(f.0.join(&max), fs::Permissions::from_mode(0o644))?;
+    f.put(&max, "1200000000")?;
+    fs::set_permissions(f.0.join(&max), fs::Permissions::from_mode(0o444))?;
+    let got = e.apply_gpu(461_000_000)?;
+    assert_eq!((got.status, got.actual, got.submitted), (Status::Applied, Some(461_000_000), true));
+    assert_eq!(f.read(clock)?.trim(), "461");
+    assert_eq!(f.read(&max)?.trim(), "1200000000");
+    assert!(e.handoff()?.is_empty());
+    assert_eq!(f.read(clock)?.trim(), "1200");
+    assert!(!f.0.join("dev/soc_freqcap/caps.saved").exists());
     Ok(())
 }
 

@@ -260,23 +260,42 @@ fn probe(root: &Root, pinned: Option<&str>) -> io::Result<Option<Device>> {
     };
     let mut primary = None;
     let family = if kgsl { KGSL } else { MALI };
-    for &path in family.iter().chain([&CLOCK]) {
+    for &path in family.iter() {
         if let Some(node) = optional(root.node(path))? {
             primary = Some((path, node));
             break;
         }
     }
+    let clock = optional(root.node(CLOCK))?;
+    if primary.is_none() {
+        if let Some(node) = clock {
+            primary = Some((CLOCK, node));
+        }
+    }
     let secondary = if kgsl { optional(root.node(PWR))? } else { None };
+    let primary_usable = primary.is_some_and(|(_, n)| n.writable());
+    let secondary_usable = secondary.is_some_and(|n| n.writable());
     let use_pwr = secondary.is_some() && (pinned == Some(PWR)
-        || primary.is_none() || (pinned.is_none() && primary.is_some_and(|(_, n)| !n.writable())));
-    let min = min_clock(root, primary.map_or(PWR, |(path, _)| path))?;
-    let (path, node, other) = if use_pwr {
+        || primary.is_none() || (pinned.is_none() && !primary_usable));
+    // KGSL's max_gpuclk / max_pwrlevel are read-only on some vendor kernels,
+    // while the legacy max_clock node remains writable and drives max_gpuclk.
+    // Only use that fallback when the preferred writable KGSL axes are absent.
+    let use_clock = pinned == Some(CLOCK)
+        || (pinned.is_none() && clock.is_some_and(|n| n.writable())
+            && !primary_usable && !secondary_usable);
+    let (path, node, other) = if use_clock {
+        let other = primary.filter(|(path, _)| *path != CLOCK)
+            .or_else(|| secondary.map(|n| (PWR, n)));
+        (CLOCK, clock.ok_or_else(invalid)?, other)
+    } else if use_pwr {
         (PWR, secondary.ok_or_else(invalid)?, primary)
     } else if let Some((path, node)) = primary {
         (path, node, secondary.map(|n| (PWR, n)))
     } else {
         return Ok(None);
     };
+    let min_path = if path == PWR { primary.map_or(PWR, |(path, _)| path) } else { path };
+    let min = min_clock(root, min_path)?;
     let indices = (0..freq.len() as i64).collect();
     let gpu = snapshot(path, freq, indices, node.raw, min)?;
     let other = if let Some((other_path, n)) = other {
