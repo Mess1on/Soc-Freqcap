@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 //! A single coordinator owns all frequency requests. An observer is only a
 //! hint to obtain a new, complete input, never permission to write hardware.
-use crate::{config::{Config, Mode}, lifecycle::{self,Owner},mono_ms,policy::Frame,Paths,VERSION};
+use crate::{config::{Config, Mode, RandomEvidence}, lifecycle::{self,Owner},mono_ms,policy::Frame,Paths,VERSION};
 use policy_core::GpuPlan;
 use sf_device::{CpuSnapshot, Engine, GpuAxis, GpuSnapshot, Pending, Policy, Status};
 use sf_events::Events;
@@ -149,24 +149,26 @@ impl Selector {
         Scene::Normal
     }
 }
-/// Optional quiet evidence for the extra random CPU cap drop. Unknown or
-/// stale inputs never authorize a new probe; a disabled gate keeps the old
-/// timer-only behavior (`off` counts as open).
-fn random_evidence(c: &Config, input: &Input) -> &'static str {
-    if !c.cpumax_random_evidence { return "off"; }
-    let s = &input.sample;
-    if s.charging { return "charging"; }
-    if !matches!(s.stat_power, "on" | "sensor") { return "power_unknown"; }
-    if s.psi_pct < 0 { return "psi_unknown"; }
-    if s.psi_pct > 10 { return "psi_high"; }
-    if c.smart {
-        let Some(at) = s.measured_ms else { return "stale"; };
-        let now = crate::service::elapsed_ms();
-        if !(0..=15_000).contains(&now.saturating_sub(at)) { return "stale"; }
-        if !(0..=1).contains(&s.fsm) { return "busy_stage"; }
-        if s.wait != 0 { return "waiting"; }
+/// Only for the optional extra step. `now` and measured_ms are BOOTTIME,
+/// not the coordinator's MONOTONIC dwell clock. Never use PSI as CPU load.
+fn quiet_sample(s: &sf_sensors::Sample, smart: bool, now: i64) -> Result<(), &'static str> {
+    if s.charging { return Err("charging"); }
+    if s.stat_power != "on" || s.power_mw <= 0 { return Err("power_unknown"); }
+    if s.psi_pct < 0 || s.avg10x100 < 0 { return Err("psi_unknown"); }
+    if s.avg10x100 > 1000 || s.psi_pct > 10 { return Err("psi_high"); }
+    if !s.measured_ms.is_some_and(|t| t > 0 && (0..=15_000).contains(&now.saturating_sub(t))) {
+        return Err("stale");
     }
-    "ok"
+    if s.temperature_milli < 1000 { return Err("temp_unknown"); }
+    if smart {
+        if !(0..=1).contains(&s.fsm) { return Err("busy_stage"); }
+        if s.wait != 0 { return Err("waiting"); }
+        if s.relief_mask != 0 { return Err("relief"); }
+        if s.cpu_busy < 0 || s.peak < 0 { return Err("load_unknown"); }
+        let limit = crate::limiter::LOW_PCT as i32;
+        if s.cpu_busy.max(s.peak).max(s.cpu_weighted) >= limit { return Err("cpu_busy"); }
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -235,6 +237,8 @@ pub struct Daemon {
     controls:crate::controls::Controls,
     threads:crate::threads::Threads,
     limiter:crate::limiter::Limiter,
+    quiet:crate::limiter::QuietLoad,
+    random_reason:&'static str,
     temporary:[Option<i64>;16],
     min_state:&'static str,
     trial:crate::frame_control::Controller,
@@ -269,6 +273,7 @@ impl Daemon {
         let cfg=Config::load(paths)?;
         let started=mono_ms();
         Ok(Self {owner,controls,threads,topology,limiter:Default::default(),temporary:[None;16],
+            quiet:Default::default(),random_reason:"inactive",
             min_state:"off",trial:Default::default(),game_cap:None,session:None,selector:Selector::default(),scene:Scene::Recovery,e:engine,
             events:Watch::new(paths.root==std::path::Path::new("/")),fas:sf_fas::Observer::default(),stamp:None,cfg,started,tick:0,
             retry_handoff:!pending.is_empty(),gpu:Report::default(),gpu_request:0,cpu:[Report::default();16],
@@ -283,6 +288,7 @@ impl Daemon {
         if let Ok(cfg)=Config::load(p) {
             if stamps()==before && before[0]!=0 && cfg.valid_strategy() {
                 self.controls.reset_conflicts();
+                self.quiet.clear();
                 self.cfg=cfg;self.stamp=Some(before);self.failures=0;self.last_daily=None;
                 self.plans=[CpuPlan::default();16];return true;
             }
@@ -379,10 +385,18 @@ impl Daemon {
             self.limiter=Default::default();
         }
         if (!game && !daily) || self.session!=input.package || self.scene!=next {self.threads.yield_tasks(p)?;}
+        let gated_switch = self.cfg.cpumax_random_evidence == RandomEvidence::Required && self.session != input.package;
         self.session.clone_from(&input.package);
-        if next!=Scene::Normal || self.scene!=Scene::Normal || !loaded || input.frame.camera {
+        if next!=Scene::Normal || self.scene!=Scene::Normal || !loaded || input.frame.camera || gated_switch {
+            self.quiet.clear();
             for plan in &mut self.plans { plan.clear_dwell(); }
         }
+        // A Hold or Handoff must not replay the preceding frame's decision.
+        self.random_reason = match self.cfg.cpumax_random_evidence {
+            RandomEvidence::TimerOnly => "off",
+            RandomEvidence::Invalid => "bad_config",
+            RandomEvidence::Required => "inactive",
+        };
         self.min_state="off";
         self.scene=next;
         self.e.set_screen_off(input.screen!=Some(true));
@@ -512,8 +526,27 @@ impl Daemon {
         let mut seen = 0u16;
         debug_assert_eq!(self.scene,Scene::Normal);
         let eligible=!input.frame.camera && !input.frame.screen_off;
-        let evidence=random_evidence(&self.cfg,input);
-        let evidence_ok=matches!(evidence,"off"|"ok");
+        // The reason is a receipt, not a second sample at status publication.
+        // Never read /proc/stat for this feature on the legacy or disabled path.
+        let evidence_ok = match self.cfg.cpumax_random_evidence {
+            RandomEvidence::TimerOnly => true,
+            RandomEvidence::Invalid => false,
+            RandomEvidence::Required => {
+                let sample = if self.cfg.cpumax_random_drop_pct == 0 { Err("disabled") }
+                    else if !eligible || !input.overlay_valid || input.source=="underlay" { Err("inactive") }
+                    else if limiter_enabled { Err("limiter") }
+                    else { quiet_sample(&input.sample, self.cfg.smart, crate::service::elapsed_ms()) };
+                let check = match sample {
+                    Err(reason) => { self.quiet.clear(); Err(reason) }
+                    Ok(()) => {
+                        let mask = policies.iter().fold(0, |mask, pol| mask | pol.members);
+                        self.quiet.check(p, now, mask)
+                    }
+                };
+                self.random_reason = check.err().unwrap_or("ok");
+                check.is_ok()
+            }
+        };
         self.events.stats.checks+=1;
         for policy in policies {
             let i=policy.id as usize;
@@ -576,8 +609,7 @@ impl Daemon {
                     if trial.is_some() && r.submitted {self.temporary[i]=trial;}
                     if park {self.min_state=if r.actual==Some(target){"active"}else{Report::gpu(target,r).result};}
                     self.events.stats.cpu+=u64::from(r.submitted);
-                    let record_gate=Gate{half_step:extra_ok, random:random_ok};
-                    self.plans[i].record(&self.cfg,&policy,now,record_gate,r,
+                    self.plans[i].record(&self.cfg,&policy,now,gate,r,
                                          || self.e.owns_cpu_request(policy.id));
                     Report::cpu(target,r)
                 }
@@ -719,7 +751,9 @@ impl Daemon {
         let _=writeln!(out,"r4_scene=1\nscene_category={scene_cat}\nscene_stage={scene_stage}\nscene_core={scene_core}");
         self.controls.status(&mut out,self.min_state);
         self.limiter.status(&mut out);
-        let ev=random_evidence(&self.cfg,input);
+        let ev=if self.action != ControlAction::Apply && self.cfg.cpumax_random_evidence == RandomEvidence::Required {
+            "inactive"
+        } else { self.random_reason };
         let _=writeln!(out,"rnd_ev={}\nrnd_why={ev}",u8::from(ev=="ok"));
         self.threads.status(&mut out);
         let (policies,states)=self.e.patrol_snapshot()?;
@@ -787,34 +821,34 @@ impl Daemon {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Fields;
-
-    fn evidence(config: &str, sample: sf_sensors::Sample) -> &'static str {
-        let cfg = Config::parse(Fields::parse(config));
-        random_evidence(&cfg, &Input { sample, ..Input::default() })
-    }
+    use sf_sensors::Sample;
 
     #[test]
     fn random_evidence_refuses_unknown_stale_and_busy_inputs() {
-        let now = crate::service::elapsed_ms();
-        let quiet = sf_sensors::Sample {
-            stat_power: "on", psi_pct: 3, charging: false, ..Default::default()
+        let s = Sample {
+            stat_power: "on", power_mw: 1400, temperature_milli: 43000, measured_ms: Some(5000),
+            psi_pct: 10, avg10x100: 1000, fsm: 1, cpu_busy: 12, peak: 29, ..Sample::default()
         };
-        assert_eq!(evidence("CPUMAX_RANDOM_EVIDENCE=1\n", quiet), "ok");
-        assert_eq!(evidence("", quiet), "off");
-        assert_eq!(evidence("CPUMAX_RANDOM_EVIDENCE=1\n", sf_sensors::Sample::default()), "power_unknown");
-        assert_eq!(evidence("CPUMAX_RANDOM_EVIDENCE=1\n", sf_sensors::Sample {
-            stat_power: "plugged", psi_pct: 0, ..Default::default() }), "power_unknown");
-        assert_eq!(evidence("CPUMAX_RANDOM_EVIDENCE=1\n", sf_sensors::Sample {
-            stat_power: "on", psi_pct: 11, ..Default::default() }), "psi_high");
-        assert_eq!(evidence("CPUMAX_RANDOM_EVIDENCE=1\n", sf_sensors::Sample {
-            stat_power: "on", psi_pct: -1, ..Default::default() }), "psi_unknown");
-        let smart = "CPUMAX_RANDOM_EVIDENCE=1\nSTRATEGY=smart\n";
-        assert_eq!(evidence(smart, sf_sensors::Sample { psi_pct: 3, ..quiet }), "stale");
-        let fresh = sf_sensors::Sample { psi_pct: 3, measured_ms: Some(now), fsm: 1, wait: 0, ..quiet };
-        assert_eq!(evidence(smart, fresh), "ok");
-        assert_eq!(evidence(smart, sf_sensors::Sample { fsm: 2, ..fresh }), "busy_stage");
-        assert_eq!(evidence(smart, sf_sensors::Sample { wait: 1, ..fresh }), "waiting");
-        assert_eq!(evidence(smart, sf_sensors::Sample { measured_ms: Some(now - 15_001), ..fresh }), "stale");
+        for smart in [false, true] {
+            let check = |v| quiet_sample(&v, smart, 20_000);
+            assert_eq!(check(s), Ok(()));
+            for stamp in [None, Some(0), Some(-1), Some(4999), Some(20_001)] {
+                assert_eq!(check(Sample { measured_ms: stamp, ..s }), Err("stale"));
+            }
+            assert_eq!(check(Sample { charging:true, ..s }), Err("charging"));
+            assert_eq!(check(Sample { stat_power:"sensor", power_mw:-1, ..s }), Err("power_unknown"));
+            assert_eq!(check(Sample { stat_power:"plugged", ..s }), Err("power_unknown"));
+            assert_eq!(check(Sample { power_mw:0, ..s }), Err("power_unknown"));
+            assert_eq!(check(Sample { temperature_milli:0, ..s }), Err("temp_unknown"));
+            assert_eq!(check(Sample { psi_pct:-1, ..s }), Err("psi_unknown"));
+            assert_eq!(check(Sample { avg10x100:1001, ..s }), Err("psi_high"));
+        }
+        let check = |v| quiet_sample(&v, true, 20_000);
+        assert_eq!(check(Sample { fsm: 2, ..s }), Err("busy_stage"));
+        assert_eq!(check(Sample { wait: 1, ..s }), Err("waiting"));
+        assert_eq!(check(Sample { cpu_busy: -1, ..s }), Err("load_unknown"));
+        assert_eq!(check(Sample { peak: 30, ..s }), Err("cpu_busy"));
+        assert_eq!(check(Sample { relief_mask: 1, ..s }), Err("relief"));
+        assert_eq!(quiet_sample(&Sample{ measured_ms: Some(0), ..s }, true, 0), Err("stale"));
     }
 }

@@ -88,9 +88,12 @@ fn kin_model_tracks_measurements_preferences_and_generation() {
     let saved = sample.tuning.unwrap();
     assert_eq!((saved.bias, saved.progress, saved.weight, saved.generation), (450, 723, 723, t.generation));
     assert_eq!(saved.note, "paused");
+    assert_eq!((t.origin, saved.origin, saved.sessions), ("new", "new", 0));
+    assert_eq!((sample.avg10x100, sample.psi_pct), (5158, 52));
     let state = format!("{next}\nFSM_CPU_HEAVY_BIG=38");
     let changed = monitor.step(&root, &state, 2050, false, true, false);
     assert_eq!(changed.tuning.unwrap().generation, t.generation + 1);
+    assert_eq!(changed.tuning.unwrap().origin, "env_change");
     assert_eq!(monitor.step(&root, &state, 2400, false, false, true).measured_ms, None);
     for bad in ["FSM_LEARN_RATE=90", "FSM_CPU_HEAVY_BIG=bad", "FSM_LEARN =1", "GPU_PCT=101"] {
         assert!(monitor.step(&root, &format!("{state}\n{bad}"), 3000, false, true, false).tuning.is_none());

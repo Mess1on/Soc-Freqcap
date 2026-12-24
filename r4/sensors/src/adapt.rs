@@ -157,7 +157,6 @@ impl Adapt {
                 i32::from(c.batt), c.low, c.low_cut, c.crit, c.crit_cut);
         }
         if active && !c.smart && c.psi {
-            s.avg10x100 = p.map_or(0, |v| v.avg);
             if let Some((stall, dt)) = self.differential(now, p) {
                 s.stall = stall;
                 if c.gain > 0 { self.advance(c, now, dt, stall, s.battery_cut); }

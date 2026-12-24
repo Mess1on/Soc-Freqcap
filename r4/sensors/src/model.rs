@@ -269,15 +269,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn provenance_counts_completed_sessions_and_decays_evidence() {
+        let c = Config::parse("STRATEGY=smart\nFSM_LEARN_RATE=1000").unwrap();
+        let mut m = Model::default();
+        let s = Sample { stat_power: "on", cpu_busy: 25, smart_temp: 42, ..Sample::default() };
+        let snapshot = |m: &Model| {
+            let t = m.snapshot(&c, &s);
+            (t.generation, t.origin, t.sessions, t.observations)
+        };
+        assert_eq!(snapshot(&m), (0, "new", 0, 0));
+        for start in [1000, 71000] {
+            for i in 0..=12 {
+                m.observe(&c, Context {now_ms: start + i * 5000, ..Context::default()}, &s, 1, false);
+            }
+            m.finish(&c, false);
+        }
+        assert_eq!(snapshot(&m), (0, "new", 2, 49)); // 25 * 97 / 100 + 25
+        m.adopt();
+        assert_eq!(snapshot(&m), (1, "env_change", 0, 12));
+        assert_eq!(snapshot(&Model::default()), (0, "new", 0, 0));
+    }
+
+    #[test]
     fn pressure_blocks_learning_stricter_caps_from_heat() {
-                let c = Config::parse("FSM_LEARN_RATE=1000").unwrap();
+        let c = Config::parse("FSM_LEARN_RATE=1000").unwrap();
         let mut model = Model::default();
         let s = Sample { stat_power: "sensor", cpu_busy: 85, smart_temp: 80, ..Sample::default() };
-        let fresh = model.snapshot(&c, &s);
-        assert_eq!((fresh.generation, fresh.origin, fresh.sessions, fresh.observations), (0, "new", 0, 0));
-        model.adopt();
-        let adopted = model.snapshot(&c, &s);
-        assert_eq!((adopted.generation, adopted.origin), (1, "env_change"));
         for i in 0..=12 {
             model.observe(&c, Context { now_ms: i * 5000, ..Context::default() }, &s, 4, true);
         }

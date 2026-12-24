@@ -51,6 +51,12 @@ impl Fields {
             let line=l.trim_start_matches(|c:char|c.is_ascii_whitespace());
             if line.is_empty() || line.starts_with('#'){continue;}
             let Some((key,val))=line.split_once('=') else {continue;};
+            // A damaged safety switch must never silently enable timer-only drops.
+            if key.trim_end()=="CPUMAX_RANDOM_EVIDENCE" {
+                let valid=key=="CPUMAX_RANDOM_EVIDENCE" && matches!(val,"0"|"1") && !fields.contains_key(key);
+                fields.insert("CPUMAX_RANDOM_EVIDENCE".into(),valid.then(||val.into()));
+                continue;
+            }
             let auth=key.starts_with("KIN_PROFILE_") || key.starts_with("R4_OPT_") || key.starts_with("KT_") ||
                 key.starts_with("THREAD_") || key.starts_with("FAS_") || matches!(key,"STRATEGY"|"KERNEL_TUNE"|"LIMITER"|"LIMITER_APPS"|"BIG_MIN"|"BIG_OFFLINE"|"GPU_BOOST_OFF");
             if key.trim_end()=="FAS_OBSERVE" && key!="FAS_OBSERVE" {fields.insert("FAS_OBSERVE".into(),None);continue;}
@@ -96,6 +102,9 @@ impl Mode {
 pub fn valid_package(s:&str)->bool {s.len()<256 && s.contains('.') && s.bytes().all(|b|b.is_ascii_alphanumeric() || matches!(b,b'.'|b'_'))}
 pub fn package(s:&str)->&str {s.split(':').next().unwrap_or_default()}
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RandomEvidence { TimerOnly, Required, Invalid }
+
 #[derive(Debug,Clone)]
 pub struct Config {
     pub(crate) fas:sf_fas::Prepared,
@@ -112,7 +121,7 @@ pub struct Config {
     /// One half-gap step per patrol. Zero restores the direct limiter.
     pub cpumax_half_step:bool,
     /// Optional quiet-load evidence before arming or firing a random drop.
-    pub cpumax_random_evidence:bool,
+    pub cpumax_random_evidence:RandomEvidence,
     /// Optional extra drop after continuous equality, independent of stepping.
     pub cpumax_random_drop_pct:i32,
     pub cpumax_random_wait_min_s:i32,
@@ -154,7 +163,12 @@ impl Config {
         let boot=f.number("BOOT_FULL_S",0,600,60);
         // Existing installs need no migration. An explicit 0 keeps direct caps.
         let cpumax_half_step=f.on("CPUMAX_HALF_STEP",true);
-        let cpumax_random_evidence=f.on("CPUMAX_RANDOM_EVIDENCE",false);
+        let cpumax_random_evidence=match f.get("CPUMAX_RANDOM_EVIDENCE") {
+            Some("1") => RandomEvidence::Required,
+            Some("0") => RandomEvidence::TimerOnly,
+            None if !f.contains("CPUMAX_RANDOM_EVIDENCE") => RandomEvidence::TimerOnly,
+            _ => RandomEvidence::Invalid,
+        };
         // Randomization is opt-in for old configs. Its timer does not pace the ramp.
         let cpumax_random_drop_pct=f.number("CPUMAX_RANDOM_DROP_PCT",0,10,0);
         let cpumax_random_wait_min_s=f.number("CPUMAX_RANDOM_WAIT_MIN_S",10,60,10);
@@ -324,8 +338,13 @@ mod tests {
     fn random_cpumax_window_is_bounded(){
         let c=Config::parse(Fields::parse("CPUMAX_RANDOM_DROP_PCT=10\nCPUMAX_RANDOM_WAIT_MIN_S=10\nCPUMAX_RANDOM_WAIT_MAX_S=60\n"));
         assert_eq!((c.cpumax_random_drop_pct,c.cpumax_random_wait_min_s,c.cpumax_random_wait_max_s),(10,10,60));
-        assert!(!c.cpumax_random_evidence);
-        assert!(Config::parse(Fields::parse("CPUMAX_RANDOM_EVIDENCE=1\n")).cpumax_random_evidence);
+        assert_eq!(c.cpumax_random_evidence,RandomEvidence::TimerOnly);
+        let gate=|v:&str| Config::parse(Fields::parse(&format!("CPUMAX_RANDOM_EVIDENCE={v}\n"))).cpumax_random_evidence;
+        assert_eq!(gate("1"),RandomEvidence::Required);
+        assert_eq!(gate("0"),RandomEvidence::TimerOnly);
+        for bad in ["", "2", "true", "1 ", "01", "0\nCPUMAX_RANDOM_EVIDENCE=1", "1\nCPUMAX_RANDOM_EVIDENCE =0"] {
+            assert_eq!(gate(bad),RandomEvidence::Invalid);
+        }
         let c=Config::parse(Fields::parse("CPUMAX_RANDOM_DROP_PCT=90\nCPUMAX_RANDOM_WAIT_MIN_S=60\nCPUMAX_RANDOM_WAIT_MAX_S=10\n"));
         assert_eq!((c.cpumax_random_drop_pct,c.cpumax_random_wait_min_s,c.cpumax_random_wait_max_s),(0,10,60));
     }

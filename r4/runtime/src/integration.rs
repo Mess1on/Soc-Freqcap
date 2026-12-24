@@ -784,11 +784,18 @@ fn continuous_owned_dwell_drops_once_and_restores_original_nodes() -> io::Result
     Ok(())
 }
 
-fn daily_quiet(m: &Mirror, d: &mut Daemon, now: i64) -> io::Result<String> {
+fn quiet_tick(m: &Mirror, d: &mut Daemon, t: i64, step: i64, pkg: &str, high: bool) -> io::Result<String> {
+    let mut stat = String::new();
+    for id in 0..8 {
+        let burst = if high && id == 6 { 90 } else { 0 };
+        stat.push_str(&format!("cpu{id} {} 0 0 {}\n", 100 + step*5 + burst, 100 + step*95 - burst));
+    }
+    m.put("proc/stat", &stat)?;
     let valid = d.prepare(&m.0).is_some();
-    let sample = sf_sensors::Sample { stat_power: "on", psi_pct: 0, ..Default::default() };
-    d.sampled(&m.0, &Input { now, screen: Some(true), package: Some("dev.daily".into()),
-        confirmed: true, source: "window".into(), sample, ..Input::default() }, valid)
+    let sample = sf_sensors::Sample { stat_power: "on", power_mw: 1500, temperature_milli: 43000,
+        measured_ms: Some(crate::service::elapsed_ms()), psi_pct: 0, ..Default::default() };
+    d.sampled(&m.0, &Input { now:t+step*1000, screen:Some(true), package:Some(pkg.into()),
+        confirmed:true, source:"window".into(), sample, overlay_valid:true, ..Input::default() }, valid)
 }
 
 #[test]
@@ -797,24 +804,72 @@ fn random_drop_evidence_requires_quiet_sample_and_resets_on_unknown() -> io::Res
     fs::write(m.0.config(), format!("{CONF}CPUMAX_RANDOM_DROP_PCT=10\nCPUMAX_RANDOM_WAIT_MIN_S=10\nCPUMAX_RANDOM_WAIT_MAX_S=10\nCPUMAX_RANDOM_EVIDENCE=1\n"))?;
     let mut d = Daemon::claim(&m.0)?;
     let t = mono_ms();
-    let first = daily_quiet(&m, &mut d, t)?;
-    contains_all(&first, &["rnd_ev=1", "rnd_why=ok", "cpu_result_6=matched"]);
-    m.check("1900800", "2112000", "600000000");
-    // Unknown evidence closes the gate and clears the dwell without writing.
-    let unknown = daily_at(&m, &mut d, t + 3000)?;
+    let first = quiet_tick(&m, &mut d, t, 0, "dev.daily", false)?;
+    contains_all(&first, &["rnd_ev=0", "rnd_why=warmup", "cpu_result_6=matched"]);
+    // Keep every gap below 1500 ms. Bad evidence alone must cancel the due drop.
+    for i in 1..=10 {
+        let s = quiet_tick(&m, &mut d, t, i, "dev.daily", false)?;
+        contains_all(&s, &["rnd_ev=1", "rnd_why=ok", "cap_cpu_writes=2"]);
+    }
+    let unknown = d.sampled(&m.0, &Input {now:t+11_000, screen:Some(true), confirmed:true,
+        source:"window".into(), package:Some("dev.daily".into()), overlay_valid:true, ..Input::default()}, true)?;
     contains_all(&unknown, &["rnd_ev=0", "rnd_why=power_unknown", "cpu_submitted_6=0"]);
     m.check("1900800", "2112000", "600000000");
-    // Quiet samples resume a fresh 10-second dwell; the old deadline cannot fire.
-    for i in 4..=13 {
-        let status = daily_quiet(&m, &mut d, t + i * 1000)?;
-        contains_all(&status, &["rnd_ev=1", "rnd_why=ok", "cpu_submitted_6=0"]);
+    for i in 12..=22 {
+        let s = quiet_tick(&m, &mut d, t, i, "dev.daily", false)?;
+        contains_all(&s, &[if i==12 {"rnd_why=warmup"} else {"rnd_why=ok"}, "cap_cpu_writes=2"]);
         m.check("1900800", "2112000", "600000000");
     }
-    let due = daily_quiet(&m, &mut d, t + 14_000)?;
+    let due = quiet_tick(&m, &mut d, t, 23, "dev.daily", false)?;
     contains_all(&due, &["cpu_plan_6=1977600", "cpu_device_6=applied",
         "cpu_convergence_6=extra", "cap_cpu_writes=4"]);
     m.check("1785600", "1977600", "600000000");
+    let dark = d.sampled(&m.0, &Input {now:t+24_000, screen:Some(false), ..Input::default()}, true)?;
+    contains_all(&dark, &["control_action=hold", "rnd_ev=0", "rnd_why=inactive", "cap_cpu_writes=4"]);
+    m.check("1785600", "1977600", "600000000");
+    let game = m.tick_at(&mut d, "dev.game", t+25_000)?;
+    contains_all(&game, &["control_action=handoff", "rnd_ev=0", "rnd_why=inactive"]);
+    m.check("3628800", "4608000", "900000000");
     assert!(d.finish()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn strict_dwell_rechecks_the_deadline_and_is_bound_to_foreground() -> io::Result<()> {
+    for (case, why) in [("switch", "warmup"), ("busy", "cpu_busy"), ("reset", "load_unknown"),
+                        ("partial", "load_unknown"), ("extra", "load_unknown"), ("missing", "load_unknown")] {
+        let m = random_mirror(true)?;
+        fs::write(m.0.config(), fs::read_to_string(m.0.config())? + "CPUMAX_RANDOM_EVIDENCE=1\n")?;
+        let mut d = Daemon::claim(&m.0)?;
+        let t = mono_ms();
+        for i in 0..=10 {
+            let s = quiet_tick(&m, &mut d, t, i, "dev.first", false)?;
+            contains_all(&s, &["cap_cpu_writes=2", if i==0 {"rnd_why=warmup"} else {"rnd_why=ok"}]);
+        }
+        let due = match case {
+            "busy" => quiet_tick(&m, &mut d, t, 11, "dev.first", true)?,
+            "switch" => quiet_tick(&m, &mut d, t, 11, "dev.next", false)?,
+            _ => {
+                if case=="missing" {fs::remove_file(m.0.root.join("proc/stat"))?;}
+                else {
+                    let mut stat=String::new();
+                    let count=match case {"partial"=>7, "extra"=>9, _=>8};
+                    for id in 0..count {
+                        let ticks=if case=="reset" && id==6 {"1 0 0 1"} else {"155 0 0 1145"};
+                        stat.push_str(&format!("cpu{id} {ticks}\n"));
+                    }
+                    m.put("proc/stat", &stat)?;
+                }
+                let sample = sf_sensors::Sample { stat_power:"on", power_mw:1500, temperature_milli:43000,
+                    measured_ms:Some(crate::service::elapsed_ms()), psi_pct:0, ..Default::default() };
+                d.sampled(&m.0, &Input {now:t+11_000, screen:Some(true), confirmed:true,
+                    source:"window".into(), package:Some("dev.first".into()), sample, overlay_valid:true, ..Input::default()}, true)?
+            }
+        };
+        contains_all(&due, &[&format!("rnd_why={why}"), "rnd_ev=0", "cap_cpu_writes=2"]);
+        m.check("1900800", "2112000", "600000000");
+        assert!(d.finish()?.is_empty());
+    }
     Ok(())
 }
 
@@ -832,6 +887,28 @@ fn random_evidence_flag_off_keeps_legacy_timer_only_behavior() -> io::Result<()>
     contains_all(&due, &["cpu_plan_6=1977600", "cpu_convergence_6=extra", "cap_cpu_writes=4"]);
     m.check("1785600", "1977600", "600000000");
     assert!(d.finish()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn evidence_never_blocks_hard_caps_or_reports_a_stale_success() -> io::Result<()> {
+    for (flag, why) in [("1", "inactive"), ("bad", "bad_config"), ("0\nCPUMAX_RANDOM_EVIDENCE=1", "bad_config")] {
+        let m = random_mirror(true)?;
+        let raw = fs::read_to_string(m.0.config())?;
+        fs::write(m.0.config(), format!("{raw}CPUMAX_RANDOM_EVIDENCE={flag}\n"))?;
+        let mut d = Daemon::claim(&m.0)?;
+        let t = mono_ms();
+        for i in 0..=12 {
+            let s = daily_at(&m, &mut d, t + i * 1000)?;
+            contains_all(&s, &[&format!("rnd_why={why}"), "rnd_ev=0", "cap_cpu_writes=2"]);
+            m.check("1900800", "2112000", "600000000");
+        }
+        m.put(&format!("{C}/policy0/scaling_max_freq"), "3628800")?;
+        let recap = daily_at(&m, &mut d, t+13_000)?;
+        contains_all(&recap, &["cpu_submitted_0=1", "cpu_submitted_6=0", "cap_cpu_writes=3"]);
+        m.check("1900800", "2112000", "600000000");
+        assert!(d.finish()?.is_empty());
+    }
     Ok(())
 }
 

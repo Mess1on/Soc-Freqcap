@@ -5,7 +5,7 @@ use sf_device::Policy;
 use std::fmt::Write;
 
 const HOLD_MS: i64 = 3000;
-const LOW_PCT: u32 = 30;
+pub(crate) const LOW_PCT: u32 = 30;
 type Stat = [Option<[u64; 8]>; 16];
 
 fn parse(text: &str) -> Option<Stat> {
@@ -61,6 +61,35 @@ fn load(old: &Stat, new: &Stat, mut mask: u32, average: bool) -> Option<u32> {
         sum.checked_div(count)
     } else {
         (count > 0).then_some(peak)
+    }
+}
+
+fn read_stat(p: &Paths) -> Option<Stat> {
+    let bytes = read_small(&p.root.join("proc/stat"), 1024 * 1024).ok()?;
+    parse(std::str::from_utf8(&bytes).ok()?)
+}
+
+// A short differential complements PSI (queueing) and the slower smart FSM.
+// A missing or reset member vetoes the extra step, even if its peers are idle.
+#[derive(Default)]
+pub(crate) struct QuietLoad(Option<(i64, u32, Stat)>);
+
+impl QuietLoad {
+    pub(crate) fn clear(&mut self) { self.0 = None; }
+
+    pub(crate) fn check(&mut self, p: &Paths, now: i64, mask: u32) -> Result<(), &'static str> {
+        if now <= 0 || mask == 0 { self.clear(); return Err("load_unknown"); }
+        let Some(stat) = read_stat(p) else { self.clear(); return Err("load_unknown"); };
+        // Do not silently exclude an online CPU if related_cpus was incomplete.
+        let covered = stat.iter().enumerate().all(|(i, v)| v.is_some() == (mask & (1 << i) != 0));
+        if !covered { self.clear(); return Err("load_unknown"); }
+        let (at, old_mask, old) = self.0.replace((now, mask, stat)).ok_or("warmup")?;
+        if old_mask != mask || !(100..=1500).contains(&now.saturating_sub(at)) {
+            return Err("warmup");
+        }
+        let peak = load(&old, &stat, mask, false).ok_or("load_unknown")?;
+        if peak >= LOW_PCT { return Err("cpu_busy"); }
+        Ok(())
     }
 }
 
@@ -178,10 +207,7 @@ impl Limiter {
             self.lost(input.now, "pressure");
             return;
         };
-        let stat = read_small(&p.root.join("proc/stat"), 1024 * 1024)
-            .ok()
-            .and_then(|v| parse(std::str::from_utf8(&v).ok()?));
-        let Some(stat) = stat else {
+        let Some(stat) = read_stat(p) else {
             self.lost(input.now, "sample_lost");
             return;
         };

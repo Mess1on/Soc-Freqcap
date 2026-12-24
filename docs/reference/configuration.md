@@ -292,7 +292,11 @@ PSI 争用、皮肤/外壳温也参与选档；ADPF 从 `/data/adb/soc_freqcap/a
 
 ### 智能模式会话学习（`FSM_LEARN`）
 
-学习按亮屏会话分桶，不在每拍随意调整：
+**R4 预览版**使用进程内单个学习模型，重启进程后重新开始，不从 `smart_learn.conf` 续读。`learn_origin=new` 表示本进程初始代，`env_change` 表示观测环境变更后的代次，`learn_gen` 是代号。环境变化时会话数清零，旧偏向减半，原证据分保留四分之一；只修改学习速度、权重或省电倾向不会换代。
+
+`learn_sessions` 是本代已提交的有效会话数（至少 60 秒、8 个样本）。`learn_observations` 是按时长、温度和历史衰减计算的证据分（0–4000），不是采样次数或节电百分比。`learn_note` 表示学习状态。配置无效使 `tuning` 快照缺失时，不发布这些值。
+
+**以下分桶、回退和持久化为旧版记录，不代表 R4 的实现。** 学习按亮屏会话分桶：
 
 分桶：`bucket = daypart*2 + 是否周末`，共 12 个。
 daypart 六段：睡(0-6) / 醒(6-9) / 上午(9-12) / 白天(12-17) / 傍晚(17-21) / 深夜(21-24)。
@@ -319,7 +323,7 @@ daypart 六段：睡(0-6) / 醒(6-9) / 上午(9-12) / 白天(12-17) / 傍晚(17-
 - 厂商软钳：headroom 可信且软钳时 +40，不去硬拼厂商热钳；
 - alpha 不再钳 0..1000，频率侧由 `fsm_scale_khz` 钳到 [本机最低, 本机峰值]。
 
-持久化：`run/smart_learn.conf` 原子替换，保留旧桶格式并附配置代际。`alpha` / `acnf` / `abkt` 分别是生效值、置信度与当前桶；`learn_gen` 与 `learn_note` 表示学习代际和结果；`learn_origin` 区分 `new`（本进程新模型）与 `env_change`（配置环境变化后已重置），`learn_sessions` / `learn_observations` 是已提交会话数和观测权重累计。
+旧版持久化：`run/smart_learn.conf` 原子替换，保留旧桶格式并附配置代际。`alpha` / `acnf` / `abkt` 分别是生效值、置信度与当前桶。
 智能监控中的整机放电量只积分明确放电、亮屏且模块日用工作的有效样本；会报告覆盖时长，读不到或中断不补零。它不是 CPU/GPU 分项，也不是任务能效结论。
 
 ### 旧版限频跟随下限（`CAP_MIN_FOLLOW`）
@@ -622,13 +626,15 @@ MediaProvider 的一套权限，root 写进去的文件应用侧未必读得到�
 
 ### 随机下压证据门控（`CPUMAX_RANDOM_EVIDENCE`，默认 0）
 
-`CPUMAX_RANDOM_EVIDENCE=1` 时，`CPUMAX_RANDOM_DROP_PCT` 的额外随机下压不再只看连续持有时间，还必须先有新鲜静载证据：
+只影响 `CPUMAX_RANDOM_DROP_PCT` 对应的**额外**下压，不改变普通超限回压、半差阶梯、游戏交权或已有请求的恢复边界。`CPUMAX_RANDOM_DROP_PCT=0` 时不会触发额外下压。开关缺省或 `0` 保留旧计时行为；`1` 要求：
 
-- 非充电放电（`stat_power` 为 `on` 或 `sensor`），且功耗/PSI 读数有效；
-- `/proc/pressure/cpu` 的 `some avg10` 换算值不超过 10%；
-- 智能模式还要求传感器快照新鲜（≤15 秒）、FSM 处于 `DEEP` 或 `LIGHT` 且 `fsmw=0`。
+- 亮屏日用同一前台，放电且 `stat_power=on`、功率为正。`sensor` 表示没有可用的功率，不放行。温度有效，采样时间按 `CLOCK_BOOTTIME` 校验，不能来自未来或超过 15 秒。
+- CPU PSI `some avg10` 按百分之一百分点比较，不超过 10.00%。低排队不等于低负载；还需两次 `/proc/stat` 差分覆盖策略成员，最忙单核低于 30%。首拍或计数中断先建立基准。
+- 智能模式另需 `DEEP` / `LIGHT`、`fsmw=0`、未处于临时放宽，且最近有效 CPU 样本也为轻载。
 
-任一条件不满足（包括读数未知、采样过期或负载偏高）都会清空本轮随机计时且不写入；恢复静载后需要重新连续满足 10 秒。`rnd_ev` 表示门控是否打开，`rnd_why` 给出 `ok` / `off` / `power_unknown` / `psi_unknown` / `psi_high` / `stale` / `busy_stage` / `waiting` / `charging`。默认 `0` 保持旧的时间触发行为；该门控只影响随机额外下压，不改变半差阶梯、回读和所有权检查。
+换应用、采样缺失或繁忙时丢弃本轮等待；重新满足条件后，在 `CPUMAX_RANDOM_WAIT_MIN_S` 到 `CPUMAX_RANDOM_WAIT_MAX_S` 间重新抽取等待时间（默认 10–60 秒）。仍需该簇连续持有并读回目标、存在合法频点且不触碰 Min。条件失效不会主动抬高已写的低上限。
+
+可用 `api.sh conf_set CPUMAX_RANDOM_EVIDENCE 1` 设置，批量保存、导出和导入也支持。仅接受 `0` / `1`；重复或损坏的文件赋值会阻止额外下压，不会回到旧计时。`rnd_ev=1` 只表示本帧静载证据通过，不证明任何簇已写入。`rnd_why` 说明本帧的判断；实际提交和回读看 `cpu_submitted_*` 与 `cpu_convergence_*`。
 
 ### 辅助调速器（`LIMITER`）
 

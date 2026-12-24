@@ -148,7 +148,7 @@ conf_read() {
 # 可写的键。区间在 cfg_set 里按键名分支，键增删时这里必须同步。
 KEYS='STRATEGY APP_SWITCH_TIER INTERVAL GAME_GRACE_SEC KERNEL_TUNE LIMITER LIMITER_APPS LIMITER_GAMES LIMITER_SAMPLE LIMITER_MARGIN LIMITER_SMOOTH LIMITER_PREFER GOV_UP_BIG GOV_DOWN_BIG GOV_UP_MID GOV_DOWN_MID GOV_UP_LITTLE GOV_DOWN_LITTLE GOV_WALT_FOLLOW FG_ACC CPU_PCT_BIG CPU_PCT_MID2 CPU_PCT_MID CPU_PCT_LITTLE CPU_MIN_PCT_BIG CPU_MIN_PCT_MID2 CPU_MIN_PCT_MID CPU_MIN_PCT_LITTLE GPU_PCT GPU_MIN_LOCK GPU_BOOST_OFF BG_LIGHT BIG_MIN BIG_OFFLINE CPU_MIN_LOCK CPU_FLOOR_M MIN_WINDOW_STEPS CAP_BACKEND SCREEN_UNCAP SCREEN_POLICY SOFF_INTERVAL SCREEN_STATE_PATH IDLE_CURRENT_MA IDLE_HOLD_CYCLE IDLE_INTERVAL WAKE_DELTA_MA BATT_CURRENT_PATH BATT_CURRENT_UNIT BOOT_FULL_S PSI_ADAPT PSI_GAIN PSI_STEP PSI_HOLD PSI_BACK TH_CAP TH_HIGH TH_LOW TH_STEP TH_MAX TH_BACK CHG_UNCAP CHG_PCT ADAPT_UP_MAX ADAPT_DOWN_MAX BATT_STEP BATT_LOW BATT_LOW_CUT BATT_CRIT BATT_CRIT_CUT FSM_CPU_DEEP_BIG FSM_CPU_DEEP_OTHER FSM_MIN_DEEP_BIG FSM_MIN_DEEP_OTHER FSM_GPU_DEEP FSM_CPU_LIGHT_BIG FSM_CPU_LIGHT_OTHER FSM_MIN_LIGHT_BIG FSM_MIN_LIGHT_OTHER FSM_GPU_LIGHT FSM_CPU_MOD_BIG FSM_CPU_MOD_OTHER FSM_MIN_MOD_BIG FSM_MIN_MOD_OTHER FSM_GPU_MOD FSM_CPU_HEAVY_BIG FSM_CPU_HEAVY_OTHER FSM_MIN_HEAVY_BIG FSM_MIN_HEAVY_OTHER FSM_GPU_HEAVY FSM_CPU_SUSTAIN_BIG FSM_CPU_SUSTAIN_OTHER FSM_MIN_SUSTAIN_BIG FSM_MIN_SUSTAIN_OTHER FSM_GPU_SUSTAIN FSM_CPU_GAME_BIG FSM_CPU_GAME_OTHER FSM_MIN_GAME_BIG FSM_MIN_GAME_OTHER FSM_GPU_GAME FSM_CPU_HI_IN FSM_CPU_HI_OUT FSM_CPU_MOD_IN FSM_CPU_MOD_OUT FSM_GPU_GAME_IN FSM_GPU_GAME_OUT FSM_GPU_HI_IN FSM_GPU_HI_OUT FSM_UP_S FSM_DOWN_S FSM_PAIR_S FSM_WARMUP_S FSM_DWELL_HEAVY_S FSM_DWELL_GAME_S FSM_DWELL_SUSTAIN_S FSM_THERMAL_HOLD_S FSM_TEMP_IN FSM_TEMP_OUT FSM_PSI_MOD FSM_PSI_HI FSM_SKIN_HI FSM_SKIN_LO FSM_ADPF_HI FSM_HR_SOFT FSM_HR_HARD FSM_GAME_HINT LOG_VERBOSE FSM_BOUNDS FSM_ALPHA FSM_CUR_HEAVY FSM_CUR_MOD FSM_LEARN FSM_LEARN_RATE PROBE_CADENCE QUIET_NIGHT QUIET_NIGHT_S IDLE_UCLAMP APP_PROFILE GAME_DND WIFI_PS CAMERA_HOLD CAMERA_HOLD_PCT CAMERA_HOLD_PKGS FSM_JOINT GAME_CPUSET_FIX AUTO_BATT BG_TRIM BG_TRIM_INTERVAL BOOT_TRIM CHARGE_SAVER COOL_PERF DRAIN_HIGH FSM_TICK_S QUIET_NIGHT_END QUIET_NIGHT_START SYS_TUNE'
 KEYS="$KEYS THREAD_ALLOC THREAD_ALLOC_GAME FAS_ENABLED PERF_STRENGTH KT_CPUSET KT_HISPEED KT_UP0 KT_UP1 KT_UP2 KT_UP3 KT_DN0 KT_DN1 KT_DN2 KT_DN3"
-KEYS="$KEYS FSM_BATTERY_BIAS FSM_LEARN_PROGRESS"
+KEYS="$KEYS FSM_BATTERY_BIAS FSM_LEARN_PROGRESS CPUMAX_RANDOM_EVIDENCE"
 FAS_TUNE_KEYS='FAS_MARGIN_60_X10 FAS_TARGET_PM FAS_CORRECT FAS_LOW_FPS FAS_OBSERVE'
 THREAD_TUNE_KEYS='THREAD_SCAN_SEC THREAD_DELAY_SEC THREAD_MAINT THREAD_IO THREAD_RENDER THREAD_WORK'
 KEYS="$KEYS $FAS_TUNE_KEYS $THREAD_TUNE_KEYS"
@@ -264,11 +264,12 @@ ensure_final_newline() {
 conf_put() {
   [ -f "$CONF" ] || : > "$CONF" || return 1
   case "$1" in
-    R4_OPT_*|GPU_BOOST_OFF|BIG_OFFLINE|BIG_MIN|KERNEL_TUNE|KT_CPUSET|LIMITER|KT_*|FAS_*|THREAD_*|STRATEGY|CPU_PCT_BIG|CPU_PCT_MID2|CPU_PCT_MID|CPU_PCT_LITTLE|GPU_PCT)
+    CPUMAX_RANDOM_EVIDENCE|R4_OPT_*|GPU_BOOST_OFF|BIG_OFFLINE|BIG_MIN|KERNEL_TUNE|KT_CPUSET|LIMITER|KT_*|FAS_*|THREAD_*|STRATEGY|CPU_PCT_BIG|CPU_PCT_MID2|CPU_PCT_MID|CPU_PCT_LITTLE|GPU_PCT)
       # 缩进或注释中的同名文本不能阻止写入；只有手动改百分比才清除相应的智能设置。
       awk -v k="$1" -v v="$2" '
         { line=$0
           sub(/^[[:space:]]+/,"",line)
+          if(k=="CPUMAX_RANDOM_EVIDENCE") sub(/^CPUMAX_RANDOM_EVIDENCE[[:space:]]+=/,k "=",line)
           if(k ~ /^(CPU_PCT_|GPU_PCT)/ && index(line,"AI_CAP_" k "=")==1) next;
           if(index(line,k "=")==1) { if(!seen++) print k "=" v; next }
           print }
@@ -392,8 +393,8 @@ st_status() {
   [ -n "$_hw" ] || die "DUMP" 3
   # 高级能力只能由状态文件声明，不能让硬件导出里的同名字段绕过白名单。
   case "$_hw" in
-    *fas_tune_api*|*r4_scene*|*scene_category*|*scene_stage*|*scene_core*|*ta_rules_*|*ta_custom*)
-      printf '%s\n' "$_hw" | sed -E '/^[[:space:]]*(fas_tune_api|r4_scene|scene_category|scene_stage|scene_core|ta_rules_api|ta_rules_count|ta_custom)[[:space:]]*=/d' ;;
+    *fas_tune_api*|*r4_scene*|*scene_category*|*scene_stage*|*scene_core*|*ta_rules_*|*ta_custom*|*rnd_*|*learn_*)
+      printf '%s\n' "$_hw" | sed -E '/^[[:space:]]*(fas_tune_api|r4_scene|scene_category|scene_stage|scene_core|ta_rules_api|ta_rules_count|ta_custom|rnd_ev|rnd_why|learn_origin|learn_sessions|learn_observations)[[:space:]]*=/d' ;;
     *) printf '%s\n' "$_hw" ;;
   esac
   _disabled=$(module_disabled && echo 1 || echo 0)
@@ -549,6 +550,11 @@ cfg_get() {
         next
       }
       if (t ~ /^R4_OPT_/) { if (++opt_count[t]==1) opt[t]=substr($0,i+1); next }
+      if (t ~ /^CPUMAX_RANDOM_EVIDENCE[[:space:]]*$/) {
+        if (sub(/[[:space:]]+$/, "", t) || ++seen_switch[t]>1 || substr($0,i+1) !~ /^[01]$/) invalid_switch[t]=1
+        val[t]=substr($0,i+1)
+        next
+      }
       if (t ~ /^FAS_OBSERVE[[:space:]]+$/) { invalid_switch["FAS_OBSERVE"]=1; next }
       if (t ~ /^(FAS_ENABLED|FAS_OBSERVE|THREAD_ALLOC|THREAD_ALLOC_GAME)$/) {
         val[t]=substr($0,i+1)
@@ -574,6 +580,10 @@ cfg_get() {
     }
     END {
       for (t in invalid_switch) val[t]=(t=="FAS_OBSERVE"?"1":"0")
+      # Never serialize damaged gate settings as 0 (which permits timer-only drops).
+      ev="CPUMAX_RANDOM_EVIDENCE"
+      if (invalid_switch[ev]) delete val[ev]
+      else if (mode=="ui" && !(ev in val)) val[ev]="0"
       if (invalid_switch["FAS_OBSERVE"]) val["FAS_ENABLED"]="0"
       for (t in tune_default) if (!tune_valid(t, val[t])) val[t] = tune_default[t]
       if (!strategies || val["FAS_ENABLED"] !~ /^1$/) val["FAS_ENABLED"] = "0"
@@ -656,7 +666,7 @@ cfg_set() {
       CPU_FLOOR_M)    [ "$_v" -ge 0 ] && [ "$_v" -le 10000000 ] || die "RANGE" ;;
       THREAD_ALLOC_GAME|THREAD_ALLOC) is_switch "$_v" || die "RANGE" ;;
       FAS_ENABLED)    is_switch "$_v" || die "RANGE" ;;
-      LIMITER)        is_switch "$_v" || die "RANGE" ;;
+      CPUMAX_RANDOM_EVIDENCE|LIMITER) is_switch "$_v" || die "RANGE" ;;
       LIMITER_APPS)   is_switch "$_v" || die "RANGE" ;;
       LIMITER_GAMES)  is_switch "$_v" || die "RANGE" ;;
       LIMITER_SAMPLE) [ "$_v" -ge 1 ] && [ "$_v" -le 3 ] || die "RANGE" ;;
@@ -847,7 +857,7 @@ cmd_conf_import_many() {
       SCENE_*) die BAD_KV ;;
     esac
     case "${_kv%%=*}" in
-      SCENE_*|STRATEGY|THREAD_*|FAS_ENABLED|FAS_OBSERVE|GPU_BOOST_OFF|BIG_OFFLINE|BIG_MIN|KERNEL_TUNE|KT_CPUSET|LIMITER)
+      CPUMAX_RANDOM_EVIDENCE|SCENE_*|STRATEGY|THREAD_*|FAS_ENABLED|FAS_OBSERVE|GPU_BOOST_OFF|BIG_OFFLINE|BIG_MIN|KERNEL_TUNE|KT_CPUSET|LIMITER)
         case "$_auth_keys" in *" ${_kv%%=*} "*) die BAD_KV ;; esac
         _auth_keys="$_auth_keys${_kv%%=*} " ;;
     esac
@@ -3307,7 +3317,7 @@ case "${1:-}" in
     for _k in $KEYS $SCENE_KEYS; do printf '%s\n' "$_k"; done ;;
   conf_set)
     case "${2:-}" in
-      SCENE_*|GPU_BOOST_OFF|BIG_OFFLINE|BIG_MIN|KERNEL_TUNE|KT_CPUSET|LIMITER|THREAD_ALLOC|THREAD_ALLOC_GAME|FAS_OBSERVE)
+      CPUMAX_RANDOM_EVIDENCE|SCENE_*|GPU_BOOST_OFF|BIG_OFFLINE|BIG_MIN|KERNEL_TUNE|KT_CPUSET|LIMITER|THREAD_ALLOC|THREAD_ALLOC_GAME|FAS_OBSERVE)
         [ "$#" -eq 3 ] || die BAD_ARGS
         cmd_conf_set_many "$2=$3" >/dev/null && printf 'OK %s=%s\n' "$2" "$3" ;;
       FAS_*|THREAD_*) [ "$#" -eq 3 ] || die BAD_ARGS; cfg_set "$2" "$3" ;;

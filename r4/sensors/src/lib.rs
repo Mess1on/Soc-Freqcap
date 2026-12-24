@@ -30,11 +30,11 @@ pub struct Tuning {
     pub weight: i32,
     pub confidence: i32,
     pub generation: u32,
-    /// In-memory provenance only: `new` or `env_change` (config environment
-    /// changed and the model was reset). No persisted model exists.
+    /// In-memory only. `env_change` retains a weakened prior, not a disk model.
     pub origin: &'static str,
-    /// Committed learning sessions and gross observation weight counters.
+    /// Completed sessions since the last observation environment change.
     pub sessions: i32,
+    /// Decayed evidence weight (0..=4000), not a raw sample count.
     pub observations: i32,
     pub note: &'static str,
     pub low_battery: bool,
@@ -198,6 +198,9 @@ impl Monitor {
             s.adpf = fs.adpf();
             fs.read("proc/pressure/cpu", 1024).and_then(|v| Pressure::parse(&v))
         } else { None };
+        // Keep the exact kernel hundredths even for smart mode or PSI_ADAPT=0.
+        // psi_pct remains the validity marker (-1) and the legacy rounded metric.
+        s.avg10x100 = pressure.map_or(0, |p| p.avg);
         s.psi_pct = pressure.map_or(-1, Pressure::percent);
         self.energy.tick(&fs, c, now_ms, screen_off, daily, &mut s);
         self.adapt.tick(c, now, active, pressure, &mut s);
