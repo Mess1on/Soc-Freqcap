@@ -72,10 +72,19 @@ fn read_stat(p: &Paths) -> Option<Stat> {
 // A short differential complements PSI (queueing) and the slower smart FSM.
 // A missing or reset member vetoes the extra step, even if its peers are idle.
 #[derive(Default)]
-pub(crate) struct QuietLoad(Option<(i64, u32, Stat)>);
+pub(crate) struct QuietLoad {
+    previous: Option<(i64, u32, Stat)>,
+    peaks: Option<(Stat, Stat)>,
+}
 
 impl QuietLoad {
-    pub(crate) fn clear(&mut self) { self.0 = None; }
+    pub(crate) fn clear(&mut self) { self.previous = None; self.peaks = None; }
+
+    /// Fresh peak for any policy mask from the last accepted differential.
+    pub(crate) fn peak(&self, mask: u32) -> Option<u32> {
+        let (old, new) = self.peaks?;
+        load(&old, &new, mask, false)
+    }
 
     pub(crate) fn check(&mut self, p: &Paths, now: i64, mask: u32) -> Result<(), &'static str> {
         if now <= 0 || mask == 0 { self.clear(); return Err("load_unknown"); }
@@ -83,12 +92,16 @@ impl QuietLoad {
         // Do not silently exclude an online CPU if related_cpus was incomplete.
         let covered = stat.iter().enumerate().all(|(i, v)| v.is_some() == (mask & (1 << i) != 0));
         if !covered { self.clear(); return Err("load_unknown"); }
-        let (at, old_mask, old) = self.0.replace((now, mask, stat)).ok_or("warmup")?;
+        let (at, old_mask, old) = self.previous.replace((now, mask, stat)).ok_or("warmup")?;
         if old_mask != mask || !(100..=1500).contains(&now.saturating_sub(at)) {
+            self.peaks = None;
             return Err("warmup");
         }
-        let peak = load(&old, &stat, mask, false).ok_or("load_unknown")?;
-        if peak >= LOW_PCT { return Err("cpu_busy"); }
+        if load(&old, &stat, mask, false).is_none() {
+            self.peaks = None;
+            return Err("load_unknown");
+        }
+        self.peaks = Some((old, stat));
         Ok(())
     }
 }

@@ -629,12 +629,12 @@ MediaProvider 的一套权限，root 写进去的文件应用侧未必读得到�
 只影响 `CPUMAX_RANDOM_DROP_PCT` 对应的**额外**下压，不改变普通超限回压、半差阶梯、游戏交权或已有请求的恢复边界。`CPUMAX_RANDOM_DROP_PCT=0` 时不会触发额外下压。开关缺省或 `0` 保留旧计时行为；`1` 要求：
 
 - 亮屏日用同一前台，放电且 `stat_power=on`、功率为正。`sensor` 表示没有可用的功率，不放行。温度有效，采样时间按 `CLOCK_BOOTTIME` 校验，不能来自未来或超过 15 秒。
-- CPU PSI `some avg10` 按百分之一百分点比较，不超过 10.00%。低排队不等于低负载；还需两次 `/proc/stat` 差分覆盖策略成员，最忙单核低于 30%。首拍或计数中断先建立基准。
-- 智能模式另需 `DEEP` / `LIGHT`、`fsmw=0`、未处于临时放宽，且最近有效 CPU 样本也为轻载。
+- CPU PSI `some avg10` 按百分之一百分点比较，不超过 10.00%。低排队不等于低负载；还需两次 `/proc/stat` 差分覆盖对应策略成员，且**该策略簇**最忙单核低于 30%。各簇分别判断：一个簇繁忙不会阻止其他空闲簇；所有簇都忙时全局 `rnd_why=cpu_busy`。首拍或计数中断先建立基准。
+- 智能模式另需 `DEEP` / `LIGHT`、`fsmw=0`、未处于临时放宽，且最近有效 CPU 样本也为有效（非负）。
 
-换应用、采样缺失或繁忙时丢弃本轮等待；重新满足条件后，在 `CPUMAX_RANDOM_WAIT_MIN_S` 到 `CPUMAX_RANDOM_WAIT_MAX_S` 间重新抽取等待时间（默认 10–60 秒）。仍需该簇连续持有并读回目标、存在合法频点且不触碰 Min。条件失效不会主动抬高已写的低上限。
+换应用、采样缺失或繁忙时丢弃本轮等待；重新满足条件后，在 `CPUMAX_RANDOM_WAIT_MIN_S` 到 `CPUMAX_RANDOM_WAIT_MAX_S` 间重新抽取等待时间（默认 10–60 秒）。仍需该簇连续持有并读回目标、存在合法频点且不触碰 Min。`CPUMAX_RANDOM_EVIDENCE=1` 下，确认的额外随机下压低 30% 以内会记为该簇的私有试降：后续公共证据失效、该簇负载反弹（最忙单核 ≥30%）、前台切换、目标变化或关闭/损坏门控时，按账本只撤回到试降前的基线（若当前正常目标更低则取更紧的目标），不抬到硬件峰值，也不越过厂商/温控已有的更低上限；撤回失败保留待确认，不继续叠加请求。`CPUMAX_RANDOM_EVIDENCE=0`（默认）不记录、不自动撤回，保持旧计时行为。
 
-可用 `api.sh conf_set CPUMAX_RANDOM_EVIDENCE 1` 设置，批量保存、导出和导入也支持。仅接受 `0` / `1`；重复或损坏的文件赋值会阻止额外下压，不会回到旧计时。`rnd_ev=1` 只表示本帧静载证据通过，不证明任何簇已写入。`rnd_why` 说明本帧的判断；实际提交和回读看 `cpu_submitted_*` 与 `cpu_convergence_*`。
+可用 `api.sh conf_set CPUMAX_RANDOM_EVIDENCE 1` 设置，批量保存、导出和导入也支持。仅接受 `0` / `1`；重复或损坏的文件赋值会阻止额外下压，不会回到旧计时。`rnd_ev=1` 表示本帧公共证据通过（仍可能有个别 `rnd_policy_<id>=cpu_busy`），不证明任何簇已写入。`rnd_why` 是全局静载原因；逐簇看 `rnd_policy_<policy_id>`：`trial`（已确认试降中）、`cpu_busy`、`external_lower`、`readback_pending`、`inactive`，或公共原因（`ok`/`warmup`/`power_unknown`/`psi_high` 等）。实际提交和回读看 `cpu_submitted_*` 与 `cpu_convergence_*`。
 
 ### 辅助调速器（`LIMITER`）
 

@@ -24,6 +24,9 @@ struct Readback<'a> {
     result: &'static str,
 }
 
+#[derive(Clone,Copy)]
+struct RandomTrial { base:i64, trial:i64, members:u32 }
+
 struct KinReadback<'a> {
     policies: &'a [Policy],
     rows: &'a [Readback<'a>],
@@ -165,8 +168,6 @@ fn quiet_sample(s: &sf_sensors::Sample, smart: bool, now: i64) -> Result<(), &'s
         if s.wait != 0 { return Err("waiting"); }
         if s.relief_mask != 0 { return Err("relief"); }
         if s.cpu_busy < 0 || s.peak < 0 { return Err("load_unknown"); }
-        let limit = crate::limiter::LOW_PCT as i32;
-        if s.cpu_busy.max(s.peak).max(s.cpu_weighted) >= limit { return Err("cpu_busy"); }
     }
     Ok(())
 }
@@ -239,6 +240,7 @@ pub struct Daemon {
     limiter:crate::limiter::Limiter,
     quiet:crate::limiter::QuietLoad,
     random_reason:&'static str,
+    random:[Option<RandomTrial>;16],
     temporary:[Option<i64>;16],
     min_state:&'static str,
     trial:crate::frame_control::Controller,
@@ -272,7 +274,7 @@ impl Daemon {
         let controls=crate::controls::Controls::discover(paths,&topology);
         let cfg=Config::load(paths)?;
         let started=mono_ms();
-        Ok(Self {owner,controls,threads,topology,limiter:Default::default(),temporary:[None;16],
+        Ok(Self {owner,controls,threads,topology,limiter:Default::default(),random:[None;16],temporary:[None;16],
             quiet:Default::default(),random_reason:"inactive",
             min_state:"off",trial:Default::default(),game_cap:None,session:None,selector:Selector::default(),scene:Scene::Recovery,e:engine,
             events:Watch::new(paths.root==std::path::Path::new("/")),fas:sf_fas::Observer::default(),stamp:None,cfg,started,tick:0,
@@ -309,6 +311,7 @@ impl Daemon {
     fn revoke(&mut self,p:&Paths)->io::Result<()> {
         self.action=ControlAction::Hold;
         self.plans.fill(CpuPlan::default());
+        self.random=[None;16];
         self.scene=Scene::Recovery;
         self.events.suspend();
         if self.owner.should_stop(){self.release_all(p)?;}
@@ -318,7 +321,7 @@ impl Daemon {
         self.action=ControlAction::Handoff;
         if !self.owner.alive(){return Err(io::ErrorKind::AlreadyExists.into());}
         self.events.suspend();self.cpu=[Report::default();16];self.gpu=Report::default();self.gpu_request=0;
-        self.plans=[CpuPlan::default();16];
+        self.plans=[CpuPlan::default();16];self.random=[None;16];
         self.retry_handoff=true;
         self.temporary=[None;16];self.game_cap=None;
         let left=self.e.handoff()?;
@@ -583,6 +586,44 @@ impl Daemon {
                 self.temporary[i]=None;
                 self.plans[i]=CpuPlan::default();
             }
+            let strict_now=self.cfg.cpumax_random_evidence == RandomEvidence::Required;
+            let extra_ok=eligible && !limiter_enabled && !requested && self.temporary[i].is_none();
+            let common_ok=extra_ok && evidence_ok;
+            let policy_peak=self.quiet.peak(policy.members);
+            let policy_ok=if strict_now {
+                common_ok && policy_peak.is_some_and(|v| v < crate::limiter::LOW_PCT)
+            } else { common_ok };
+            if !policy_ok {self.plans[i].clear_dwell();}
+            // Return only our own previously confirmed random drop. After a
+            // policy becomes busy, evidence is lost, the goal changes or the
+            // strict mode is disabled, retract to the old baseline (or a
+            // tighter new goal), never above it and never to hardware peak.
+            if let Some(old)=self.random[i] {
+                let same=old.base==target && old.members==policy.members;
+                if !(strict_now && policy_ok && same) {
+                    let goal=if target<=0 || old.base<=target {
+                        old.base
+                    } else if target>old.trial { target } else { 0 };
+                    if goal==0 || goal<=old.trial {
+                        // The new normal target already covers the old trial;
+                        // let ordinary patrol lower or match without raising.
+                        self.random[i]=None;
+                        self.plans[i].clear_dwell();
+                    } else {
+                        if !self.before_submit(p)? {return Ok(());}
+                        if self.e.withdraw_cpu(policy.id,old.trial,goal)? {
+                            self.random[i]=None;
+                            self.plans[i]=CpuPlan::default();
+                            self.cpu[i]=Report::idle(target,if goal==target {"matched"} else {"lower"});
+                            continue;
+                        } else {
+                            self.cpu[i]=Report::idle(old.trial,"pending");
+                            self.plans[i].clear_dwell();
+                            continue;
+                        }
+                    }
+                }
+            }
             if target<=0 {
                 self.plans[i]=CpuPlan::default();
                 self.cpu[i]=Report::idle(target,"floor");
@@ -593,10 +634,7 @@ impl Daemon {
             }
             // A local trial owns its whole step. When merely monitoring,
             // keep ordinary half steps but never arm a second (random) drop.
-            let extra_ok=eligible && !limiter_enabled && !requested && self.temporary[i].is_none();
-            let random_ok=extra_ok && evidence_ok;
-            if !random_ok {self.plans[i].clear_dwell();}
-            let gate=Gate{half_step:eligible && trial.is_none(), random:random_ok};
+            let gate=Gate{half_step:eligible && trial.is_none(), random:policy_ok};
             let proposal=self.plans[i].propose(&self.cfg,&policy,target,now,gate,
                                                 || self.e.holding_cpu(policy.id,target));
             self.cpu[i]=match proposal {
@@ -607,6 +645,13 @@ impl Daemon {
                     let r=if park {self.e.park_peak(policy.id)?}
                         else {self.e.patrol_cpu(policy.id,target,half_step,extra)?};
                     if trial.is_some() && r.submitted {self.temporary[i]=trial;}
+                    if strict_now {
+                        if let Some(x)=extra {
+                            if r.submitted && r.actual==Some(x) && self.e.owns_cpu_request(policy.id) {
+                                self.random[i]=Some(RandomTrial{base:target,trial:x,members:policy.members});
+                            }
+                        }
+                    }
                     if park {self.min_state=if r.actual==Some(target){"active"}else{Report::gpu(target,r).result};}
                     self.events.stats.cpu+=u64::from(r.submitted);
                     self.plans[i].record(&self.cfg,&policy,now,gate,r,
@@ -754,9 +799,14 @@ impl Daemon {
         let ev=if self.action != ControlAction::Apply && self.cfg.cpumax_random_evidence == RandomEvidence::Required {
             "inactive"
         } else { self.random_reason };
-        let _=writeln!(out,"rnd_ev={}\nrnd_why={ev}",u8::from(ev=="ok"));
         self.threads.status(&mut out);
         let (policies,states)=self.e.patrol_snapshot()?;
+        let all_busy=self.cfg.cpumax_random_evidence==RandomEvidence::Required
+            && self.action==ControlAction::Apply && ev=="ok" && !policies.is_empty()
+            && policies.iter().all(|p|self.quiet.peak(p.members)
+                .is_some_and(|v|v>=crate::limiter::LOW_PCT));
+        let (ev_num,ev_why)=if all_busy {(0,"cpu_busy")} else {(u8::from(ev=="ok"),ev)};
+        let _=writeln!(out,"rnd_ev={ev_num}\nrnd_why={ev_why}");
         let mut rows=Vec::with_capacity(policies.len());
         for (p,state) in policies.iter().zip(states) {
             let id=p.id as usize;
@@ -768,6 +818,16 @@ impl Daemon {
                 (true,"lower") if max<=0 || max>=goal=>"unconfirmed",(_,result)=>result,
             };
             let _=writeln!(out,"cpu_goal_{id}={goal}\ncpu_result_{id}={result}\ncpu_min_khz_{id}={}\ncpu_max_khz_{id}={max}\ncpu_cur_khz_{id}={}\ncpucur_{id}={max}",state.min_khz.unwrap_or(0),state.cur_khz.unwrap_or(0));
+            if self.cfg.cpumax_random_evidence == RandomEvidence::Required {
+                let why=if !active {"inactive"}
+                    else if result=="pending"||result=="unconfirmed" {"readback_pending"}
+                    else if let Some(old)=self.random[id] {
+                        if max==old.trial {"trial"} else if max<old.trial {"external_lower"} else {"readback_pending"}
+                    } else if result=="lower" {"external_lower"}
+                    else if self.quiet.peak(p.members).is_some_and(|v| v >= crate::limiter::LOW_PCT) {"cpu_busy"}
+                    else {self.random_reason};
+                let _=writeln!(out,"rnd_policy_{id}={why}");
+            }
             rows.push(Readback{policy:p,state,goal,result});
         }
         let gpu=self.e.gpu().ok().flatten();
@@ -847,7 +907,9 @@ mod tests {
         assert_eq!(check(Sample { fsm: 2, ..s }), Err("busy_stage"));
         assert_eq!(check(Sample { wait: 1, ..s }), Err("waiting"));
         assert_eq!(check(Sample { cpu_busy: -1, ..s }), Err("load_unknown"));
-        assert_eq!(check(Sample { peak: 30, ..s }), Err("cpu_busy"));
+        // Per-policy busy is checked against the fresh /proc/stat differential;
+        // this common validator only rejects missing/invalid smart load fields.
+        assert_eq!(check(Sample { peak: 30, ..s }), Ok(()));
         assert_eq!(check(Sample { relief_mask: 1, ..s }), Err("relief"));
         assert_eq!(quiet_sample(&Sample{ measured_ms: Some(0), ..s }, true, 0), Err("stale"));
     }
