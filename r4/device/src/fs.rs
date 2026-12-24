@@ -28,6 +28,47 @@ pub(crate) fn decimal(text: &str) -> io::Result<i64> {
     text.parse().map_err(|_| invalid())
 }
 
+/// Parse a Linux boot UUID (with or without hyphens) into 16 raw bytes.
+/// Case is normalised; anything except 32 hex digits is invalid, never zero.
+pub(crate) fn boot_id(text: &str) -> io::Result<[u8; 16]> {
+    let mut out = [0u8; 16];
+    let mut nibbles = 0usize;
+    for b in text.bytes() {
+        if b == b'-' {
+            continue;
+        }
+        let v = match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            b'A'..=b'F' => b - b'A' + 10,
+            _ => return Err(invalid()),
+        };
+        if nibbles >= 32 {
+            return Err(invalid());
+        }
+        if nibbles & 1 == 0 {
+            out[nibbles / 2] = v << 4;
+        } else {
+            out[nibbles / 2] |= v;
+        }
+        nibbles += 1;
+    }
+    if nibbles != 32 || out.iter().all(|&b| b == 0) {
+        return Err(invalid());
+    }
+    Ok(out)
+}
+
+pub(crate) fn boot_hex(id: &[u8; 16]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(32);
+    for b in id {
+        s.push(HEX[(b >> 4) as usize] as char);
+        s.push(HEX[(b & 15) as usize] as char);
+    }
+    s
+}
+
 pub(crate) fn optional<T>(r: io::Result<T>) -> io::Result<Option<T>> {
     match r {
         Ok(v) => Ok(Some(v)),
@@ -197,6 +238,20 @@ impl Root {
 
     pub fn number(&self, path: &str) -> io::Result<i64> {
         number(&self.file(path, libc::O_RDONLY)?)
+    }
+
+    pub fn is_live(&self) -> bool {
+        self.live
+    }
+
+    /// `/proc/sys/kernel/random/boot_id`. Missing is reported separately
+    /// so callers can fail closed on the live root and tolerate old fixtures.
+    pub fn boot_id(&self) -> io::Result<Option<[u8; 16]>> {
+        let Some(text) = optional(self.text("/proc/sys/kernel/random/boot_id", 64))? else {
+            return Ok(None);
+        };
+        let text = text.trim_end_matches(['\r', '\n']);
+        boot_id(text).map(Some)
     }
 
     pub fn node(&self, path: &str) -> io::Result<Node> {

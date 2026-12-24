@@ -6,8 +6,9 @@
 //! Only the daemon holding socfreqd.lock may call mutating methods. The first
 //! mutation also locks the private journal directory until Engine is dropped.
 //!
-//! 1. Call `recover()` at startup. Retry `handoff()` for residual records;
-//!    `only_masked()` permits game entry, not forgetting the journal.
+//! 1. Call `recover()`/`handoff()` at startup. Rows carry the boot UUID in
+//!    which their `before` baseline was captured: another boot retires them
+//!    without a write; `handoff_report()` classifies matched/released rows.
 //! 2. Use `topology()`, `cpu(id)`, `gpu()` for read-only sampling. In normal
 //!    state only, pass each fresh policy ceiling to `apply_cpu(id, khz)` or
 //!    `apply_gpu(hz)`. One write at most; never pass a Cur sample as a cap.
@@ -92,6 +93,43 @@ impl Pending {
     }
 }
 
+/// Last non-empty handoff's row outcomes. `submitted` rows are still journaled
+/// and count as settling; `unresolved` covers rows retained for other reasons.
+/// Retired rows are no longer in the journal. Counters are per Engine process.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HandoffReport {
+    pub submitted: u32,
+    pub matched: u32,
+    pub external_overridden: u32,
+    pub released: u32,
+    pub stale_boot: u32,
+    pub unresolved: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Receipt { Matched, ExternalOverridden, Released, StaleBoot }
+
+enum Release {
+    Retired(Receipt),
+    Pending { submitted: bool },
+}
+
+impl HandoffReport {
+    fn add(&mut self, receipt: Receipt) {
+        let slot = match receipt {
+            Receipt::Matched => &mut self.matched,
+            Receipt::ExternalOverridden => &mut self.external_overridden,
+            Receipt::Released => &mut self.released,
+            Receipt::StaleBoot => &mut self.stale_boot,
+        };
+        *slot = slot.saturating_add(1);
+    }
+    fn pending(&mut self, submitted: bool) {
+        let slot = if submitted { &mut self.submitted } else { &mut self.unresolved };
+        *slot = slot.saturating_add(1);
+    }
+}
+
 pub struct Engine {
     root: Root,
     journal: Journal,
@@ -101,17 +139,26 @@ pub struct Engine {
     samples: [Option<cpu::Sample>; 16],
     gpu_retry: i64,
     gpu_errors: u8,
+    handoff: HandoffReport,
 }
 
 impl Engine {
     pub fn new(root: &Path) -> io::Result<Self> {
         let root = Root::new(root)?;
         let journal = Journal::load(&root)?;
+        if root.is_live() && journal.boot.is_none() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "boot_id unavailable"));
+        }
         Ok(Self {
             startup: !journal.rows.is_empty(), root, journal,
             screen_off: false, resume_at: 0, samples: [None; 16],
-            gpu_retry: 0, gpu_errors: 0,
+            gpu_retry: 0, gpu_errors: 0, handoff: HandoffReport::default(),
         })
+    }
+
+    /// Receipts for the last non-empty handoff while this Engine is alive.
+    pub fn handoff_report(&self) -> HandoffReport {
+        self.handoff
     }
 
     // Gate off-screen patrols by a pre-existing confirmed request per axis.
@@ -152,10 +199,19 @@ impl Engine {
         self.gpu_retry = 0;
         self.gpu_errors = 0;
         self.journal.lock(&self.root)?;
-        for row in self.journal.rows.clone() {
-            if self.restore(&row)? {
-                self.journal.set(&self.root, &row.path, None)?;
+        let rows = self.journal.rows.clone();
+        if !rows.is_empty() {
+            let mut report = HandoffReport::default();
+            for row in rows {
+                match self.restore(&row, true)? {
+                    Release::Retired(receipt) => {
+                        self.journal.set(&self.root, &row.path, None)?;
+                        report.add(receipt);
+                    }
+                    Release::Pending { submitted } => report.pending(submitted),
+                }
             }
+            self.handoff = report;
         }
         self.startup = false;
         Ok(self.pending())
@@ -241,22 +297,58 @@ impl Engine {
         Ok(Outcome { status, target, actual, submitted })
     }
 
-    /// true means authorization is exhausted and the record may be retired.
-    fn restore(&mut self, original: &Row) -> io::Result<bool> {
+    /// Retired means authorization is exhausted and the record may be removed.
+    /// Drain mode classifies external overwrites and boot generations for the
+    /// handoff receipt; withdrawal mode keeps the old conservative behavior.
+    fn restore(&mut self, original: &Row, draining: bool) -> io::Result<Release> {
         if original.obsolete() {
-            return Ok(true);
+            return Ok(Release::Retired(Receipt::Released));
         }
-        let Some(row) = original.prior() else { return Ok(true) };
+        if draining {
+            if let Some(want) = original.boot {
+                match self.journal.boot {
+                    Some(now) if now == want => {}
+                    Some(_) => return Ok(Release::Retired(Receipt::StaleBoot)),
+                    None => return Ok(Release::Pending { submitted: false }),
+                }
+            }
+        }
+        let Some(row) = original.prior() else {
+            return Ok(Release::Retired(Receipt::Released));
+        };
         if &row != original {
             self.journal.set(&self.root, &row.path, Some(row.clone()))?;
         }
         if !row.valid() {
-            return Ok(false);
+            return Ok(Release::Pending { submitted: false });
         }
-        let Ok(node) = self.root.node(&row.path) else { return Ok(false) };
+        let Ok(node) = self.root.node(&row.path) else {
+            return Ok(Release::Pending { submitted: false });
+        };
+        if row.cpu && !(1..=cpu::MAX).contains(&node.raw) {
+            return Ok(Release::Pending { submitted: false });
+        }
+        if draining && node.id != row.id {
+            // A replaced node no longer carries our value or identity.
+            return Ok(Release::Retired(Receipt::Released));
+        }
         match row.observe(node) {
-            Observation::Wait => return Ok(false),
-            Observation::Lost => return Ok(true),
+            Observation::Wait if draining => {
+                if row.awaiting_readback(node) {
+                    return Ok(Release::Pending { submitted: true });
+                }
+                if row.masked(node.raw) {
+                    // A same-identity value below our own request is an external
+                    // clamp (thermal/vendor). Never raise it to our old baseline.
+                    return Ok(Release::Retired(Receipt::ExternalOverridden));
+                }
+                return Ok(Release::Pending { submitted: false });
+            }
+            Observation::Wait => return Ok(Release::Pending { submitted: false }),
+            Observation::Lost if draining => {
+                return Ok(Release::Retired(Receipt::ExternalOverridden));
+            }
+            Observation::Lost => return Ok(Release::Retired(Receipt::Released)),
             Observation::Owned => {}
         }
         // Only the last confirmed request on the original node authorizes a
@@ -270,10 +362,29 @@ impl Engine {
             }
         });
         if result.is_err() {
-            return Ok(false);
+            return Ok(Release::Pending { submitted: false });
         }
-        let Some(got) = self.readback(&row.path, node, row.cpu) else { return Ok(false) };
-        Ok(got.raw == row.before || (row.cpu && got.raw > row.wanted))
+        let Some(got) = self.readback(&row.path, node, row.cpu) else {
+            return Ok(Release::Pending { submitted: draining });
+        };
+        if draining {
+            return Ok(if got.raw == row.before {
+                Release::Retired(Receipt::Matched)
+            } else if got.raw == row.wanted {
+                // The complete write returned but the old requested value is
+                // still visible: keep it as a submitted, unresolved row.
+                Release::Pending { submitted: true }
+            } else {
+                // Any other same-identity value after our write was supplied
+                // by an external owner (including a lower thermal/vendor cap).
+                Release::Retired(Receipt::ExternalOverridden)
+            });
+        }
+        Ok(if got.raw == row.before || (row.cpu && got.raw > row.wanted) {
+            Release::Retired(Receipt::Matched)
+        } else {
+            Release::Pending { submitted: true }
+        })
     }
 }
 

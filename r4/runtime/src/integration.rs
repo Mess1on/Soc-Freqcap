@@ -26,6 +26,7 @@ impl Mirror {
         m.put("data/adb/soc_freqcap/games.txt","dev.game\n")?;
         m.put("data/adb/soc_freqcap/app_modes.conf","dev.full=full\n")?;
         m.put("proc/sys/walt/sched_high_perf_cluster_freq_cap","1234567 2147483647\n")?;
+        m.put("proc/sys/kernel/random/boot_id","11111111-2222-3333-4444-555555555555\n")?;
         fs::create_dir_all(m.0.runtime.parent().unwrap())?;
         Ok(m)
     }
@@ -80,8 +81,11 @@ fn r3_downonly_then_game_and_full()->io::Result<()>{
         let off=m.tick(&mut d,scene,900)?;
         let expected=if scene=="dev.game" {"state=game\nreason=game\n"} else {"state=full\nreason=app_full\n"};
         assert!(off.contains(expected) && off.contains("cap_events=off\n"));
+        // External lower MAX0 is retired as overridden, never raised by handoff;
+        // CPU6 and GPU still restore to their exact baselines.
+        contains_all(&off,&["handoff_pending=0","handoff_external_overridden=1","handoff_matched=2"]);
         m.check("1536000","4608000","900000000");
-        m.put(&format!("{C}/policy0/scaling_max_freq"),"1900800")?;
+        m.put(&format!("{C}/policy0/scaling_max_freq"),"3628800")?;
         assert!(d.finish()?.is_empty());
         m.check("3628800","4608000","900000000");
     } Ok(())
@@ -1167,5 +1171,25 @@ fn strict_smart_cluster_busy_retracts_only_busy_cluster() -> io::Result<()> {
     m.check("1785600", "2112000", "600000000");
     assert!(d.finish()?.is_empty());
     m.check("3628800", "4608000", "900000000");
+    Ok(())
+}
+
+#[test]
+fn stale_boot_rows_are_audited_without_writing_on_claim() -> io::Result<()> {
+    let m = Mirror::new()?;
+    {
+        let mut d = Daemon::claim(&m.0)?;
+        m.tick(&mut d, "dev.daily", 0)?;
+        m.check("1900800", "2112000", "600000000");
+    }
+    m.put("proc/sys/kernel/random/boot_id", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\n")?;
+    let mut d = Daemon::claim(&m.0)?;
+    assert_eq!(d.device().handoff_report().stale_boot, 3);
+    // No row from the previous boot writes its old baseline back.
+    m.check("1900800", "2112000", "600000000");
+    let status = m.tick(&mut d, "dev.daily", 100)?;
+    contains_all(&status, &["handoff_pending=0", "handoff_stale_boot=3", "handoff_matched=0"]);
+    m.check("1900800", "2112000", "600000000");
+    drop(d);
     Ok(())
 }

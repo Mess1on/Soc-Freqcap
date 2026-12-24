@@ -636,6 +636,23 @@ MediaProvider 的一套权限，root 写进去的文件应用侧未必读得到�
 
 可用 `api.sh conf_set CPUMAX_RANDOM_EVIDENCE 1` 设置，批量保存、导出和导入也支持。仅接受 `0` / `1`；重复或损坏的文件赋值会阻止额外下压，不会回到旧计时。`rnd_ev=1` 表示本帧公共证据通过（仍可能有个别 `rnd_policy_<id>=cpu_busy`），不证明任何簇已写入。`rnd_why` 是全局静载原因；逐簇看 `rnd_policy_<policy_id>`：`trial`（已确认试降中）、`cpu_busy`、`external_lower`、`readback_pending`、`inactive`，或公共原因（`ok`/`warmup`/`power_unknown`/`psi_high` 等）。实际提交和回读看 `cpu_submitted_*` 与 `cpu_convergence_*`。
 
+### 交还回执与启动代次（`handoff_*`，默认只读诊断）
+
+账本行的 `before` 值绑定写入时的启动身份 `/proc/sys/kernel/random/boot_id`。同一启动代次内重启守护可按账本恢复基线；代次不一致的旧行只作为核对回执退役，不向任何节点写回。生产根缺少或无法解析 boot id 时守护启动失败（fail-closed）；测试镜像允许缺省，此时沿用旧格式行为。升级前写入的无 boot id 旧行仍按原规则恢复，不被当作跨代记录。
+
+每次非空交还按行分类，状态文件给出最近一次非空交还的计数（直到下一次非空交还覆盖；重启进程后从零开始）：
+
+| 字段 | 含义 |
+|---|---|
+| `handoff_submitted` | 已提交恢复写但仍等待读回（同一 `previous` 值或读回不可用）；行保留，计入 `cap_pending` / `pending` |
+| `handoff_matched` | 恢复写后读回精确等于该行 `before` 基线；行退役 |
+| `handoff_external_overridden` | 同一节点身份下，节点值已被外部改写：低于原请求（温控/厂商压住）、介于原请求与基线之间，或高于请求；行退役，**不写回基线** |
+| `handoff_released` | 节点身份已改变、节点结构已丢失，或旧记录/无效前身无需写回；行退役 |
+| `handoff_stale_boot` | 行写入于其他启动代次；行退役，不写回 |
+| `handoff_unresolved` | 其他仍保留的行（例如节点暂时不可读、有 boot id 但当前 boot 不可读、旧格式缺身份）；计入 pending |
+
+`handoff_external_overridden` 优先于等待：若外部已把上限压到请求值以下，交还不再把它误判为“自己未完成”，也不会抬高它去抢回基线。`handoff_submitted` 仅在恢复写确实返回成功且读回仍显示原值时计数。`handoff_pending=0` 表示当前没有未退役行；原 `handoff_pending` 字段含义不变，新增字段只作只读诊断。API `status` 会把上述字段与旧字段一起透传，硬件 `export` 的同名键被过滤。
+
 ### 辅助调速器（`LIMITER`）
 
 | 键 | 默认 | 说明 |

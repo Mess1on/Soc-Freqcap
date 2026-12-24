@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 use crate::fs::{decimal, invalid, now_ms, optional, Id, Node, Reader, Root};
-use crate::{Engine, Outcome, Status};
+use crate::{Engine, Outcome, Release, Status};
 use std::io;
 
 mod plan;
@@ -382,7 +382,7 @@ impl Engine {
         // sync() has now confirmed the staged baseline, not the older trial.
         if row.wanted != trial { return Ok(row.wanted == base); }
         if base >= row.before || base <= 0 {
-            if !self.restore(&row)? { return Ok(false); }
+            if !matches!(self.restore(&row, false)?, Release::Retired(_)) { return Ok(false); }
             self.journal.set(&self.root, &path, None)?;
             return Ok(true);
         }

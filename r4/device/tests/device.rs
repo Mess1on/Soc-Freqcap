@@ -22,7 +22,9 @@ impl Fixture {
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!("sf-device-{}-{n}", std::process::id()));
         fs::DirBuilder::new().mode(0o700).create(&path)?;
-        Ok(Self(path.canonicalize()?))
+        let fixture = Self(path.canonicalize()?);
+        fixture.put("proc/sys/kernel/random/boot_id", "11111111-2222-3333-4444-555555555555\n")?;
+        Ok(fixture)
     }
 
     fn put(&self, path: &str, text: &str) -> io::Result<()> {
@@ -150,20 +152,23 @@ fn lower_matched_floor_and_msm_never_claimed() -> io::Result<()> {
 }
 
 #[test]
-fn masked_then_visible_after_restart() -> io::Result<()> {
+fn external_lower_override_retires_without_raising() -> io::Result<()> {
     let f = Fixture::cpu()?;
     let mut e = f.engine()?;
     assert!(e.apply_cpu(0, 2227200)?.submitted);
     assert!(e.apply_cpu(0, 1900800)?.submitted);
     f.put(MAX0, "1700000")?;
-    assert!(e.handoff()?.only_masked());
+    // Same node, lower than our requested cap: external thermal/vendor owns it.
+    assert!(e.handoff()?.is_empty());
+    assert_eq!(e.handoff_report().external_overridden, 1);
+    assert_eq!((e.handoff_report().submitted, e.handoff_report().matched), (0, 0));
+    assert!(!e.owns_cpu_request(0));
+    assert_eq!(f.read(MAX0)?, "1700000");
+    assert!(!f.0.join(JOURNAL).exists());
     drop(e);
     let mut e = f.engine()?;
-    assert!(e.recover()?.only_masked());
+    assert!(e.recover()?.is_empty());
     assert_eq!(f.read(MAX0)?, "1700000");
-    f.put(MAX0, "1900800")?;
-    assert!(e.handoff()?.is_empty());
-    assert_eq!(f.read(MAX0)?, "3628800\n");
     Ok(())
 }
 
@@ -442,3 +447,109 @@ fn direct_cap_claims_legal_off_peak_max_and_restores_it() -> io::Result<()> {
     Ok(())
 }
 
+
+#[test]
+fn boot_generation_binds_baseline_and_stale_boot_never_writes() -> io::Result<()> {
+    let f = Fixture::cpu()?;
+    let boot = "proc/sys/kernel/random/boot_id";
+    let mut e = f.engine()?;
+    assert_eq!(e.apply_cpu(0, 1900800)?.status, Status::Applied);
+    assert!(f.read(JOURNAL)?.contains("11111111222233334444555555555555"), "journal={:?}", f.read(JOURNAL));
+    drop(e);
+    // Same boot: a new process may restore the recorded baseline.
+    let mut e = f.engine()?;
+    assert!(e.recover()?.is_empty());
+    assert_eq!(e.handoff_report().matched, 1);
+    assert_eq!(f.read(MAX0)?.trim(), "3628800");
+    drop(e);
+    {
+        let mut e = f.engine()?;
+        assert_eq!(e.apply_cpu(0, 1900800)?.status, Status::Applied);
+    }
+    // Reboot: a stale journal row is retired for audit only, never written.
+    f.put(boot, "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\n")?;
+    let mut e = f.engine()?;
+    assert!(e.recover()?.is_empty());
+    assert_eq!(e.handoff_report().stale_boot, 1);
+    assert_eq!((e.handoff_report().matched, e.handoff_report().released), (0, 0));
+    assert_eq!(f.read(MAX0)?.trim(), "1900800");
+    assert!(!f.0.join(JOURNAL).exists());
+    Ok(())
+}
+
+#[test]
+fn boot_unknown_keeps_row_and_malformed_boot_fails_closed() -> io::Result<()> {
+    let f = Fixture::cpu()?;
+    let boot = "proc/sys/kernel/random/boot_id";
+    assert_eq!(f.engine()?.apply_cpu(0, 1900800)?.status, Status::Applied);
+    fs::remove_file(f.0.join(boot))?;
+    let mut e = f.engine()?;
+    assert_eq!(e.recover()?.records, 1);
+    assert_eq!(e.handoff_report().unresolved, 1);
+    assert_eq!(e.handoff_report().matched, 0);
+    assert_eq!(f.read(MAX0)?.trim(), "1900800");
+    assert!(f.read(JOURNAL)?.contains("11111111222233334444555555555555"), "journal={:?}", f.read(JOURNAL));
+    drop(e);
+    f.put(boot, "11111111-2222-3333-4444-555555555555\n")?;
+    let mut e = f.engine()?;
+    assert!(e.recover()?.is_empty());
+    assert_eq!(e.handoff_report().matched, 1);
+    assert_eq!(f.read(MAX0)?.trim(), "3628800");
+    for bad in ["not-a-boot-id\n", "00000000-0000-0000-0000-000000000000\n"] {
+        f.put(boot, bad)?;
+        assert!(f.engine().is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn external_value_between_request_and_baseline_retires_as_overridden() -> io::Result<()> {
+    let f = Fixture::cpu()?;
+    let mut e = f.engine()?;
+    assert_eq!(e.apply_cpu(0, 1900800)?.status, Status::Applied);
+    f.put(MAX0, "2227200")?;
+    assert!(e.handoff()?.is_empty());
+    let r = e.handoff_report();
+    assert_eq!((r.external_overridden, r.matched, r.submitted), (1, 0, 0));
+    assert_eq!(f.read(MAX0)?.trim(), "2227200");
+    assert!(!e.owns_cpu_request(0));
+    Ok(())
+}
+
+#[test]
+fn replaced_node_is_released_without_touching_the_new_node() -> io::Result<()> {
+    let f = Fixture::cpu()?;
+    let mut e = f.engine()?;
+    assert_eq!(e.apply_cpu(0, 1900800)?.status, Status::Applied);
+    let replacement = "sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq.new";
+    f.put(replacement, "1900800\n")?;
+    fs::rename(f.0.join(replacement), f.0.join(MAX0))?;
+    assert!(e.handoff()?.is_empty());
+    let r = e.handoff_report();
+    assert_eq!((r.released, r.matched, r.external_overridden), (1, 0, 0));
+    assert_eq!(f.read(MAX0)?.trim(), "1900800");
+    assert!(!f.0.join(JOURNAL).exists());
+    Ok(())
+}
+
+#[test]
+fn submitted_restore_stays_pending_until_readback_matches_baseline() -> io::Result<()> {
+    let f = Fixture::cpu()?;
+    f.put(MAX0, "2112000\n")?;
+    let m = fs::metadata(f.0.join(MAX0))?;
+    let line = format!("/{MAX0} 3628800 2112000 1900800 1 9000000000000 {} {} 11111111222233334444555555555555\n",
+        m.dev(), m.ino());
+    f.put(JOURNAL, &line)?;
+    let mut e = f.engine()?;
+    assert_eq!(e.recover()?.records, 1, "journal={:?} report={:?}", f.read(JOURNAL), e.handoff_report());
+    let r = e.handoff_report();
+    assert_eq!((r.submitted, r.matched, r.unresolved), (1, 0, 0));
+    assert_eq!(e.pending().settling, 1);
+    assert_eq!(f.read(MAX0)?.trim(), "2112000");
+    f.put(MAX0, "1900800\n")?;
+    assert!(e.handoff()?.is_empty());
+    let r = e.handoff_report();
+    assert_eq!((r.submitted, r.matched), (0, 1));
+    assert_eq!(f.read(MAX0)?.trim(), "3628800");
+    Ok(())
+}

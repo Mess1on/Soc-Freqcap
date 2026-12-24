@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 //! `caps.saved` stores logical Android paths, never a fixture prefix.
-use crate::fs::{decimal, invalid, now_ms, open, optional, read, Id, Node, Root};
+use crate::fs::{boot_hex, boot_id, decimal, invalid, now_ms, open, optional, read, Id, Node, Root};
 use crate::{cpu, gpu, Pending};
 use std::fs::File;
 use std::io::{self, Write};
@@ -8,6 +8,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 
 const MAX: usize = 69;
+const LINE_MAX: usize = 600;
 const FILE: &str = "caps.saved";
 const TMP: &str = "caps.saved.tmp";
 const WINDOW: i64 = 3000;
@@ -21,6 +22,9 @@ pub(crate) struct Row {
     pub cpu: bool,
     pub until: i64,
     pub id: Id,
+    /// Boot in which `before` was captured. None is a legacy row written
+    /// before boot-bound baselines; that format keeps its old semantics.
+    pub boot: Option<[u8; 16]>,
     preparing: bool,
 }
 
@@ -34,7 +38,7 @@ pub(crate) enum Observation {
 impl Row {
     fn parse(s: &str) -> io::Result<Self> {
         let t: Vec<_> = s.split_ascii_whitespace().collect();
-        if !matches!(t.len(), 5 | 6 | 8 | 9) || s.len() > 542 || t[0].len() >= 320
+        if !matches!(t.len(), 5 | 6 | 8 | 9 | 10) || s.len() > LINE_MAX || t[0].len() >= 320
             || s.ends_with(char::is_whitespace) || !matches!(t[4], "0" | "1") {
             return Err(invalid());
         }
@@ -44,14 +48,24 @@ impl Row {
         } else {
             Id(0, 0)
         };
+        // Legacy: path .. [P]. New trailing token is a 32-hex boot UUID.
+        // A lone 9th token "P" is the old preparing form, never a boot id.
+        let (preparing, boot) = match t.len() {
+            5 | 6 | 8 => (false, None),
+            9 if t[8] == "P" => (true, None),
+            9 => (false, Some(boot_id(t[8])?)),
+            10 if t[8] == "P" => (true, Some(boot_id(t[9])?)),
+            _ => return Err(invalid()),
+        };
         let row = Self {
             path: t[0].to_owned(), before: decimal(t[1])?, previous: decimal(t[2])?,
             wanted: decimal(t[3])?, cpu, id,
-            until: t.get(5).map_or(Ok(0), |v| decimal(v))?, preparing: t.len() == 9,
+            until: t.get(5).map_or(Ok(0), |v| decimal(v))?, boot, preparing,
         };
         let allowed = if cpu { cpu::id(&row.path).is_some() } else { gpu::allowed(&row.path) };
         if (id.1 == 0 && id.0 != 0)
-            || (row.preparing && (t[8] != "P" || !cpu || id.1 == 0 || row.until == 0
+            || (row.boot.is_some() && id.1 == 0)
+            || (row.preparing && (!cpu || id.1 == 0 || row.until == 0
                 || row.wanted >= row.previous || row.previous > row.before))
             || (cpu && (row.before == 0 || row.previous == 0 || row.wanted == 0))
             || (!row.obsolete() && !allowed) {
@@ -95,6 +109,13 @@ impl Row {
         self.cpu && current > 0 && current < self.wanted && self.wanted < self.before
     }
 
+    /// True when the currently visible value is the previous value of a
+    /// submitted write that is still awaiting readback.
+    pub fn awaiting_readback(&self, node: Node) -> bool {
+        self.until != 0 && node.raw == self.previous
+            && (self.cpu || (1..=WINDOW).contains(&self.until.saturating_sub(now_ms())))
+    }
+
     pub fn observe(&self, node: Node) -> Observation {
         if !self.valid() || (self.cpu && !(1..=cpu::MAX).contains(&node.raw)) {
             return Observation::Wait;
@@ -105,9 +126,7 @@ impl Row {
         if node.raw == self.wanted {
             return Observation::Owned;
         }
-        let remaining = self.until.saturating_sub(now_ms());
-        if self.masked(node.raw) || (self.until != 0 && node.raw == self.previous
-            && (self.cpu || (1..=WINDOW).contains(&remaining))) {
+        if self.masked(node.raw) || self.awaiting_readback(node) {
             return Observation::Wait;
         }
         Observation::Lost
@@ -120,9 +139,15 @@ impl Row {
     }
 
     fn line(&self) -> String {
-        format!("{} {} {} {} {} {} {} {}{}\n", self.path, self.before, self.previous,
+        let mut line = format!("{} {} {} {} {} {} {} {}{}", self.path, self.before, self.previous,
             self.wanted, u8::from(self.cpu), self.until, self.id.0, self.id.1,
-            if self.preparing { " P" } else { "" })
+            if self.preparing { " P" } else { "" });
+        if let Some(boot) = &self.boot {
+            line.push(' ');
+            line.push_str(&boot_hex(boot));
+        }
+        line.push('\n');
+        line
     }
 }
 
@@ -147,7 +172,7 @@ fn load(dir: &File) -> io::Result<Option<String>> {
     if m.uid() != dir.metadata()?.uid() || m.nlink() != 1 || m.mode() & 0o022 != 0 {
         return Err(invalid());
     }
-    read(&file, 543 * MAX).map(Some)
+    read(&file, (LINE_MAX + 1) * MAX).map(Some)
 }
 
 fn unlink(dir: &File, file: &std::ffi::CStr) -> io::Result<()> {
@@ -170,7 +195,7 @@ fn stage(dir: &File, data: &str) -> io::Result<()> {
 fn publish(dir: &File, data: Option<&str>) -> io::Result<()> {
     if let Some(bytes) = data {
         let staged = open(dir, TMP, libc::O_RDONLY)?;
-        if read(&staged, 543 * MAX)? != bytes {
+        if read(&staged, (LINE_MAX + 1) * MAX)? != bytes {
             return Err(invalid());
         }
         let fd = dir.as_raw_fd();
@@ -186,6 +211,7 @@ fn publish(dir: &File, data: Option<&str>) -> io::Result<()> {
 
 pub(crate) struct Journal {
     pub rows: Vec<Row>,
+    pub boot: Option<[u8; 16]>,
     disk: Option<String>,
     lock: Option<File>,
     fault: bool,
@@ -198,7 +224,8 @@ impl Journal {
             None => None,
         };
         let rows = parse(disk.as_deref().unwrap_or_default())?;
-        Ok(Self { disk, rows, lock: None, fault: false })
+        let boot = root.boot_id()?;
+        Ok(Self { disk, rows, boot, lock: None, fault: false })
     }
 
     pub fn get(&self, path: &str) -> Option<&Row> {
@@ -305,6 +332,7 @@ impl Journal {
             path: path.to_owned(), id: current.id, cpu: cpu::id(path).is_some(),
             before: old.as_ref().map_or(current.raw, |r| r.before),
             previous: current.raw, wanted, until: now_ms().saturating_add(WINDOW), preparing: false,
+            boot: old.as_ref().and_then(|r| r.boot).or(self.boot),
         };
         let lower = if row.cpu { wanted < current.raw } else { gpu::down(path, current.raw, wanted) };
         if !row.valid() || !lower {
@@ -328,6 +356,7 @@ impl Journal {
         row.previous = current.raw;
         row.wanted = goal;
         row.until = now_ms().saturating_add(WINDOW);
+        row.boot = old.boot.or(self.boot);
         self.commit(root, current, row, None, check)
     }
 

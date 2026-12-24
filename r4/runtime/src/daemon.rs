@@ -757,6 +757,7 @@ impl Daemon {
     fn status(&self,paths:&Paths,input:&Input,fas:&str)->io::Result<String>{
         let mut out=String::with_capacity(3072);
         let pending=self.e.pending();
+        let receipt=self.e.handoff_report();
         let holding=self.scene==Scene::FocusGap;
         let restoring=self.retry_handoff || (!holding && !self.scene.applies() && self.game_cap.is_none() && !pending.is_empty());
         let pkg=input.package.as_deref().filter(|v|input.screen==Some(true) && crate::config::valid_package(v)).unwrap_or("-");
@@ -771,6 +772,9 @@ impl Daemon {
         let active=self.scene.applies() && !restoring && self.failures==0;
         let game_cap=u8::from(self.game_cap.is_some());
         let _=writeln!(out,"cap_only=1\ncpu_downonly=1\nstrat={}\nfg={pkg}\nfgsrc={src}\ncat={category}\ngame_cap={game_cap}\nhandoff_pending={}\nwalt_cap_pending={}\ncpu_control={}\ncap_pending={}\nboot_full={}\ninterval={}",u8::from(self.cfg.smart),u8::from(restoring),u8::from(pending.walt),if restoring || holding {"pending"}else{"downonly"},pending.settling,self.cfg.boot,self.cfg.interval);
+        let _=writeln!(out,"handoff_submitted={}\nhandoff_matched={}\nhandoff_external_overridden={}\nhandoff_released={}\nhandoff_stale_boot={}\nhandoff_unresolved={}",
+            receipt.submitted,receipt.matched,receipt.external_overridden,
+            receipt.released,receipt.stale_boot,receipt.unresolved);
         metrics(&mut out,&input.sample);
         let fgtype=if listed {0} else {match category {
             "video"=>2,"social"=>4,"reading"|"news"=>5,"audio"=>1,_=>-1,
