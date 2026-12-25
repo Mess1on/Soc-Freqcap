@@ -161,8 +161,9 @@ impl Config {
         let interval=f.number("INTERVAL",2,60,5);
         let grace=f.number("GAME_GRACE_SEC",interval,300,30);
         let boot=f.number("BOOT_FULL_S",0,600,60);
-        // Existing installs need no migration. An explicit 0 keeps direct caps.
-        let cpumax_half_step=f.on("CPUMAX_HALF_STEP",true);
+        // Existing installs need no migration. Direct caps are the default;
+        // an explicit 1 opts into half-gap stepping.
+        let cpumax_half_step=f.on("CPUMAX_HALF_STEP",false);
         let cpumax_random_evidence=match f.get("CPUMAX_RANDOM_EVIDENCE") {
             Some("1") => RandomEvidence::Required,
             Some("0") => RandomEvidence::TimerOnly,
@@ -333,6 +334,12 @@ mod tests {
         c.categories("video=org.video\nvideo_cpu_big=39\nvideo_gpu=41\n",true);
         assert_eq!(c.cat[0],([39,50,50,50],41));assert_eq!(c.category("org.video"),Some(0));
         assert_eq!(c.category("bad.entry"),Some(3));
+    }
+    #[test]
+    fn half_step_is_opt_in(){
+        assert!(!Config::parse(Fields::default()).cpumax_half_step);
+        assert!(!Config::parse(Fields::parse("CPUMAX_HALF_STEP=0\n")).cpumax_half_step);
+        assert!(Config::parse(Fields::parse("CPUMAX_HALF_STEP=1\n")).cpumax_half_step);
     }
     #[test]
     fn random_cpumax_window_is_bounded(){
