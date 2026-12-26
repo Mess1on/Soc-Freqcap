@@ -399,7 +399,7 @@ impl Daemon {
             self.controls.release(p)?;
             self.limiter=Default::default();
         }
-        if (!game && !daily) || self.session!=input.package || self.scene!=next {self.threads.yield_tasks(p)?;}
+        // 线程按包独立巡检。焦点切换与频控场景交接不撤销其他进程的规则。
         let gated_switch = self.cfg.cpumax_random_evidence == RandomEvidence::Required && self.session != input.package;
         self.session.clone_from(&input.package);
         if next!=Scene::Normal || self.scene!=Scene::Normal || !loaded || input.frame.camera || gated_switch {
@@ -482,18 +482,18 @@ impl Daemon {
             } else if self.game_cap.is_some(){self.release()?;}
         }
         self.threads.refresh_rules(p)?;
-        let thread_key=if game.is_some(){"THREAD_ALLOC_GAME"}else{"THREAD_ALLOC"};
+        let binding=self.cfg.enabled("THREAD_ALLOC") || self.cfg.enabled("THREAD_ALLOC_GAME");
         if active.is_some() && self.game_cap.is_none() {
             frame.status=if exclusive {
                 frame.status.replace("fas_state=observe\n","fas_state=baseline\n")
                     .replace("fas_exclusive=0\n","fas_exclusive=1\n")
             } else {frame.status.replace("fas_state=observe\n","fas_state=cooldown\n")};
         }
-        if (game.is_some() || (daily && self.scene==Scene::Normal)) && !exclusive && !self.retry_handoff
-            && self.controls.offline()==0 && self.cfg.enabled(thread_key) && self.permitted(p) {
+        if loaded && binding && !exclusive && !self.retry_handoff && !input.boot
+            && self.controls.offline()==0 && self.permitted(p) {
             if let Some(generation)=self.stamp {
                 let (owner,cfg)=(&self.owner,&self.cfg);
-                self.threads.step(p,cfg,input,game.is_some(),generation,
+                self.threads.step(p,cfg,input,generation,
                     || Self::authorized(owner,cfg,Some(generation),p))?;
             } else {self.threads.yield_tasks(p)?;}
         }else if !exclusive {self.threads.yield_tasks(p)?;}

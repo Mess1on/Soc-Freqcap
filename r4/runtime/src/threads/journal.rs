@@ -7,22 +7,6 @@ pub(super) enum Restore {
     Write,
 }
 
-pub(super) fn restore_action(before: Mask, applied: Mask, cur: Mask, live: Mask) -> Restore {
-    if cur == before {
-        return Restore::Done;
-    }
-    // Hotplug/cpuset changes can clip either our hint or a racing restore.
-    if before & live != before && (cur == applied || cur == applied & live || cur == before & live)
-    {
-        return Restore::Pending;
-    }
-    if cur == applied {
-        Restore::Write
-    } else {
-        Restore::Done
-    } // external owner
-}
-
 fn valid_boot(s: &str) -> bool {
     s.len() == 36
         && s.bytes().enumerate().all(|(i, b)| match i {
@@ -53,8 +37,8 @@ impl Threads {
             return Ok(());
         }
         let id = boot_id(p)?;
-        let mut out = format!("v2 {id}\n");
-        for r in &self.owned {
+        let mut out = format!("v3 {id}\n");
+        for r in self.owned.values() {
             let _ = writeln!(
                 out,
                 "{} {} {} {} {} {:x} {:x} {} {}",
@@ -77,7 +61,7 @@ impl Threads {
         if self.loaded {
             return Ok(());
         }
-        let raw = match text(&p.runtime.join("affinity.saved"), 49152) {
+        let raw = match text(&p.runtime.join("affinity.saved"), 2_097_152) {
             Ok(v) => v,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 self.loaded = true;
@@ -88,7 +72,10 @@ impl Threads {
         if p.root != Path::new("/") || !raw.ends_with(b"\n") {
             return Err(err("unexpected affinity source"));
         }
-        self.owned = decode(&raw, &boot_id(p)?)?;
+        self.owned = decode(&raw, &boot_id(p)?)?
+            .into_iter()
+            .map(|r| (r.tid, r))
+            .collect();
         self.dirty = self.owned.is_empty();
         self.loaded = true;
         Ok(())
@@ -99,9 +86,6 @@ impl Threads {
         } else {
             Ok(())
         }
-    }
-    pub(super) fn owned_index(&self, tid: i32) -> Option<usize> {
-        self.owned.iter().position(|r| r.tid == tid)
     }
 }
 
@@ -116,9 +100,11 @@ fn decode(raw: &[u8], boot: &str) -> io::Result<Vec<Owned>> {
         return Err(err("bad affinity journal"));
     };
     let mut hi = header.split_whitespace();
-    let legacy = match hi.next() {
+    let version = hi.next();
+    let v3 = version == Some("v3");
+    let legacy = match version {
         Some("v1") => true,
-        Some("v2") => false,
+        Some("v2" | "v3") => false,
         _ => return Err(err("bad affinity journal")),
     };
     let saved_boot = hi
@@ -129,6 +115,7 @@ fn decode(raw: &[u8], boot: &str) -> io::Result<Vec<Owned>> {
         return Err(err("bad affinity journal"));
     }
     let mut rows = Vec::new();
+    let mut ids = BTreeSet::new();
     for line in lines.filter(|x| !x.is_empty()) {
         let f = line.split_whitespace().collect::<Vec<_>>();
         if (legacy && f.len() != 8)
@@ -158,13 +145,14 @@ fn decode(raw: &[u8], boot: &str) -> io::Result<Vec<Owned>> {
             || ts < ps
             || !valid_mask(before)
             || !valid_mask(applied)
-            || applied == before
-            || applied & !before != 0
+            || (!v3 && applied == before)
+            || (!v3 && applied & !before != 0)
+            || (v3 && rr != 4 && (applied == before || applied & !before != 0))
             || (rr != 4 && count(applied) < 2)
             || rr > 4
             || (legacy && rr == 4)
             || (legacy && before > u64::from(u32::MAX))
-            || rows.iter().any(|r: &Owned| r.tid == tid)
+            || !ids.insert(tid)
         {
             return Err(err("bad affinity journal"));
         }
