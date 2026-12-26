@@ -391,8 +391,10 @@ impl Daemon {
         if self.game_cap.is_some() && !continuing {self.release()?;}
         // 智能场景的超大核覆盖由 evaluate 每轮维护；不能在其他智能帧
         // 先释放再重建，否则每次采样都会让核心闪断。
+        // Keep all active smart-scene controls, including GPU-only scenes;
+        // otherwise GPU Boost would be dropped whenever CORE follows policy.
         let scene_core_kept = loaded && next == Scene::Normal && self.cfg.smart
-            && self.cfg.scene_limits(input).is_some_and(|r| r.core != 0);
+            && self.cfg.scene_limits(input).is_some();
         if !daily && !scene_core_kept {
             self.controls.set_scene_core(0, false);
             // Re-online CPUs and restore task groups before restoring affinity.
@@ -512,7 +514,9 @@ impl Daemon {
         let now=input.now;
         let scene_limit=self.cfg.scene_limits(input);
         let scene_core=scene_limit.map_or(0,|r|r.core);
-        let controls_run=daily || (self.cfg.smart && scene_core != 0);
+        // A smart scene may contain only a GPU percentage (CORE=0); run the
+        // controls layer for any non-empty scene, not only core overrides.
+        let controls_run=daily || (self.cfg.smart && scene_limit.is_some());
         self.controls.set_scene_core(scene_core, !daily && self.cfg.smart);
         if controls_run {
             if !self.before_submit(p)? { return Ok(()); }

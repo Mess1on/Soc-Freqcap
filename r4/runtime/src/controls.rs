@@ -343,7 +343,7 @@ pub(crate) struct Controls {
     online: bool,
     /// 场景核心覆盖：0 跟随；1 在线；2 离线；3 最低频。由每轮帧设置，不持久化。
     scene_core: u8,
-    /// 智能策略仅运行场景核心覆盖时，不连带开启全局 GPU Boost / 内核调优层。
+    /// GPU Boost follows the active scene; kernel tuning remains separately gated.
     scene_only: bool,
     pub(crate) min: bool,
     gpu_state: &'static str,
@@ -653,7 +653,9 @@ impl Controls {
     ) -> io::Result<()> {
         let park = if self.scene_core == 0 { c.enabled("BIG_OFFLINE") && !c.enabled("BIG_MIN") } else { self.scene_core == 2 } && self.online;
         let mut wanted = BTreeMap::new();
-        if !self.scene_only && c.enabled("GPU_BOOST_OFF") {
+        // GPU Boost is scene-aligned, independent from the optional kernel
+        // tuning and cpuset layers. It remains gated by explicit user consent.
+        if c.enabled("GPU_BOOST_OFF") {
             for key in &self.boost {
                 wanted.insert(*key, 0);
             }
@@ -799,7 +801,7 @@ impl Controls {
         } else {
             "off"
         };
-        self.gpu_state = if self.scene_only || !c.enabled("GPU_BOOST_OFF") {
+        self.gpu_state = if !c.enabled("GPU_BOOST_OFF") {
             "off"
         } else if boost_ok {
             "active"

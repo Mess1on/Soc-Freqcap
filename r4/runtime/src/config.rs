@@ -204,6 +204,13 @@ impl Config {
         if key == "FAS_ENABLED" {
             return self.fields.get("STRATEGY")==Some("cap");
         }
+        // GPU Boost suppression is a scene-aligned control: an explicit
+        // consent remains valid in both fixed and smart strategies, while the
+        // other legacy hardware controls stay fixed-mode-only.
+        if key == "GPU_BOOST_OFF" {
+            return matches!(self.fields.get("STRATEGY"),Some("cap"|"smart"))
+                && self.fields.get("R4_OPT_GPU_BOOST_OFF")==Some("1");
+        }
         self.fields.get("STRATEGY")==Some("cap") && self.fields.get(&format!("R4_OPT_{key}"))==Some("1")
     }
     pub(crate) fn enabled(&self,key:&str)->bool {self.opted(key) && self.fields.get(key)==Some("1")}
@@ -346,6 +353,15 @@ mod tests {
         assert!(!Config::parse(Fields::default()).cpumax_half_step);
         assert!(!Config::parse(Fields::parse("CPUMAX_HALF_STEP=0\n")).cpumax_half_step);
         assert!(Config::parse(Fields::parse("CPUMAX_HALF_STEP=1\n")).cpumax_half_step);
+    }
+    #[test]
+    fn gpu_boost_consent_is_valid_in_cap_and_smart_scenes(){
+        let cap=Config::parse(Fields::parse("STRATEGY=cap\nGPU_BOOST_OFF=1\nR4_OPT_GPU_BOOST_OFF=1\n"));
+        let smart=Config::parse(Fields::parse("STRATEGY=smart\nGPU_BOOST_OFF=1\nR4_OPT_GPU_BOOST_OFF=1\n"));
+        let no_consent=Config::parse(Fields::parse("STRATEGY=smart\nGPU_BOOST_OFF=1\n"));
+        assert!(cap.enabled("GPU_BOOST_OFF"));
+        assert!(smart.enabled("GPU_BOOST_OFF"));
+        assert!(!no_consent.enabled("GPU_BOOST_OFF"));
     }
     #[test]
     fn random_cpumax_window_is_bounded(){
