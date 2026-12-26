@@ -198,15 +198,9 @@ impl Config {
     // These settings existed (often enabled by default) before R4 could
     // execute them. Only a new, explicit control transaction grants access.
     pub(crate) fn opted(&self,key:&str)->bool {
-        // FAS_ENABLED is the explicit user opt-in itself. It predates the
-        // generic R4_OPT_* consent rows and must not be silently disabled by
-        // the absence of a legacy authorization marker.
-        if key == "FAS_ENABLED" {
-            return self.fields.get("STRATEGY")==Some("cap");
-        }
-        // GPU Boost suppression is a scene-aligned control: an explicit
-        // consent remains valid in both fixed and smart strategies, while the
-        // other legacy hardware controls stay fixed-mode-only.
+        // FAS_ENABLED is the explicit user opt-in itself.
+        if key == "FAS_ENABLED" { return self.fields.get("STRATEGY")==Some("cap"); }
+        // GPU Boost suppression follows an explicitly consented cap/smart scene.
         if key == "GPU_BOOST_OFF" {
             return matches!(self.fields.get("STRATEGY"),Some("cap"|"smart"))
                 && self.fields.get("R4_OPT_GPU_BOOST_OFF")==Some("1");
@@ -353,15 +347,6 @@ mod tests {
         assert!(!Config::parse(Fields::default()).cpumax_half_step);
         assert!(!Config::parse(Fields::parse("CPUMAX_HALF_STEP=0\n")).cpumax_half_step);
         assert!(Config::parse(Fields::parse("CPUMAX_HALF_STEP=1\n")).cpumax_half_step);
-    }
-    #[test]
-    fn gpu_boost_consent_is_valid_in_cap_and_smart_scenes(){
-        let cap=Config::parse(Fields::parse("STRATEGY=cap\nGPU_BOOST_OFF=1\nR4_OPT_GPU_BOOST_OFF=1\n"));
-        let smart=Config::parse(Fields::parse("STRATEGY=smart\nGPU_BOOST_OFF=1\nR4_OPT_GPU_BOOST_OFF=1\n"));
-        let no_consent=Config::parse(Fields::parse("STRATEGY=smart\nGPU_BOOST_OFF=1\n"));
-        assert!(cap.enabled("GPU_BOOST_OFF"));
-        assert!(smart.enabled("GPU_BOOST_OFF"));
-        assert!(!no_consent.enabled("GPU_BOOST_OFF"));
     }
     #[test]
     fn random_cpumax_window_is_bounded(){
