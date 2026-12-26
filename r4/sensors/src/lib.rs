@@ -15,6 +15,7 @@ mod smart;
 mod acquire;
 
 pub use model::kin_curves;
+pub use energy::charging_now;
 use config::Config;
 use read::{Pressure, Root};
 use std::path::{Path, PathBuf};

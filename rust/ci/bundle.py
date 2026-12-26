@@ -23,8 +23,8 @@ def elf(b):
 
 def check(items):
     assert set(TOP+BIN+['scripts/install_app.sh','scripts/deep_sleep.sh','scripts/hotinstall.sh','scripts/kin_profiles.sh','scripts/kin_strategy.sh','scripts/soc_preset.sh','adapt/sm8850.conf','adapt/_generic.conf'])<=items.keys()
-    assert len(items)==61 and sum(b.startswith(b'\x7fELF') for b in items.values())==1
-    assert set(k[8:] for k in items if k.startswith('scripts/'))=={'ai_domain.sh','ai_workload.sh','builtin_labels.txt','builtin_modes.txt','builtin_white.txt','deep_sleep.sh','hotinstall.sh','install_app.sh','kin_profiles.sh','kin_strategy.sh','soc_preset.sh'}
+    assert len(items)==62 and sum(b.startswith(b'\x7fELF') for b in items.values())==1
+    assert set(k[8:] for k in items if k.startswith('scripts/'))=={'thread_profile.conf','ai_domain.sh','ai_workload.sh','builtin_labels.txt','builtin_modes.txt','builtin_white.txt','deep_sleep.sh','hotinstall.sh','install_app.sh','kin_profiles.sh','kin_strategy.sh','soc_preset.sh'}
     assert sum(p.startswith('adapt/') for p in items)==30
     assert all((p in TOP+BIN+[APP,'payload.sha256'] or p.startswith(('scripts/','adapt/'))) and not any(v in p for v in ('..','\\',':','//')) and not p.startswith('/') for p in items)
     assert all(b for b in items.values())

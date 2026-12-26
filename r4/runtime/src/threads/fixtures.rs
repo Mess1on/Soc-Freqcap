@@ -241,7 +241,7 @@ fn game_and_daily_switches_are_independent_across_processes() {
         );
         assert_eq!(
             affinity_get(900).unwrap(),
-            Some(255)
+            Some(if game == 1 { 128 } else { 255 })
         );
     }
 }

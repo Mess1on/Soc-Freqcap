@@ -72,7 +72,7 @@ fn headers(out:&mut String,p:&Paths,c:&Config,status:&str) {
     let step=n("PSI_STEP",1,10,5);let gain=n("PSI_GAIN",0,30,5);
     let _=writeln!(out,"batt_unit={unit}\nboot_full={}\npsi_adapt={}\npsi_gain={}\npsi_step={step}",c.boot,u8::from(fields.on("PSI_ADAPT",true)),if gain<step{0}else{gain});
     let high=n("TH_HIGH",35,110,75);let low=n("TH_LOW",30,105,68);let step=n("TH_STEP",1,10,5);let m=n("TH_MAX",0,60,25);
-    let _=writeln!(out,"th_cap=0\nth_high={high}\nth_low={}\nth_step={step}\nth_max={}\nchg_uncap=0\nchg_pct={}",if low>=high{high-5}else{low},if m<step{0}else{m},n("CHG_PCT",20,100,100));
+    let _=writeln!(out,"th_cap=0\nth_high={high}\nth_low={}\nth_step={step}\nth_max={}\nr4_charge=1\nchg_uncap={}\nchg_pct={}",if low>=high{high-5}else{low},if m<step{0}else{m},u8::from(fields.on("CHG_UNCAP",true)),n("CHG_PCT",20,100,100));
     let _=writeln!(out,"governor=\ngov_locked={}\nnpkg={}\nsoc={}",u8::from(locked()),c.games.len(),soc_name());
 }
 fn backend(out:&mut String){out.push_str("cpu_downonly=1\ncapbe_cfg=sysfs\ncapbe=sysfs\n");}

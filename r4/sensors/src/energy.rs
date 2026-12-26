@@ -4,6 +4,16 @@ use crate::{config::Config, read::Root, Sample};
 
 const BAT: &str = "sys/class/power_supply/battery";
 
+fn is_charging(status: &str) -> bool {
+    status.eq_ignore_ascii_case("charging") || status.eq_ignore_ascii_case("full")
+}
+
+/// 长巡检间隔中只检查电源边沿，不唤起整套前台和负载采样。
+pub fn charging_now(root: &std::path::Path) -> Option<bool> {
+    let status = Root::new(root)?.read(&format!("{BAT}/status"), 47)?;
+    Some(is_charging(status.trim_end()))
+}
+
 fn current(raw: i64, microamps: bool) -> Option<i64> {
     let magnitude = raw.checked_abs()?;
     Some(if magnitude >= 10_000 || microamps { magnitude / 1000 } else { magnitude })
@@ -65,7 +75,7 @@ impl Energy {
     pub fn tick(&mut self, root: &Root<'_>, c: &Config, now: i64, off: bool, daily: bool, s: &mut Sample) {
         let status = root.read(&format!("{BAT}/status"), 47).unwrap_or_default();
         let status = status.trim_end();
-        s.charging = status.eq_ignore_ascii_case("charging") || status.eq_ignore_ascii_case("full");
+        s.charging = is_charging(status);
         s.battery_temp_deci_c = if s.charging {
             root.num(&format!("{BAT}/temp")).unwrap_or(-1)
         } else { -1 };

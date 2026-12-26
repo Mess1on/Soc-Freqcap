@@ -147,6 +147,41 @@ fn no_kin_write(text:&str) {
 }
 
 #[test]
+fn charging_handoff_and_unplug_resume()->io::Result<()> {
+    for mode in ["cap", "smart"] {
+        let m=Mirror::kin()?;
+        let cfg=CONF.replace("STRATEGY=cap", &format!("STRATEGY={mode}"));
+        fs::write(m.0.config(),&cfg)?;
+        let mut d=Daemon::claim(&m.0)?;
+        let mut s=crate::service::Sampler::default();
+        let bat="sys/class/power_supply/battery/status";
+        let start=m.observe(&mut d,&mut s)?;
+        contains_all(&start,&["state=normal","chg=0"]);
+        if mode=="cap" {m.check("1900800","2112000","600000000");}
+        for status in ["Charging\n","Full\n"] {
+            m.put(bat,status)?;
+            contains_all(&m.observe(&mut d,&mut s)?,&["state=full","reason=charging","chg=1","handoff_pending=0","game_cap=0"]);
+            m.check("3628800","4608000","900000000");
+        }
+        m.put(bat,"Discharging\n")?;
+        contains_all(&m.observe(&mut d,&mut s)?,&["state=normal","chg=0"]);
+        fs::write(m.0.config(),format!("{cfg}CHG_UNCAP=0\n"))?;
+        m.put(bat,"Charging")?;
+        contains_all(&m.observe(&mut d,&mut s)?,&["state=normal","chg=1"]);
+        assert!(d.finish()?.is_empty());
+        let mut d=Daemon::claim(&m.0)?;
+        let disabled=m.observe(&mut d,&mut s)?;
+        contains_all(&disabled,&["state=normal","chg=1"]);
+        if mode=="cap" {m.check("1900800","2112000","600000000");}
+        fs::write(m.0.config(),format!("{cfg}CHG_UNCAP=1\n"))?;
+        contains_all(&m.observe(&mut d,&mut s)?,&["state=full","reason=charging"]);
+        m.check("3628800","4608000","900000000");
+        assert!(d.finish()?.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
 fn kin_loaded_matches_probe_profile_and_overlay_race()->io::Result<()> {
     use crate::{active, stamp};
     let m=Mirror::kin()?;

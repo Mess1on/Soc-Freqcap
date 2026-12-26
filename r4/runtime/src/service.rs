@@ -99,7 +99,10 @@ impl Sampler {
         let delay=if input.screen==Some(false) {
             let light=sample.stat_power=="off" && (0..i64::from(c.idle_current_ma)).contains(&sample.current_ma);
             self.idle_cycles=if light {self.idle_cycles.saturating_add(1)}else{0};
-            off_period(c,self.idle_cycles,local_time().map(|tm|tm.tm_hour))*1000
+            let off_ms=off_period(c,self.idle_cycles,local_time().map(|tm|tm.tm_hour))*1000;
+            if c.enabled("THREAD_ALLOC") || c.enabled("THREAD_ALLOC_GAME") {
+                off_ms.min(c.fields.number("THREAD_SCAN_SEC",2,30,8)*1000)
+            } else {off_ms}
         }else{self.idle_cycles=0;if game {410}else{350}};
         // Keep the existing failure-count semantics when the config changes
         // while slow foreground/sensor reads are in progress.

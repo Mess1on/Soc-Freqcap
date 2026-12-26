@@ -25,7 +25,7 @@ pub(crate) struct Row {
     /// Boot in which `before` was captured. None is a legacy row written
     /// before boot-bound baselines; that format keeps its old semantics.
     pub boot: Option<[u8; 16]>,
-    pub(crate) preparing: bool,
+    preparing: bool,
 }
 
 #[derive(PartialEq, Eq)]
@@ -65,11 +65,8 @@ impl Row {
         let allowed = if cpu { cpu::id(&row.path).is_some() } else { gpu::allowed(&row.path) };
         if (id.1 == 0 && id.0 != 0)
             || (row.boot.is_some() && id.1 == 0)
-            || (row.preparing && (id.1 == 0 || row.until == 0
-                || if cpu { row.wanted >= row.previous || row.previous > row.before } else {
-                    !gpu::down(&row.path, row.previous, row.wanted)
-                    || (row.previous != row.before && !gpu::down(&row.path, row.before, row.previous))
-                }))
+            || (row.preparing && (!cpu || id.1 == 0 || row.until == 0
+                || row.wanted >= row.previous || row.previous > row.before))
             || (cpu && (row.before == 0 || row.previous == 0 || row.wanted == 0))
             || (!row.obsolete() && !allowed) {
             return Err(invalid());
@@ -320,7 +317,9 @@ impl Journal {
         self.save(root, rows, false)
     }
 
-    /// Persist intent on both axes. Only a confirmed row authorizes release.
+    /// R3 has no GPU `P` syntax. Stage but do NOT publish a GPU request
+    /// until the write succeeds. A crash in that gap cannot authorize a
+    /// blind raise. CPU P is published first so the previous owner survives.
     pub fn submit(
         &mut self, root: &Root, path: &str, current: Node, wanted: i64,
         check: impl FnOnce() -> io::Result<()>,
@@ -339,7 +338,9 @@ impl Journal {
         if !row.valid() || !lower {
             return Err(invalid());
         }
-        self.set(root, path, Some(Row { preparing: true, ..row.clone() }))?;
+        if row.cpu {
+            self.set(root, path, Some(Row { preparing: true, ..row.clone() }))?;
+        }
         self.commit(root, current, row, old, check)
     }
 
@@ -369,20 +370,15 @@ impl Journal {
             self.fault = true;
             return Err(e);
         }
-        let mut attempted = false;
-        let result = root.submit(path, current, wanted, &mut attempted, || {
+        let result = root.submit(path, current, wanted, || {
             self.checked(root)?;
             if self.blocked(root) {
                 return Err(invalid());
             }
             check()
         });
-        if let Err(error) = result {
-            if attempted {
-                self.fault = true;
-                return Err(error);
-            }
-            if row.preparing || !row.cpu || wanted < current.raw {
+        if result.is_err() {
+            if row.cpu && wanted < current.raw {
                 if let Err(e) = self.set(root, path, previous) {
                     self.fault = true;
                     return Err(e);

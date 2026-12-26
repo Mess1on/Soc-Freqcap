@@ -16,7 +16,7 @@ impl ControlAction {
         match scene {
             Scene::Normal => Self::Apply,
             Scene::FocusGap | Scene::ScreenCap => Self::Hold,
-            Scene::Game | Scene::Full | Scene::Boot | Scene::Camera |
+            Scene::Game | Scene::Full | Scene::Charging | Scene::Boot | Scene::Camera |
             Scene::Off | Scene::Unknown | Scene::Recovery => Self::Handoff,
         }
     }
@@ -41,7 +41,7 @@ mod tests {
     use super::*;
     #[test]
     fn only_confirmed_normal_dispatches_apply() {
-        for scene in [Scene::Normal, Scene::ScreenCap, Scene::Game, Scene::Full,
+        for scene in [Scene::Normal, Scene::ScreenCap, Scene::Game, Scene::Full, Scene::Charging,
                       Scene::Boot, Scene::Camera, Scene::Off, Scene::Unknown,
                       Scene::FocusGap, Scene::Recovery] {
             for failures in 0..=4 {

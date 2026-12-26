@@ -82,7 +82,7 @@ fn metrics(out:&mut String, s:&sf_sensors::Sample) {
 }
 
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub enum Scene { Normal, ScreenCap, Game, Full, Boot, Camera, Off, Unknown, FocusGap, Recovery }
+pub enum Scene { Normal, ScreenCap, Game, Full, Charging, Boot, Camera, Off, Unknown, FocusGap, Recovery }
 impl Scene {
     fn applies(self)->bool {matches!(self,Self::Normal|Self::ScreenCap)}
     fn state(self)->&'static str {
@@ -90,7 +90,7 @@ impl Scene {
             Self::FocusGap|Self::Unknown=>"unknown",Self::Game=>"game",_=>"full"}
     }
     fn reason(self)->&'static str {
-        match self {Self::Normal|Self::ScreenCap=>"-",Self::Game=>"game",Self::Full=>"app_full",Self::Boot=>"boot",Self::Camera=>"camera",Self::Off=>"screen",Self::Unknown=>"unknown",Self::FocusGap=>"focus_wait",Self::Recovery=>"config"}
+        match self {Self::Normal|Self::ScreenCap=>"-",Self::Game=>"game",Self::Full=>"app_full",Self::Charging=>"charging",Self::Boot=>"boot",Self::Camera=>"camera",Self::Off=>"screen",Self::Unknown=>"unknown",Self::FocusGap=>"focus_wait",Self::Recovery=>"config"}
     }
 }
 #[derive(Debug,Clone,Default)]
@@ -351,7 +351,9 @@ impl Daemon {
         Some((&self.cfg, &self.e, self.stamp?))
     }
     pub(crate) fn patrol_due(&self,p:&Paths)->bool {
-        self.retry_handoff || self.stamp!=Some(Config::identity(p))
+        self.retry_handoff || self.stamp!=Some(Config::identity(p)) ||
+            (self.cfg.fields.on("CHG_UNCAP",true) && sf_sensors::charging_now(&p.root)
+                .is_some_and(|charging|charging!=(self.scene==Scene::Charging)))
     }
     pub(crate) fn stopping(&self)->bool {self.owner.should_stop()}
     pub(crate) fn current_scene(&self)->Scene {self.scene}
@@ -362,7 +364,11 @@ impl Daemon {
         if valid && !loaded {self.failures=self.failures.saturating_add(1);}
         let next=if !loaded {
             self.selector.daily.clear();Scene::Recovery
-        }else{self.selector.classify(&self.cfg,input)};
+        }else{
+            // 始终更新前台/游戏记忆，拔电后按真实场景重新判定。充电不伪装成游戏，避免 FAS 再下压。
+            let scene=self.selector.classify(&self.cfg,input);
+            if input.sample.charging && self.cfg.fields.on("CHG_UNCAP",true) {Scene::Charging} else {scene}
+        };
         let next=if next==Scene::ScreenCap && (!self.scene.applies() || !self.e.has_records() || self.retry_handoff) {
             self.selector.daily.clear();Scene::Off
         }else{next};
@@ -392,7 +398,7 @@ impl Daemon {
         // 智能场景的超大核覆盖由 evaluate 每轮维护；不能在其他智能帧
         // 先释放再重建，否则每次采样都会让核心闪断。
         let scene_core_kept = loaded && next == Scene::Normal && self.cfg.smart
-            && self.cfg.scene_limits(input).is_some();
+            && self.cfg.scene_limits(input).is_some_and(|r| r.core != 0);
         if !daily && !scene_core_kept {
             self.controls.set_scene_core(0, false);
             // Re-online CPUs and restore task groups before restoring affinity.
@@ -445,8 +451,11 @@ impl Daemon {
         if let Some(summary)=frame.history {
             self.history.record(&self.owner,&p.runtime,input.now,summary.as_bytes())?;
         }
-        let active=game.filter(|_|self.cfg.enabled("FAS_ENABLED")
-            && self.cfg.fields.get("FAS_OBSERVE")!=Some("1") && self.permitted(p));
+        let active=game.filter(|_|self.cfg.opted("FAS_OBSERVE") && self.cfg.fields.get("FAS_OBSERVE")==Some("0")
+            && self.cfg.fields.get("FAS_ENABLED")==Some("1") && self.permitted(p));
+        // Acquire exclusivity before collecting the baseline. Excluded games,
+        // observation-only sessions and cooldowns do not claim affinity.
+        let active=active.filter(|_|frame.status.lines().any(|line|line=="fas_state=observe"));
         let plan=if let Some(pkg)=active {
             if self.trial.ready(pkg,input.now) {self.threads.yield_tasks(p)?;}
             if self.threads.has_pending() { None } else {
@@ -478,15 +487,15 @@ impl Daemon {
                 } else if self.game_cap.is_some(){self.release()?;}
             } else if self.game_cap.is_some(){self.release()?;}
         }
-        if self.scene!=Scene::Game {self.threads.refresh_rules(p)?;}
-        let binding=self.cfg.enabled("THREAD_ALLOC");
+        self.threads.refresh_rules(p)?;
+        let binding=self.cfg.enabled("THREAD_ALLOC") || self.cfg.enabled("THREAD_ALLOC_GAME");
         if active.is_some() && self.game_cap.is_none() {
             frame.status=if exclusive {
                 frame.status.replace("fas_state=observe\n","fas_state=baseline\n")
                     .replace("fas_exclusive=0\n","fas_exclusive=1\n")
             } else {frame.status.replace("fas_state=observe\n","fas_state=cooldown\n")};
         }
-        if daily && binding && !exclusive && !self.retry_handoff
+        if loaded && binding && !exclusive && !self.retry_handoff && !input.boot
             && self.controls.offline()==0 && self.permitted(p) {
             if let Some(generation)=self.stamp {
                 let (owner,cfg)=(&self.owner,&self.cfg);
@@ -501,7 +510,7 @@ impl Daemon {
         let now=input.now;
         let scene_limit=self.cfg.scene_limits(input);
         let scene_core=scene_limit.map_or(0,|r|r.core);
-        let controls_run=daily || (self.cfg.smart && scene_limit.is_some());
+        let controls_run=daily || (self.cfg.smart && scene_core != 0);
         self.controls.set_scene_core(scene_core, !daily && self.cfg.smart);
         if controls_run {
             if !self.before_submit(p)? { return Ok(()); }

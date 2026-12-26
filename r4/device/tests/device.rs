@@ -195,8 +195,7 @@ fn prepare_is_not_submission_or_a_license_to_raise() -> io::Result<()> {
     let ids = format!("{} {}", m.dev(), m.ino());
     f.put(MAX0, "1900800")?;
     f.put(JOURNAL, &format!("/{MAX0} 3628800 3628800 1900800 1 999 {ids} P\n"))?;
-    assert_eq!(f.engine()?.recover()?.settling, 1);
-    assert!(f.read(JOURNAL)?.contains(" P"));
+    assert!(f.engine()?.recover()?.is_empty());
     assert_eq!(f.read(MAX0)?, "1900800");
     f.put(JOURNAL, &format!("/{MAX0} 3628800 1900800 1000000 1 999 {ids} P\n"))?;
     assert!(f.engine()?.recover()?.is_empty());
@@ -208,24 +207,6 @@ fn prepare_is_not_submission_or_a_license_to_raise() -> io::Result<()> {
     f.put(MAX0, "1900800")?;
     assert!(e.handoff()?.is_empty());
     assert_eq!(f.read(MAX0)?, "3628800\n");
-    Ok(())
-}
-
-#[test]
-fn unconfirmed_gpu_intent_survives_restart_on_both_axes() -> io::Result<()> {
-    for (name, before, wanted) in [("max_pwrlevel", "0", "2"), ("max_clock_mhz", "900", "600")] {
-        let f = Fixture::cpu()?;
-        let path = format!("{KGSL}/{name}");
-        f.put(&path, wanted)?;
-        let m = fs::metadata(f.0.join(&path))?;
-        let line = format!("/{path} {before} {before} {wanted} 0 999 {} {} P\n", m.dev(), m.ino());
-        f.put(JOURNAL, &line)?;
-        assert_eq!(f.engine()?.recover()?.settling, 1);
-        assert_eq!(f.read(JOURNAL)?, line);
-        assert_eq!(f.read(&path)?, wanted);
-        f.put(&path, before)?;
-        assert!(f.engine()?.recover()?.is_empty());
-    }
     Ok(())
 }
 
