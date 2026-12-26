@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 //! 包名精确匹配。规则只改变已验证前台会话的线程亲和性，不授予调度权。
-use super::{cpulist, text, Mask, Paths, Plan, Stat, Threads};
-use std::{collections::BTreeMap, fs, io, os::unix::fs::MetadataExt, path::PathBuf};
+use super::{cpulist, text, Mask, Paths, Plan, Role, Stat, Threads};
+use std::{collections::BTreeMap, fs, io, os::unix::fs::MetadataExt};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Target {
@@ -14,7 +14,7 @@ pub(super) enum Target {
     Cpus(Mask),
 }
 impl Target {
-    pub(super) fn parse(s: &str) -> Option<Self> {
+    fn parse(s: &str) -> Option<Self> {
         Some(match s {
             "system" => Self::System,
             "low" => Self::Low,
@@ -61,26 +61,6 @@ fn name(hex: &str) -> Option<String> {
     let s = String::from_utf8(bytes).ok()?;
     (!s.trim().is_empty() && !s.chars().any(char::is_control)).then_some(s)
 }
-pub(super) fn safe_custom(st: &Stat) -> bool {
-    let n = st.name();
-    matches!(st.policy, 0 | 3)
-        && (-20..=19).contains(&st.nice)
-        && !n.is_empty()
-        && !n.chars().any(char::is_control)
-        && ![
-            "binder:",
-            "Binder:",
-            "HwBinder:",
-            "hwbinder:",
-            "Audio",
-            "AAudio",
-            "FastMixer",
-            "Signal Catcher",
-            "FinalizerWatchd",
-        ]
-        .iter()
-        .any(|prefix| n.starts_with(prefix))
-}
 #[derive(Default)]
 pub(super) struct Rules {
     apps: BTreeMap<String, App>,
@@ -121,8 +101,8 @@ impl Rules {
         }
         Some(rules)
     }
-    pub(super) fn packages(&self) -> impl Iterator<Item = &str> {
-        self.apps.keys().map(String::as_str)
+    pub fn has(&self, pkg: &str) -> bool {
+        self.apps.contains_key(pkg)
     }
     pub fn lookup(&self, pkg: &str, thread: &str) -> Option<Target> {
         let app = self.apps.get(pkg)?;
@@ -138,40 +118,69 @@ impl Rules {
             })
             .or(app.default)
     }
+    pub fn classify(&self, pkg: &str, st: &Stat, main: bool, game: bool) -> Option<Role> {
+        let n = st.name();
+        if let Some(target) = self.lookup(pkg, n) {
+            // 显式让回系统的规则也屏蔽自动匹配。禁止调整实时、提权和关键系统服务线程。
+            if target == Target::System
+                || !matches!(st.policy, 0 | 3)
+                || st.nice < 0
+                || n.is_empty()
+                || n.chars().any(char::is_control)
+                || [
+                    "binder:",
+                    "Binder:",
+                    "HwBinder:",
+                    "hwbinder:",
+                    "Audio",
+                    "AAudio",
+                    "FastMixer",
+                    "Signal Catcher",
+                    "FinalizerWatchd",
+                ]
+                .iter()
+                .any(|prefix| n.starts_with(prefix))
+            {
+                return None;
+            }
+            return Some(Role::Custom);
+        }
+        if main {
+            None
+        } else {
+            super::role(n, game, st.nice, st.policy)
+        }
+    }
+    pub fn target(
+        &self,
+        pkg: &str,
+        thread: &str,
+        plan: Plan,
+        before: Mask,
+        live: Mask,
+    ) -> Option<Mask> {
+        if before != live || live & !plan.online != 0 {
+            return None;
+        }
+        let wanted = plan.resolve(self.lookup(pkg, thread)?)?;
+        let mask = wanted & live;
+        (mask != 0 && mask != before).then_some(mask)
+    }
 }
 
 // 单独跟踪规则文件，避免触发频控和学习配置的重载。
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Version(u64, u64, i64, i64, u64);
 pub(super) fn version(p: &Paths) -> Option<Version> {
-    version_at(p, "thread_rules.conf", 98304)
-}
-pub(super) fn profile_path(p: &Paths) -> PathBuf {
-    let data = p.data.join("thread_profile.conf");
-    if data.try_exists().unwrap_or(true) {
-        data
-    } else {
-        p.module.join("scripts/thread_profile.conf")
-    }
-}
-pub(super) fn profile_version(p: &Paths) -> Option<Version> {
-    version_path(profile_path(p), 32768)
-}
-fn version_at(p: &Paths, name: &str, max: u64) -> Option<Version> {
-    version_path(p.data.join(name), max)
-}
-fn version_path(path: PathBuf, max: u64) -> Option<Version> {
-    match fs::symlink_metadata(&path) {
+    let path = p.data.join("thread_rules.conf");
+    match fs::symlink_metadata(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Some(Version(0, 0, 0, 0, 0)),
         Ok(m)
             if m.is_file()
                 && m.nlink() == 1
-                && m.len() <= max
-                && m.mode() & 0o022 == 0
-                && path
-                    .parent()
-                    .and_then(|p| p.metadata().ok())
-                    .is_some_and(|d| m.uid() == d.uid()) =>
+                && m.len() <= 98304
+                && m.mode() & 0o077 == 0
+                && m.uid() == p.data.metadata().ok()?.uid() =>
         {
             Some(Version(
                 m.dev(),
@@ -186,46 +195,24 @@ fn version_path(path: PathBuf, max: u64) -> Option<Version> {
 }
 impl Threads {
     pub(crate) fn refresh_rules(&mut self, p: &Paths) -> io::Result<()> {
-        let rule_id = version(p);
-        let profile_id = profile_version(p);
-        let rule_changed =
-            !(self.rule_version == rule_id && (rule_id.is_some() || self.invalid_rules));
-        let profile_changed =
-            !(self.profile_version == profile_id && (profile_id.is_some() || self.invalid_profile));
-        if !rule_changed && !profile_changed {
+        let id = version(p);
+        if self.rule_version == id && (id.is_some() || self.invalid_rules) {
             return Ok(());
         }
         self.yield_tasks(p)?;
-        if rule_changed {
-            let next = rule_id.and_then(|v| {
-                if v.1 == 0 {
-                    return Some(Rules::default());
-                }
-                let bytes = text(&p.data.join("thread_rules.conf"), 98304).ok()?;
-                if bytes.len() as u64 != v.4 || version(p) != rule_id {
-                    return None;
-                }
-                Rules::parse(&bytes)
-            });
-            self.invalid_rules = next.is_none();
-            self.rules = next.unwrap_or_default();
-            self.rule_version = rule_id;
-        }
-        if profile_changed {
-            let next = profile_id.and_then(|v| {
-                if v.1 == 0 {
-                    return Some(super::profile::Profile::default());
-                }
-                let bytes = text(&profile_path(p), 32768).ok()?;
-                if bytes.len() as u64 != v.4 || profile_version(p) != profile_id {
-                    return None;
-                }
-                super::profile::Profile::parse(&bytes)
-            });
-            self.invalid_profile = next.is_none();
-            self.profile = next.unwrap_or_default();
-            self.profile_version = profile_id;
-        }
+        let next = id.and_then(|v| {
+            if v.1 == 0 {
+                return Some(Rules::default());
+            }
+            let bytes = text(&p.data.join("thread_rules.conf"), 98304).ok()?;
+            if bytes.len() as u64 != v.4 || version(p) != id {
+                return None;
+            }
+            Rules::parse(&bytes)
+        });
+        self.invalid_rules = next.is_none();
+        self.rules = next.unwrap_or_default();
+        self.rule_version = id;
         Ok(())
     }
 }

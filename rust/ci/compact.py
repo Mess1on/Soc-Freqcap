@@ -151,7 +151,7 @@ esac
 
 def compact(original, pins):
     data=dict(original)
-    checked(len(data)==64 and len(data['payload.sha256'].splitlines())==59 and manifest(data)==data['payload.sha256'],'base manifest')
+    checked(len(data)==62 and len(data['payload.sha256'].splitlines())==57 and manifest(data)==data['payload.sha256'],'base manifest')
     checked(set(pins)==set(PIN),'identity set')
     for p,d in pins.items():checked(sha(data[p])==d,p)
     names=sorted(n for n in data if n.startswith('adapt/') and n.endswith('.conf'))
@@ -172,6 +172,6 @@ def compact(original, pins):
     p='scripts/kin_strategy.sh'
     data[p]=once(data[p],b'. "$ROOT/scripts/kin_profiles.sh" || die KIN_UNAVAILABLE 4',profile.rstrip())
     data['payload.sha256']=manifest(data)
-    checked(len(data)==26 and len(data['payload.sha256'].splitlines())==21,'layout')
+    checked(len(data)==24 and len(data['payload.sha256'].splitlines())==19,'layout')
     for p in PIN:checked(data[p]==original[p],p)
     return data

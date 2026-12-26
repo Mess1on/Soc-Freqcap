@@ -45,7 +45,7 @@ def stage():
     assert os.environ.get('GITHUB_ACTIONS')=='true' and os.geteuid()!=0 and __debug__
     out=P('out/r4/flash')
     data=source_items()
-    assert len(data)==61 and data['scripts/thread_profile.conf'] and not any(b.startswith(b'\x7fELF') for b in data.values())
+    assert len(data)==60 and not any(b.startswith(b'\x7fELF') for b in data.values())
     b=(out/'socfreqd').read_bytes();elf(b)
     assert digest(b)==(out/'preview.sha256').read_text().split()[0] and (out/'version.txt').read_text().strip()==VERSION
     assert b==P('candidate/socfreqd').read_bytes()

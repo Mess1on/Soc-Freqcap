@@ -325,6 +325,19 @@ impl Engine {
                 }
             }
         }
+        // Intent cannot prove whether write(2) completed. Keep the evidence
+        // unless the previous value is visible or the node was replaced.
+        if original.preparing {
+            let Ok(node) = self.root.node(&original.path) else {
+                return Ok(Release::Pending { submitted: false });
+            };
+            if draining && node.id != original.id {
+                return Ok(Release::Retired(Receipt::Released));
+            }
+            if node.id != original.id || node.raw != original.previous {
+                return Ok(Release::Pending { submitted: false });
+            }
+        }
         let Some(row) = original.prior() else {
             return Ok(Release::Retired(Receipt::Released));
         };
@@ -365,7 +378,7 @@ impl Engine {
         }
         // Only the last confirmed request on the original node authorizes a
         // release. No policy percentage, hardware peak or cached owner does.
-        let result = self.root.submit(&row.path, node, row.before, || {
+        let result = self.root.submit(&row.path, node, row.before, &mut false, || {
             self.journal.checked(&self.root)?;
             if let Some(id) = cpu::id(&row.path) {
                 cpu::release_check(&self.root, id, row.before)

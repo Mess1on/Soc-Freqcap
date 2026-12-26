@@ -20,8 +20,8 @@ def build(items, apk, expected):
     pins={k:digest(data[k]) for k in PIN}
     packaged=compact(data,pins)
     assert all(packaged[k]==data[k] for k in PIN)
-    assert len(packaged)==26 and manifest(packaged)==packaged['payload.sha256']
-    assert len(packaged['payload.sha256'].splitlines())==21
+    assert len(packaged)==24 and manifest(packaged)==packaged['payload.sha256']
+    assert len(packaged['payload.sha256'].splitlines())==19
     assert packaged['scripts/defaults.ini'].count(b'#@sf ')==36
     assert sum(b.startswith(b'\x7fELF') for b in packaged.values())==1
     assert not any(k.lower().endswith(('.c','.o','.a','.h','.so')) for k in packaged)
@@ -47,7 +47,7 @@ def seal(payload,flash,apk,sdk,dest):
     expected=json.loads((flash/'payload.json').read_text())
     assert expected['socfreqd']==(flash/'preview.sha256').read_text().split()[0]==digest((flash/'socfreqd').read_bytes())
     with zipfile.ZipFile(payload) as z:
-        assert not z.testzip() and len(z.namelist())==len(set(z.namelist()))==62
+        assert not z.testzip() and len(z.namelist())==len(set(z.namelist()))==60
         items={k:z.read(k) for k in z.namelist()}
     packed=build(items,apk.read_bytes(),expected)
     body=archive(packed);assert body==archive(build(items,apk.read_bytes(),expected))

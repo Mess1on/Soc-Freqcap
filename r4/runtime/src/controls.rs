@@ -653,7 +653,7 @@ impl Controls {
     ) -> io::Result<()> {
         let park = if self.scene_core == 0 { c.enabled("BIG_OFFLINE") && !c.enabled("BIG_MIN") } else { self.scene_core == 2 } && self.online;
         let mut wanted = BTreeMap::new();
-        if !self.scene_only && c.enabled("GPU_BOOST_OFF") {
+        if c.enabled("GPU_BOOST_OFF") {
             for key in &self.boost {
                 wanted.insert(*key, 0);
             }
@@ -799,7 +799,7 @@ impl Controls {
         } else {
             "off"
         };
-        self.gpu_state = if self.scene_only || !c.enabled("GPU_BOOST_OFF") {
+        self.gpu_state = if !c.enabled("GPU_BOOST_OFF") {
             "off"
         } else if boost_ok {
             "active"
@@ -845,8 +845,8 @@ impl Controls {
             .owned
             .keys()
             .any(|k| matches!(k, Key::Kernel(..) | Key::Cpuset(_)));
-        let _=writeln!(out,"r4_boost={}\nr4_offline={}\nr4_min={}\nr4_kernel={}\nr4_cpuset={}\nr4_limiter=1\nr4_threads=1\nr4_fas=1",
-            u8::from(!self.boost.is_empty()),u8::from(self.online),u8::from(self.min),u8::from(!self.kernel.is_empty()),u8::from(self.cpuset_supported));
+        let _=writeln!(out,"r4_boost={}\nr4_boost_scene={}\nr4_offline={}\nr4_min={}\nr4_kernel={}\nr4_cpuset={}\nr4_limiter=1\nr4_threads=1\nr4_fas=1",
+            u8::from(!self.boost.is_empty()),u8::from(!self.boost.is_empty()),u8::from(self.online),u8::from(self.min),u8::from(!self.kernel.is_empty()),u8::from(self.cpuset_supported));
         let _=writeln!(out,"gbo={}\nr4_offline_state={}\nr4_min_state={min_state}\nkt_active={}\nkt_writes={}\nkt_cpuset_active={}\nkt_cpuset_state={}",
             if self.gpu_state.is_empty(){"off"}else{self.gpu_state},if self.offline_state.is_empty(){"off"}else{self.offline_state},u8::from(kt),self.writes,u8::from(self.cpuset_active),if self.cpuset_state.is_empty(){"off"}else{self.cpuset_state});
     }

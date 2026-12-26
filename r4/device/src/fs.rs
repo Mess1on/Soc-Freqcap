@@ -261,7 +261,7 @@ impl Root {
 
     /// The caller has already journaled its intent. Never retry a short write.
     pub fn submit(
-        &self, path: &str, expected: Node, value: i64,
+        &self, path: &str, expected: Node, value: i64, attempted: &mut bool,
         check: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<()> {
         if !expected.writable() || value < 0 {
@@ -273,6 +273,7 @@ impl Root {
         if Node::from(&fd, expected.raw)? != expected || self.node(path)? != expected {
             return Err(invalid());
         }
+        *attempted = true;
         if fd.write(bytes.as_bytes())? != bytes.len() {
             return Err(io::ErrorKind::WriteZero.into());
         }

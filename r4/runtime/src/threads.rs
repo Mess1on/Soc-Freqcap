@@ -387,14 +387,11 @@ impl Threads {
             .profile
             .packages(plan)
             .chain(self.rules.packages())
-            .filter(|pkg| {
-                let key = if cfg.is_game(pkg) {
-                    "THREAD_ALLOC_GAME"
-                } else {
-                    "THREAD_ALLOC"
-                };
-                cfg.enabled(key) && cfg.mode(pkg) != Mode::Full
-            })
+            // Listed games are owned by the platform scheduler. Soc thread
+            // placement is application-only, regardless of legacy game flags.
+            .filter(|pkg| !cfg.is_game(pkg)
+                && cfg.enabled("THREAD_ALLOC")
+                && cfg.mode(pkg) != Mode::Full)
             .collect::<BTreeSet<_>>();
         let mut sessions = Vec::new();
         for entry in fs::read_dir(p.root.join("proc"))?.flatten() {

@@ -198,6 +198,11 @@ impl Config {
     // These settings existed (often enabled by default) before R4 could
     // execute them. Only a new, explicit control transaction grants access.
     pub(crate) fn opted(&self,key:&str)->bool {
+        if key == "FAS_ENABLED" { return self.fields.get("STRATEGY")==Some("cap"); }
+        if key == "GPU_BOOST_OFF" {
+            return matches!(self.fields.get("STRATEGY"),Some("cap"|"smart"))
+                && self.fields.get("R4_OPT_GPU_BOOST_OFF")==Some("1");
+        }
         self.fields.get("STRATEGY")==Some("cap") && self.fields.get(&format!("R4_OPT_{key}"))==Some("1")
     }
     pub(crate) fn enabled(&self,key:&str)->bool {self.opted(key) && self.fields.get(key)==Some("1")}
