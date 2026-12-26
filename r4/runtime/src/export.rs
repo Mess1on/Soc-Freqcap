@@ -31,9 +31,38 @@ pub(crate) fn locked()->bool {
         let v=prop(key).to_ascii_lowercase(); ["honor","huawei","samsung"].iter().any(|s|v.starts_with(s))
     })
 }
-fn headers(out:&mut String,p:&Paths,c:&Config) {
+// Match active()'s observation window and the API's 90 s heartbeat limit.
+// A long screen-off patrol can have a live owner but stale observations.
+fn decimal(s:&str)->Option<i64> {
+    if !s.bytes().all(|b|b.is_ascii_digit()) {return None;}
+    s.parse().ok()
+}
+fn health(owner:Option<i32>,status:&str,heartbeat:&str,now:i64)->(&'static str,i64) {
+    let Some(pid)=owner else {return ("offline",0);};
+    let unique=|key:&str| {
+        let mut values=status.lines().filter_map(|line|line.strip_prefix(key));
+        let value=decimal(values.next()?)?;
+        values.next().is_none().then_some(value)
+    };
+    if status.contains('\0') || unique("pid=")!=Some(i64::from(pid))
+        || !matches!(unique("snapshot_seq="),Some(1..)) {return ("unknown",0);}
+    let Some(ms)=unique("snapshot_ms=").filter(|t|(1..=now).contains(t)) else {return ("unknown",0);};
+    let age=now-ms;
+    let beat=decimal(heartbeat.strip_suffix('\n').unwrap_or(heartbeat));
+    let state=match beat {
+        _ if age>30_000=>"stale",
+        Some(t) if t>0 && t<=now/1000=>if now/1000-t>90 {"stale"}else{"fresh"},
+        _=>"unknown",
+    };
+    (state,age/1000)
+}
+fn headers(out:&mut String,p:&Paths,c:&Config,status:&str) {
+    let beat=super::read_small(&p.runtime.join("heartbeat"),32).unwrap_or_default();
+    let owner=current_owner(p);
+    let (state,age)=health(owner,status,std::str::from_utf8(&beat).unwrap_or_default(),super::mono_ms());
     let fields=&c.fields;let n=|k,lo,hi,d|fields.number(k,lo,hi,d);
-    let _=writeln!(out,"ver={VERSION}\nnmode={}\nalive={}\npaused={}\ninterval={}\ngrace={}",c.modes.len(),u8::from(current_owner(p).is_some()),u8::from(p.data.join("pause").exists()),c.interval,c.grace);
+    let _=writeln!(out,"ver={VERSION}\nnmode={}\nalive={}\npaused={}\ninterval={}\ngrace={}",c.modes.len(),u8::from(owner.is_some()),u8::from(p.data.join("pause").exists()),c.interval,c.grace);
+    let _=writeln!(out,"health_state={state}\nhealth_age_s={age}\nhealth_pid={}",owner.unwrap_or_default());
     let [big,mid2,mid,little]=c.cpu;
     let _=writeln!(out,"pct_big={big}\npct_mid2={mid2}\npct_mid={mid}\npct_little={little}\ngpu_pct={}",c.gpu);
     out.push_str("gpu_min_lock=0\ngpu_boost_off=0\nbig_min=0\nbigoffline=0\ncpu_min_lock=0\ncpu_floor_m=0\n");
@@ -74,7 +103,7 @@ fn cpu_rows(out:&mut String,p:&Paths,c:&Config,eng:&Engine,pols:&[Policy],probe:
     }
     let _=writeln!(out,"ntier={count}");
 }
-fn gpu_rows(out:&mut String,p:&Paths,c:&Config,gpu:Option<GpuSnapshot>,probe:bool){
+fn gpu_rows(out:&mut String,bytes:&[u8],c:&Config,gpu:Option<GpuSnapshot>,probe:bool){
     let Some(g)=gpu else {
         if probe {out.push_str("  node=无 最高=0Hz 封顶=0Hz\n");}
         else {out.push_str("gpu_max=0\ngpu_cap=0\ngpu_dlt=0\ngpu_ok=0\ngpu_unit=Hz\ngpu_kind=\n");}
@@ -86,8 +115,8 @@ fn gpu_rows(out:&mut String,p:&Paths,c:&Config,gpu:Option<GpuSnapshot>,probe:boo
         let _=writeln!(out,"  node={} 最高={}Hz 封顶={goal}Hz",g.path,g.hw_max);return;
     }
     let mut delta=0;
-    if let Ok(bytes)=super::read_small(&p.status(),8192){
-        let s=String::from_utf8_lossy(&bytes);
+    if !bytes.is_empty(){
+        let s=String::from_utf8_lossy(bytes);
         let field=|key:&str|s.lines().rev().find_map(|l|l.strip_prefix(key));
         let number=|key:&str|field(key).and_then(|s|s.parse::<i32>().ok()).unwrap_or_default();
         let app=number("app_gpu=").clamp(0,100);
@@ -105,11 +134,46 @@ fn gpu_rows(out:&mut String,p:&Paths,c:&Config,gpu:Option<GpuSnapshot>,probe:boo
 pub fn report(p:&Paths,probe:bool)->std::io::Result<String> {
     let mut b=String::with_capacity(4096);
     let cfg=Config::cli_snapshot(p)?;let e=Engine::new(&p.root)?;let topo=e.topology()?;
+    let status=super::read_small(&p.status(),8192).unwrap_or_default();
     if probe{b.push_str("=== CPU: down only (kHz); Min and WALT: system ===\n");}
-    else {headers(&mut b,p,&cfg);backend(&mut b);b.push_str(&cores::report(p,false));}
+    else {
+        headers(&mut b,p,&cfg,std::str::from_utf8(&status).unwrap_or_default());
+        backend(&mut b);b.push_str(&cores::report(p,false));
+    }
     cpu_rows(&mut b,p,&cfg,&e,&topo,probe);
     if probe {b.push_str("=== cap backend ===\n");backend(&mut b);b.push_str("=== GPU ===\n");}
     // GPU 探测失败不应吞掉 CPU/进程状态；以不可用行降级，写入端仍会拒绝。
-    gpu_rows(&mut b,p,&cfg,e.gpu().ok().flatten(),probe);
+    gpu_rows(&mut b,&status,&cfg,e.gpu().ok().flatten(),probe);
     Ok(b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::health;
+    const FRAME:&str="pid=42\nsnapshot_ms=100000\nsnapshot_seq=1\n";
+
+    #[test]
+    fn snapshot_and_heartbeat_expire_independently(){
+        assert_eq!(health(Some(42),FRAME,"40\n",130_000),("fresh",30));
+        assert_eq!(health(Some(42),FRAME,"130",130_001),("stale",30));
+        assert_eq!(health(Some(42),FRAME,"39",130_000),("stale",30));
+        for beat in ["","0","-1","131","100\n101","99999999999999999999"] {
+            assert_eq!(health(Some(42),FRAME,beat,102_000),("unknown",2));
+        }
+    }
+
+    #[test]
+    fn old_owner_or_unverifiable_frame_never_fresh(){
+        assert_eq!(health(None,FRAME,"100",100_000),("offline",0));
+        assert_eq!(health(Some(43),FRAME,"100",100_000),("unknown",0));
+        assert_eq!(health(Some(42),FRAME,"99",99_999),("unknown",0));
+        for frame in ["","pid=42\n","pid=42\nsnapshot_ms=100000\n",
+            "pid=42\nsnapshot_ms=100000\nsnapshot_seq=0\n",
+            "pid=42\nsnapshot_ms=0\nsnapshot_seq=1\n"] {
+            assert_eq!(health(Some(42),frame,"100",100_000),("unknown",0));
+        }
+        for extra in ["pid=42","snapshot_ms=100000","snapshot_seq=2","\0"] {
+            assert_eq!(health(Some(42),&format!("{FRAME}{extra}"),"100",100_000),("unknown",0));
+        }
+    }
 }

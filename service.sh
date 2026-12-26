@@ -107,6 +107,38 @@ if [ -f "$SVC_LOG" ]; then
   fi
 fi
 exec >>"$SVC_LOG" 2>&1
+# 仅持监护锁时记录状态变化。重启风暴中每 32 条复查一次大小；
+# 按路径追加，避免另一次 service.sh 已裁剪日志而仍写旧 inode。
+svc_log() {
+  local n tmp
+  _svc_lines=$(((_svc_lines + 1) % 32))
+  if [ "$_svc_lines" = 0 ]; then
+    n=$(stat -c %s "$SVC_LOG" 2>/dev/null)
+    case "$n" in
+      ''|*[!0-9]*) ;;
+      *) if [ "$n" -gt 262144 ]; then
+           tmp=$(mktemp "$SVC_LOG.XXXXXX" 2>/dev/null) || return 0
+           tail -c 131072 "$SVC_LOG" >"$tmp" && mv -f "$tmp" "$SVC_LOG" || rm -f "$tmp"
+         fi ;;
+    esac
+  fi
+  printf '%s watchdog pid=%s %s\n' "$(date '+%m-%d %H:%M:%S' 2>/dev/null)" "$_svc_pid" "$*" 2>/dev/null >>"$SVC_LOG" || :
+}
+
+# 只 wait 自己启动且已消失的子进程；不等待活进程、不接管外部启动者。
+svc_collect() {
+  local rc
+  [ -n "$_svc_child" ] || return 0
+  if kill -0 "$_svc_child" 2>/dev/null &&
+     ! grep -q '^State:[[:space:]]*Z' "/proc/$_svc_child/status" 2>/dev/null; then
+    return 0
+  fi
+  wait "$_svc_child" 2>/dev/null; rc=$?
+  # 127 也可能表示 shell 已丢失作业状态，不能断言是守护返回值。
+  [ "$rc" != 127 ] || rc=unknown_or_127
+  svc_log "child_exit child=$_svc_child rc=$rc"
+  _svc_child=
+}
 echo "===== service.sh $(date '+%m-%d %H:%M:%S' 2>/dev/null) ====="
 
 # 守护是否真的活着。
@@ -239,11 +271,19 @@ ds_start() {
 # 拖住排在本模块之后的所有 service；等开机的轮询最长 150×2+5 秒，
 # 只把 while true 挪进子 shell 不够。
 (
+  _svc_rc=0
+  _svc_paused=0
+  _svc_child=
+  # mksh keeps the launcher PID in $$ inside a background subshell.
+  read -r _svc_pid _svc_rest </proc/self/stat || _svc_pid=unknown
+  _svc_lines=0
+  trap '_svc_rc=$?; svc_log "exit rc=$_svc_rc"' EXIT
   mkdir -p "$DATA/run" || exit 1
   # /data is a private stable directory. Use different inodes for API and
   # supervisor. No deleting by age, no inherited lock in a detached worker.
   exec 9<"$DATA/run" || exit 1
   flock -n 9 9>&9 || exit 0
+  svc_log "enter mode=${1:---boot}"
   if [ "${1:-}" != --monitor ]; then
   boot_guard
   # 等开机完成，让厂商调度先跑起来，本模块再接管。
@@ -299,11 +339,14 @@ ds_start() {
   fi
   # Only the verified owner may be asked to stop. A dead owner does not
   # need a heartbeat timeout. Never truncate the worker lock from here.
-  _suspect=; _delay=5
+  _suspect=; _delay=5; _svc_state=starting
   while [ -d "$MODDIR" ] && [ ! -e "$MODDIR/remove" ] && [ ! -e "$MODDIR/disable" ]; do
+    svc_collect
     if ! allowed; then
+      if [ "$_svc_state" != paused ]; then svc_log "paused"; _svc_state=paused; fi
       _suspect=; "$SLEEP" 15; continue
     fi
+    if [ "$_svc_state" = paused ]; then svc_log "resumed"; _svc_state=running; fi
     if [ -d "$DATA/.scene.pending" ]; then
       sh "$MODDIR/api.sh" scene_recover 9<&- || { "$SLEEP" 10; continue; }
     fi
@@ -316,6 +359,7 @@ ds_start() {
         # Never hard-kill on a missing first frame. Require two stale
         # observations of the same process and revalidate under the API lock.
         if [ "$_suspect" = "$PID" ] && allowed; then
+          svc_log "worker_stale pid=$PID action=recover_stalled"
           sh "$MODDIR/api.sh" recover_stalled "$PID" 9<&- || echo 'worker not verified; retrying'
         fi
         _suspect=$PID
@@ -328,7 +372,10 @@ ds_start() {
       if ! "$PIDOF" socfreqd >/dev/null 2>&1 && allowed && [ -x "$DAEMON" ]; then
         TZ=$(getprop persist.sys.timezone 2>/dev/null); [ -z "$TZ" ] || export TZ
         nohup "$DAEMON" start 9<&- >/dev/null 2>&1 </dev/null &
+        _svc_child=$!
+        svc_log "child_start child=$_svc_child kind=socfreqd"
       fi
+      svc_collect
       "$SLEEP" 5;continue
     fi
     "$SLEEP" 60

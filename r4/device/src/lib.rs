@@ -137,6 +137,8 @@ pub struct Engine {
     screen_off: bool,
     resume_at: i64,
     samples: [Option<cpu::Sample>; 16],
+    cpu_gate: [&'static str;16],
+    observed_max: [Option<i64>;16],
     gpu_retry: i64,
     gpu_errors: u8,
     handoff: HandoffReport,
@@ -152,7 +154,7 @@ impl Engine {
         Ok(Self {
             startup: !journal.rows.is_empty(), root, journal,
             screen_off: false, resume_at: 0, samples: [None; 16],
-            gpu_retry: 0, gpu_errors: 0, handoff: HandoffReport::default(),
+            cpu_gate: ["-";16],observed_max: [None;16], gpu_retry: 0, gpu_errors: 0, handoff: HandoffReport::default(),
         })
     }
 
@@ -162,6 +164,16 @@ impl Engine {
     }
 
     // Gate off-screen patrols by a pre-existing confirmed request per axis.
+    /// Last Max actually read at patrol entry. Diagnostic only, consumed once.
+    pub fn cpu_gate(&self,id:u32)->&'static str {
+        self.cpu_gate.get(id as usize).copied().unwrap_or("-")
+    }
+    pub fn clear_patrol_diagnostics(&mut self) {
+        self.cpu_gate.fill("-"); self.observed_max.fill(None);
+    }
+    pub fn take_patrol_max(&mut self,id:usize)->Option<i64> {
+        self.observed_max.get_mut(id)?.take()
+    }
     pub fn owns_cpu_request(&self, id:u32)->bool {
         self.journal.rows.iter().any(|r|r.cpu && cpu::id(&r.path)==Some(id) && r.valid() && r.until==0)
     }

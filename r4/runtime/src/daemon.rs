@@ -9,6 +9,7 @@ use std::{fmt::Write, io, time::Duration};
 
 mod control;
 mod history;
+mod drift;
 mod plan;
 mod report;
 use control::ControlAction;
@@ -251,6 +252,10 @@ pub struct Daemon {
     cfg:Config,
     started:i64,
     tick:u64,
+    drift:[drift::Drift;17],
+    submitted:[bool;17],
+    gpu_before:Option<(&'static str,i64)>,
+    gpu_path:Option<&'static str>,
     retry_handoff:bool,
     gpu:Report,
     gpu_request:i64,
@@ -277,7 +282,7 @@ impl Daemon {
         Ok(Self {owner,controls,threads,topology,limiter:Default::default(),random:[None;16],temporary:[None;16],
             quiet:Default::default(),random_reason:"inactive",
             min_state:"off",trial:Default::default(),game_cap:None,session:None,selector:Selector::default(),scene:Scene::Recovery,e:engine,
-            events:Watch::new(paths.root==std::path::Path::new("/")),fas:sf_fas::Observer::default(),stamp:None,cfg,started,tick:0,
+            events:Watch::new(paths.root==std::path::Path::new("/")),fas:sf_fas::Observer::default(),stamp:None,cfg,started,tick:0,drift:Default::default(),submitted:[false;17],gpu_before:None,gpu_path:None,
             retry_handoff:!pending.is_empty(),gpu:Report::default(),gpu_request:0,cpu:[Report::default();16],
             failures:0,last_daily:None,plans:[CpuPlan::default();16],
             action:ControlAction::Handoff,history:History::default()})
@@ -290,6 +295,7 @@ impl Daemon {
         if let Ok(cfg)=Config::load(p) {
             if stamps()==before && before[0]!=0 && cfg.valid_strategy() {
                 self.controls.reset_conflicts();
+                self.drift.iter_mut().for_each(drift::Drift::reset);
                 self.quiet.clear();
                 self.cfg=cfg;self.stamp=Some(before);self.failures=0;self.last_daily=None;
                 self.plans=[CpuPlan::default();16];return true;
@@ -364,6 +370,12 @@ impl Daemon {
     }
     fn commit_step(&mut self,p:&Paths,input:&Input,loaded:bool,next:Scene)->io::Result<String>{
         self.tick+=1;
+        self.submitted.fill(false);
+        self.e.clear_patrol_diagnostics();
+        self.gpu_before=None;
+        if self.session!=input.package || self.scene!=next || !loaded {
+            self.drift.iter_mut().for_each(drift::Drift::reset);
+        }
         let next=control::bounded_gap(self.scene,next,input,self.last_daily,
                                       self.retry_handoff,self.e.has_records());
         if !matches!(self.scene,Scene::Recovery|Scene::FocusGap) && !self.scene.applies() && next.applies(){
@@ -644,6 +656,7 @@ impl Daemon {
                     if !self.before_submit(p)? { return Ok(()); }
                     let r=if park {self.e.park_peak(policy.id)?}
                         else {self.e.patrol_cpu(policy.id,target,half_step,extra)?};
+                    self.submitted[i]=r.submitted;
                     if trial.is_some() && r.submitted {self.temporary[i]=trial;}
                     if strict_now {
                         if let Some(x)=extra {
@@ -670,6 +683,7 @@ impl Daemon {
         self.gpu=Report::default();self.gpu_request=0;
         let mut revoked=false;
         let result=self.e.plan_gpu(|g| {
+            self.gpu_before=g.max_hz.map(|hz|(g.path,hz));
             match input.frame.gpu(&self.cfg,g,scene_limit.map_or(0,|r|i32::from(r.pct[4]))) {
                 GpuPlan::Invalid=>self.gpu.result="invalid",
                 GpuPlan::Reject{requested}=>{self.gpu_request=requested;self.gpu.result="rejected";}
@@ -683,6 +697,7 @@ impl Daemon {
         })?;
         if revoked {return self.revoke(p);}
         if let Some(r)=result {
+            self.submitted[16]=r.submitted;
             self.gpu=Report::gpu(self.gpu.goal,r);
             self.events.stats.gpu+=u64::from(r.submitted);
         }
@@ -754,8 +769,10 @@ impl Daemon {
         }
     }
 
-    fn status(&self,paths:&Paths,input:&Input,fas:&str)->io::Result<String>{
-        let mut out=String::with_capacity(3072);
+    fn status(&mut self,paths:&Paths,input:&Input,fas:&str)->io::Result<String>{
+        let mut out=String::with_capacity(4096);
+        let observed=mono_ms();
+        let _=writeln!(out,"snapshot_seq={}\nsnapshot_ms={observed}",self.tick);
         let pending=self.e.pending();
         let receipt=self.e.handoff_report();
         let holding=self.scene==Scene::FocusGap;
@@ -812,6 +829,11 @@ impl Daemon {
         let (ev_num,ev_why)=if all_busy {(0,"cpu_busy")} else {(u8::from(ev=="ok"),ev)};
         let _=writeln!(out,"rnd_ev={ev_num}\nrnd_why={ev_why}");
         let mut rows=Vec::with_capacity(policies.len());
+        for id in 0..16 {
+            if !policies.iter().any(|p| p.id as usize==id) {
+                self.drift[id].reset();self.e.take_patrol_max(id);
+            }
+        }
         for (p,state) in policies.iter().zip(states) {
             let id=p.id as usize;
             let active=active && self.controls.offline() & p.members==0;
@@ -821,6 +843,13 @@ impl Daemon {
                 (false,_)=>"inactive",(true,"matched") if max!=goal=>"unconfirmed",
                 (true,"lower") if max<=0 || max>=goal=>"unconfirmed",(_,result)=>result,
             };
+            let gate=self.e.cpu_gate(id as u32);
+            // Always export a diagnostic reason. A missing gate means this policy
+            // was not reached by the device write path in this frame, not success.
+            let gate=if gate=="-" {
+                match result { "pending"=>"not_attempted", "matched"=>"matched", "inactive"=>"inactive", _=>"unreported" }
+            } else { gate };
+            let _=writeln!(out,"cpu_gate_{id}={gate}");
             let _=writeln!(out,"cpu_goal_{id}={goal}\ncpu_result_{id}={result}\ncpu_min_khz_{id}={}\ncpu_max_khz_{id}={max}\ncpu_cur_khz_{id}={}\ncpucur_{id}={max}",state.min_khz.unwrap_or(0),state.cur_khz.unwrap_or(0));
             if self.cfg.cpumax_random_evidence == RandomEvidence::Required {
                 let why=if !active {"inactive"}
@@ -832,6 +861,9 @@ impl Daemon {
                     else {self.random_reason};
                 let _=writeln!(out,"rnd_policy_{id}={why}");
             }
+            let before=self.e.take_patrol_max(id);
+            self.drift[id].observe((goal,p.members),before,max,self.e.owns_cpu_request(p.id),self.submitted[id],observed);
+            self.drift[id].append(&mut out,format_args!("cpu_{id}"));
             rows.push(Readback{policy:p,state,goal,result});
         }
         let gpu=self.e.gpu().ok().flatten();
@@ -847,6 +879,11 @@ impl Daemon {
             g.frequencies.contains(&goal) && g.min_hz.is_none_or(|floor|floor<=g.hw_min || floor<goal))) {
             result="unconfirmed";
         }
+        let path=gpu.as_ref().map(|g|g.path);
+        if self.gpu_path!=path {self.drift[16].reset();self.gpu_path=path;}
+        let before=self.gpu_before.filter(|(p,_)|Some(*p)==path).map(|(_,v)|v);
+        self.drift[16].observe((goal,backend),before,measured,self.e.owns_gpu_request(),self.submitted[16] && before.is_some(),observed);
+        self.drift[16].append(&mut out,"gpu");
         let waiting=u8::from(result=="pending");
         let _=writeln!(out,"gpu_goal={goal}\ngpu_result={result}\ngpu_request={request}\ngpu_cap={request},{goal},{measured},{backend},{waiting}");
         let journal_ok=!restoring && !pending.walt && !pending.msm && !pending.mtk && !pending.fault

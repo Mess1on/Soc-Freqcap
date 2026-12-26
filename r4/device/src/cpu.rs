@@ -267,7 +267,8 @@ enum Evidence {
 }
 
 /// Neither the monitor nor MSM supplies a restore value. They can only veto.
-fn evidence(root: &Root, p: &Policy, current: i64, off: bool) -> io::Result<Evidence> {
+fn evidence(root: &Root, p: &Policy, current: i64, off: bool, gate: &mut &'static str) -> io::Result<Evidence> {
+    *gate="source_io";
     let msm = match optional(root.text(MSM[0], 1023))? {
         Some(t) => Some(t),
         None => optional(root.text(MSM[1], 1023))?,
@@ -282,11 +283,13 @@ fn evidence(root: &Root, p: &Policy, current: i64, off: bool) -> io::Result<Evid
         return Err(invalid());
     }
     if let Some(text) = msm {
+        *gate="msm_vote_or_format";
         msm_allows(&text, p, current)?;
     }
     if !monitor {
         return Ok(Evidence::Unmonitored);
     }
+    *gate="fqm_config";
     match root.text(&format!("{FQM}/fqm_enable"), 31)?.trim_end() {
         "enabled=0" if !off
             && p.frequencies.first() == Some(&p.hw_min)
@@ -300,6 +303,7 @@ fn evidence(root: &Root, p: &Policy, current: i64, off: bool) -> io::Result<Evid
                 .map_or(p.boost.is_empty(), |text| text.trim_end() == "0")
             && root.text(&format!("{BASE}/cpufreq/boost"), 30)?.trim_end() == "0" => Ok(Evidence::Regular),
         "enabled=1" if root.number(&format!("{FQM}/fqm_dump_enable"))? == 1 => {
+            *gate="fqm_cluster";
             let mut cluster = None;
             for cpu in 0..16 {
                 if mask & (1 << cpu) != 0 {
@@ -309,7 +313,9 @@ fn evidence(root: &Root, p: &Policy, current: i64, off: bool) -> io::Result<Evid
                     }
                 }
             }
+            *gate="fqm_dump";
             let text = root.text(&format!("{FQM}/fqm_dump"), 2050 * 511)?;
+            *gate="fqm_proof";
             fqm(&text, cluster.ok_or_else(invalid)?, current, now_ms())?;
             Ok(Evidence::Fqm)
         }
@@ -416,6 +422,8 @@ impl Engine {
         }
         let path = max_path(id);
         let index = id as usize;
+        self.cpu_gate[index]="-";
+        self.observed_max[index]=None;
         let node = match self.root.node(&path) {
             Ok(n) if (1..=MAX).contains(&n.raw) => n,
             _ => {
@@ -427,6 +435,7 @@ impl Engine {
         let base = p.snap(target_khz).unwrap_or(0);
         if !self.can_apply()? {
             self.samples[index] = None;
+            self.cpu_gate[index]="handoff";
             return Ok(Outcome::new(Status::Pending, base, Some(node.raw)));
         }
         let owner = self.sync(&path, node)?;
@@ -440,13 +449,14 @@ impl Engine {
             return Ok(Outcome::new(Status::Unconfirmed, 0, Some(node.raw)));
         }
         let owned = matches!(owner, super::Ownership::Confirmed);
+        self.observed_max[id as usize]=Some(node.raw);
         let goal = plan::select(&p, node.raw, base, half_step,
                                 extra.filter(|_| owned && base == target_khz));
         let result = |s| Ok(Outcome::new(s, goal, Some(node.raw)));
         if node.raw <= goal || matches!(owner, super::Ownership::Pending) {
             self.samples[index] = None;
             return result(if node.raw < goal { Status::Lower }
-                else if matches!(owner, super::Ownership::Pending) { Status::Pending }
+                else if matches!(owner, super::Ownership::Pending) { self.cpu_gate[index]="ownership"; Status::Pending }
                 else { Status::Matched });
         }
         if floor(&self.root, &p, node, base, goal, park).is_err() {
@@ -459,17 +469,21 @@ impl Engine {
         }
         let now = now_ms();
         if now <= 0 || now < self.resume_at {
+            self.cpu_gate[index]="resume";
             self.samples[index] = None;
             return result(Status::Pending);
         }
         let off = self.screen_off;
         let proof = if matches!(owner, super::Ownership::New) && node.raw != p.hw_max {
-            let Ok(proof) = evidence(&self.root, &p, node.raw, off) else {
+            let mut why="-";
+            let Ok(proof) = evidence(&self.root, &p, node.raw, off, &mut why) else {
+                self.cpu_gate[index]=why;
                 self.samples[index] = None;
                 return result(Status::Pending);
             };
             let sample = Sample { since: now, id: node.id, value: node.raw, evidence: proof, mask: p.members };
             if !stable(&mut self.samples[index], sample, now) {
+                self.cpu_gate[index]="stabilizing";
                 return result(Status::Pending);
             }
             Some(proof)
@@ -483,7 +497,7 @@ impl Engine {
                 return Err(invalid());
             }
             if let Some(expected) = proof {
-                if evidence(root, &p, node.raw, off)? != expected {
+                if evidence(root, &p, node.raw, off, &mut "-")? != expected {
                     return Err(invalid());
                 }
             }
