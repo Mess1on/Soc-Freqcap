@@ -198,9 +198,7 @@ impl Config {
     // These settings existed (often enabled by default) before R4 could
     // execute them. Only a new, explicit control transaction grants access.
     pub(crate) fn opted(&self,key:&str)->bool {
-        // FAS_ENABLED is the explicit user opt-in itself.
         if key == "FAS_ENABLED" { return self.fields.get("STRATEGY")==Some("cap"); }
-        // GPU Boost suppression follows an explicitly consented cap/smart scene.
         if key == "GPU_BOOST_OFF" {
             return matches!(self.fields.get("STRATEGY"),Some("cap"|"smart"))
                 && self.fields.get("R4_OPT_GPU_BOOST_OFF")==Some("1");

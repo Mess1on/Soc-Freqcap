@@ -445,7 +445,6 @@ impl Daemon {
         if let Some(summary)=frame.history {
             self.history.record(&self.owner,&p.runtime,input.now,summary.as_bytes())?;
         }
-        // FAS is game-only and explicitly enabled; observation never owns a trial.
         let active=game.filter(|_|self.cfg.enabled("FAS_ENABLED")
             && self.cfg.fields.get("FAS_OBSERVE")!=Some("1") && self.permitted(p));
         let plan=if let Some(pkg)=active {
@@ -491,7 +490,7 @@ impl Daemon {
             && self.controls.offline()==0 && self.permitted(p) {
             if let Some(generation)=self.stamp {
                 let (owner,cfg)=(&self.owner,&self.cfg);
-                self.threads.step(p,cfg,input,false,generation,
+                self.threads.step(p,cfg,input,generation,
                     || Self::authorized(owner,cfg,Some(generation),p))?;
             } else {self.threads.yield_tasks(p)?;}
         }else if !exclusive {self.threads.yield_tasks(p)?;}

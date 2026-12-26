@@ -104,6 +104,7 @@ impl Rig {
         r.put("dev/cpuset/top-app/cgroup.procs", "500\n");
         r.put("dev/cpuset/top-app/effective_cpus", "0-7");
         r.put("proc/500/cmdline", "dev.example\0");
+        r.put("data/system/packages.list", "dev.example 10046 0\n");
         r.task(500, "Profile Saver", 1);
         r.task(501, "Profile Saver", 2);
         r.task(502, "RenderThread", 3);
@@ -111,188 +112,11 @@ impl Rig {
     }
     fn tick(&mut self, now: i64) {
         self.input.now = now;
+        self.worker.refresh_rules(&self.p).unwrap();
         self.worker
-            .step(&self.p, &self.cfg, &self.input, false, self.gen, || true)
+            .step(&self.p, &self.cfg, &self.input, self.gen, || true)
             .unwrap();
     }
-    fn claim(&mut self) {
-        self.tick(1000);
-        self.tick(1350);
-        assert!(writes().is_empty());
-        self.tick(1700);
-        assert_eq!(writes(), [(501, 63)]);
-        assert!(self.p.runtime.join("affinity.saved").exists());
-    }
-}
-#[test]
-fn stable_affinity_no_repeat_then_exit_and_restore() {
-    let mut r = Rig::new();
-    r.claim();
-    r.tick(2050);
-    r.tick(2400);
-    assert_eq!(writes().len(), 1);
-    r.input.screen = Some(false);
-    r.tick(2750);
-    assert_eq!(writes(), [(501, 63), (501, 255)]);
-    assert!(!r.p.runtime.join("affinity.saved").exists());
-}
-#[test]
-fn external_owner_and_reused_tid_are_never_overwritten() {
-    let mut r = Rig::new();
-    r.claim();
-    external(501, 255);
-    r.tick(2100);
-    for t in [3200, 3600, 4000, 6200, 6600, 7000] {
-        r.tick(t);
-    }
-    assert_eq!(writes(), [(501, 63)]);
-    let mut r = Rig::new();
-    r.claim();
-    r.task(501, "Profile Saver", 100);
-    external(501, 63);
-    r.input.camera = true;
-    r.tick(2200);
-    assert_eq!(writes(), [(501, 63)]);
-}
-#[test]
-fn group_change_keeps_pending_until_full_restore() {
-    let mut r = Rig::new();
-    r.claim();
-    r.put("dev/cpuset/top-app/effective_cpus", "0-5");
-    r.tick(2050);
-    assert!(r.worker.has_pending());
-    assert_eq!(writes().len(), 1);
-    r.put("dev/cpuset/top-app/effective_cpus", "0-7");
-    r.tick(2400);
-    assert!(!r.worker.has_pending());
-    assert_eq!(writes(), [(501, 63), (501, 255)]);
-}
-
-#[test]
-fn scan_resumes_after_budget_and_does_not_wrap_in_place() {
-    let mut r = Rig::new();
-    for tid in 510..660 {
-        r.task(tid, "unknown", 22);
-    }
-    let root = r.p.root.join("proc/500/task");
-    let tid = fs::read_dir(&root)
-        .unwrap()
-        .skip(128)
-        .map(|e| {
-            e.unwrap()
-                .file_name()
-                .to_string_lossy()
-                .parse::<i32>()
-                .unwrap()
-        })
-        .find(|&tid| tid >= 510)
-        .unwrap();
-    r.task(tid, "arch_disk_io_2", 22);
-    r.tick(1000);
-    assert!(!r.worker.candidates.iter().any(|c| c.tid == tid));
-    r.tick(3000);
-    assert!(r.worker.candidates.iter().any(|c| c.tid == tid));
-    assert!(r.worker.scan.is_none());
-}
-#[test]
-fn game_scheduler_handoff_does_not_change_task_affinity() {
-    let mut r = Rig::new();
-    r.put("data/adb/soc_freqcap/socfreq.conf", "STRATEGY=cap\nBOOT_FULL_S=0\nTHREAD_ALLOC=1\nR4_OPT_THREAD_ALLOC=1\nTHREAD_ALLOC_GAME=1\nR4_OPT_THREAD_ALLOC_GAME=1\nTHREAD_SCAN_SEC=2\n");
-    r.put("data/adb/soc_freqcap/games.txt", "dev.game\n");
-    r.task(540, "RHIThread", 25);
-    let mut d = crate::daemon::Daemon::claim(&r.p).unwrap();
-    let mut now = crate::mono_ms();
-    for (pkg, expected) in [("dev.example", 63), ("dev.game", 255), ("dev.example", 63)] {
-        r.put("proc/500/cmdline", &format!("{pkg}\0"));
-        r.input.package = Some(pkg.into());
-        for _ in 0..10 {
-            now += 350;
-            r.input.now = now;
-            let valid = d.prepare(&r.p).is_some();
-            let status = d.sampled(&r.p, &r.input, valid).unwrap();
-            if pkg == "dev.game" {
-                assert!(status.lines().any(|l| l == "state=game"));
-                assert!(!r.p.runtime.join("affinity.saved").exists());
-                assert_eq!(writes(), [(501, 63), (501, 255)]);
-            }
-        }
-        assert_eq!(affinity_get(501).unwrap(), Some(expected));
-    }
-}
-#[test]
-fn changed_configuration_and_pressure_end_a_lease() {
-    let mut r = Rig::new();
-    r.claim();
-    r.gen[1] += 1;
-    r.tick(2050);
-    assert_eq!(writes(), [(501, 63), (501, 255)]);
-    let mut r = Rig::new();
-    r.claim();
-    r.input.sample.psi_pct = 16;
-    r.tick(2050);
-    assert_eq!(writes(), [(501, 63), (501, 255)]);
-    let mut r = Rig::new();
-    r.tick(1000);
-    r.tick(1350);
-    r.input.now = 1700;
-    r.worker
-        .step(&r.p, &r.cfg, &r.input, false, r.gen, || false)
-        .unwrap();
-    assert!(writes().is_empty());
-    assert!(!r.p.runtime.join("affinity.saved").exists());
-}
-#[test]
-fn counter_reset_source_switch_and_queue_spike_require_new_samples() {
-    let mut r = Rig::new();
-    for (ms, run, wait) in [
-        (1000, 1, 1),
-        (1350, 2, 2),
-        (1700, 1, 3),
-        (2050, 2, 4),
-        (2400, 3, 5),
-        (2750, 4, 100_000_000),
-    ] {
-        r.put("proc/500/task/501/schedstat", &format!("{run} {wait} 9"));
-        r.tick(ms);
-        if ms < 2400 {
-            assert!(writes().is_empty());
-        }
-    }
-    assert_eq!(writes(), [(501, 63), (501, 255)]);
-    let mut r = Rig::new();
-    r.tick(1000);
-    r.tick(1350);
-    r.put("proc/500/task/501/schedstat", "100 1 2");
-    r.tick(1700);
-    r.tick(2050);
-    assert!(writes().is_empty());
-    r.tick(2400);
-    assert_eq!(writes(), [(501, 63)]);
-    r.tick(4400);
-    assert_eq!(writes().last(), Some(&(501, 255)));
-}
-#[test]
-fn do_not_claim_restricted_or_protected_threads() {
-    let mut r = Rig::new();
-    external(501, 3);
-    for t in [1000, 1400, 1800] {
-        r.tick(t);
-    }
-    assert!(writes().is_empty());
-    r.input.camera = true;
-    assert_eq!(Threads::gate(&r.cfg, &r.input, false), Err("protected"));
-    r.input.camera = false;
-    r.input.source = "underlay".into();
-    assert_eq!(Threads::gate(&r.cfg, &r.input, false), Err("foreground"));
-    r.input.source = "window".into();
-    r.input.confirmed = false;
-    assert_eq!(Threads::gate(&r.cfg, &r.input, false), Err("foreground"));
-    assert!(role("Job.Worker 8", true, 0, 1).is_none());
-    assert!(role("Job.Worker 8", true, -1, 0).is_none());
-    assert!(role("Job.Worker 8x", true, 0, 0).is_none());
-}
-
-impl Rig {
     fn rules(&mut self, raw: &str) {
         use std::os::unix::fs::PermissionsExt;
         self.put("data/adb/soc_freqcap/rules.tmp", raw);
@@ -301,74 +125,223 @@ impl Rig {
         fs::rename(tmp, self.p.data.join("thread_rules.conf")).unwrap();
         self.worker.refresh_rules(&self.p).unwrap();
     }
+    fn profile(&mut self, raw: &str) {
+        self.put("data/adb/soc_freqcap/thread_profile.conf", raw);
+        self.worker.refresh_rules(&self.p).unwrap();
+    }
 }
 #[test]
-fn app_default_exact_override_and_reload_restore() {
+fn static_immediate_even_under_pressure_and_without_focus() {
+    let mut r = Rig::new();
+    r.input.sample.psi_pct = 99;
+    r.input.package = None;
+    r.input.confirmed = false;
+    r.input.screen = Some(false);
+    r.profile("dev.example=low\n[6+2]\ndev.example{Render*}=7\n");
+    r.tick(1000);
+    assert_eq!(affinity_get(502).unwrap(), Some(128));
+    assert_eq!(affinity_get(501).unwrap(), Some(63));
+    let n = writes().len();
+    r.tick(3000);
+    assert_eq!(writes().len(), n);
+    r.worker.release(&r.p).unwrap();
+    assert!(!r.p.runtime.join("affinity.saved").exists());
+    for i in 500..503 {
+        assert_eq!(affinity_get(i).unwrap(), Some(255));
+    }
+}
+#[test]
+fn external_drift_repaired_and_original_preserved() {
+    let mut r = Rig::new();
+    r.rules("dev.example|all|3-5\n");
+    external(501, 15);
+    r.tick(1000);
+    assert_eq!(affinity_get(501).unwrap(), Some(56));
+    external(501, 255);
+    r.tick(3000);
+    assert_eq!(affinity_get(501).unwrap(), Some(56));
+    r.rules("");
+    assert_eq!(affinity_get(501).unwrap(), Some(15));
+}
+#[test]
+fn registration_and_pid_reuse() {
+    let mut r = Rig::new();
+    r.rules("dev.example|all|0-2\n");
+    r.put("data/system/packages.list", "dev.example 10099 0\n");
+    r.tick(1000);
+    assert!(writes().is_empty());
+    r.put("data/system/packages.list", "dev.example 10046 0\n");
+    r.tick(3000);
+    assert_eq!(affinity_get(501).unwrap(), Some(7));
+    r.task(501, "different", 500);
+    external(501, 7);
+    r.rules("");
+    assert_eq!(affinity_get(501).unwrap(), Some(7));
+}
+#[test]
+fn no_rules_no_automatic_fallback() {
+    let mut r = Rig::new();
+    r.rules("dev.other|all|7\n");
+    r.tick(1000);
+    r.tick(5000);
+    assert!(writes().is_empty());
+    assert_eq!(r.worker.candidates, 0);
+    r.profile("dev.example{Render*}=peak\n");
+    r.tick(6000);
+    assert_eq!(writes(), [(502, 192)]);
+    r.rules("dev.example|e:52656e646572546872656164|system\n");
+    r.tick(7000);
+    assert!(r.worker.owned.is_empty());
+}
+#[test]
+fn foreground_background_and_clipped_group_restore() {
+    let mut r = Rig::new();
+    r.rules("dev.example|all|3-5\n");
+    r.tick(1000);
+    r.put("proc/500/task/502/cpuset", "/background");
+    r.put("dev/cpuset/background/effective_cpus", "0-3");
+    external(502, 15);
+    r.input.package = Some("dev.other".into());
+    r.tick(1300);
+    assert_eq!(affinity_get(502).unwrap(), Some(8));
+    assert_eq!(affinity_get(501).unwrap(), Some(56));
+    r.put("dev/cpuset/background/effective_cpus", "0-7");
+    r.tick(3400);
+    assert_eq!(affinity_get(502).unwrap(), Some(56));
+    r.worker.release(&r.p).unwrap();
+    assert_eq!(affinity_get(502).unwrap(), Some(255));
+}
+#[test]
+fn game_and_daily_switches_are_independent_across_processes() {
+    let mut r = Rig::new();
+    r.rules("dev.example|all|0-2\ndev.game|all|7\n");
+    r.put(
+        "data/system/packages.list",
+        "dev.example 10046 0\ndev.game 10047 0\n",
+    );
+    r.put("proc/900/cmdline", "dev.game\0");
+    r.put("proc/900/task/900/cpuset", "/top-app");
+    r.put(
+        "proc/900/status",
+        "Tgid: 900\nUid: 10047 10047 10047 10047\n",
+    );
+    let st = fs::read_to_string(r.p.root.join("proc/500/stat"))
+        .unwrap()
+        .replacen("500 (", "900 (", 1);
+    r.put("proc/900/stat", &st);
+    external(900, 255);
+    for (i, (daily, game)) in [(1, 0), (1, 1), (0, 1), (0, 0)].into_iter().enumerate() {
+        r.cfg=Config::parse(crate::config::Fields::parse(&format!("STRATEGY=cap\nTHREAD_ALLOC={daily}\nR4_OPT_THREAD_ALLOC=1\nTHREAD_ALLOC_GAME={game}\nR4_OPT_THREAD_ALLOC_GAME=1\n")));
+        r.cfg.games = vec![Box::<str>::from("dev.game")].into_boxed_slice();
+        r.gen[0] += 1;
+        r.tick(1000 + i as i64);
+        assert_eq!(
+            affinity_get(501).unwrap(),
+            Some(if daily == 1 { 7 } else { 255 })
+        );
+        assert_eq!(
+            affinity_get(900).unwrap(),
+            Some(255)
+        );
+    }
+}
+#[test]
+fn explicit_exceptions_and_critical_threads() {
     let mut r = Rig::new();
     r.task(503, "Job.Worker 1", 4);
     r.task(504, "binder:500_1", 5);
     r.task(505, "AudioTrack", 6);
-    r.task(506, "Existing", 7);
-    external(506, 15);
     r.rules("dev.example|all|0-3\ndev.example|e:52656e646572546872656164|system\ndev.example|p:4a6f62|7\n");
-    for now in [1000, 1350, 1700] {
-        r.tick(now);
+    r.tick(1000);
+    for (id, m) in [
+        (500, 15),
+        (501, 15),
+        (502, 255),
+        (503, 128),
+        (504, 255),
+        (505, 255),
+    ] {
+        assert_eq!(affinity_get(id).unwrap(), Some(m));
     }
-    assert_eq!(affinity_get(500).unwrap(), Some(15));
-    assert_eq!(affinity_get(501).unwrap(), Some(15));
-    assert_eq!(affinity_get(502).unwrap(), Some(255));
-    assert_eq!(affinity_get(503).unwrap(), Some(128));
-    assert_eq!(affinity_get(504).unwrap(), Some(255));
-    assert_eq!(affinity_get(505).unwrap(), Some(255));
-    assert_eq!(affinity_get(506).unwrap(), Some(15));
-    let mut status = String::new();
-    r.worker.status(&mut status);
-    assert!(status.contains("ta_custom=3\n") && status.contains("ta_active=3\n"));
-    r.rules("");
+    let mut s = String::new();
+    r.worker.status(&mut s);
+    assert!(s.contains("ta_bind_api=1\n") && s.contains("ta_active=3\n"));
+    r.rules("bad\n");
+    r.tick(3000);
+    assert_eq!(r.worker.why, "rules");
     assert!(r.worker.owned.is_empty());
-    for tid in [500, 501, 503] {
-        assert_eq!(affinity_get(tid).unwrap(), Some(255));
-    }
-    assert_eq!(affinity_get(506).unwrap(), Some(15));
 }
 #[test]
-fn custom_zones_respect_online_and_authority() {
+fn revoked_generation_must_not_apply() {
+    let mut r = Rig::new();
+    r.rules("dev.example|all|7\n");
+    r.input.now = 1000;
+    r.worker
+        .step(&r.p, &r.cfg, &r.input, r.gen, || false)
+        .unwrap();
+    assert!(writes().is_empty());
+    fs::remove_file(r.p.data.join("thread_rules.conf")).unwrap();
+    r.worker
+        .step(&r.p, &r.cfg, &r.input, r.gen, || true)
+        .unwrap();
+    assert!(writes().is_empty());
+    assert!(!r.p.runtime.join("affinity.saved").exists());
+}
+#[test]
+fn sweep_resumes_across_large_process_and_prunes_dead_threads() {
+    let mut r = Rig::new();
+    for i in 510..1060 {
+        r.task(i, "worker", 12);
+    }
+    r.rules("dev.example|all|low\n");
+    r.tick(1000);
+    assert!(r.worker.owned.len() <= 512);
+    r.tick(1400);
+    assert_eq!(r.worker.owned.len(), 553);
+    fs::remove_dir_all(r.p.root.join("proc/500/task/515")).unwrap();
+    r.tick(3400);
+    r.tick(3800);
+    assert_eq!(r.worker.owned.len(), 552);
+    r.worker.release(&r.p).unwrap();
+    assert!(!r.worker.has_pending());
+}
+#[test]
+fn delay_applies_once_per_process_not_on_focus_switch() {
+    let mut r = Rig::new();
+    r.cfg = Config::parse(crate::config::Fields::parse(
+        "STRATEGY=cap\nTHREAD_ALLOC=1\nR4_OPT_THREAD_ALLOC=1\nTHREAD_DELAY_SEC=1\n",
+    ));
+    r.rules("dev.example|all|low\n");
+    r.tick(1000);
+    assert!(writes().is_empty());
+    r.tick(2000);
+    assert_eq!(writes().len(), 3);
+    r.input.package = None;
+    r.tick(3000);
+    assert_eq!(writes().len(), 3);
+}
+#[test]
+fn clipped_restore_does_not_widen_outside_group() {
+    let mut r = Rig::new();
+    r.rules("dev.example|all|0-2\n");
+    r.tick(1000);
+    r.put("dev/cpuset/top-app/effective_cpus", "0-3");
+    r.worker.yield_tasks(&r.p).unwrap();
+    assert!(r.worker.has_pending());
+    r.put("dev/cpuset/top-app/effective_cpus", "0-7");
+    r.worker.release(&r.p).unwrap();
+    assert!(!r.worker.has_pending());
+}
+#[test]
+fn system_and_empty_intersection_never_replace_a_thread() {
     let mut r = Rig::new();
     r.put("sys/devices/system/cpu/present", "0-7");
-    let raw = "dev.example|all|peak\n";
-    let info = inspect(&r.p, raw.as_bytes()).unwrap();
-    assert!(info.contains("peak=6-7\n") && info.contains("middle=-\n"));
-    assert!(inspect(&r.p, b"dev.example|all|8\n").is_none());
-    r.rules(raw);
-    for now in [1000, 1350, 1700] {
-        r.tick(now);
-    }
-    assert_eq!(affinity_get(500).unwrap(), Some(192));
-    r.rules("broken\n");
-    r.tick(2050);
-    assert_eq!(r.worker.why, "rules");
-    assert_eq!(affinity_get(500).unwrap(), Some(255));
-    r.rules("dev.other|all|7\n");
-    r.tick(2400);
-    r.tick(2750);
-    r.tick(3100);
-    assert_eq!(affinity_get(500).unwrap(), Some(255));
-    assert_eq!(affinity_get(501).unwrap(), Some(63));
-    r.rules(raw);
-    r.cfg = Config::parse(crate::config::Fields::parse(
-        "STRATEGY=cap\nTHREAD_ALLOC=1\n",
-    ));
-    r.tick(3450);
-    assert!(!r.worker.enabled && r.worker.owned.is_empty());
-}
-#[test]
-fn changing_rules_between_scan_and_write_cancels_the_request() {
-    let mut r = Rig::new();
-    r.rules("dev.example|all|0-3\n");
+    r.put("dev/cpuset/top-app/effective_cpus", "0-3");
+    r.profile("dev.example=low\n");
+    r.rules("dev.example|all|7\n");
     r.tick(1000);
-    r.tick(1350);
-    fs::remove_file(r.p.data.join("thread_rules.conf")).unwrap();
-    r.tick(1700);
     assert!(writes().is_empty());
-    assert!(!r.worker.has_pending());
+    assert!(inspect(&r.p, b"dev.example|all|8\n").is_none());
+    let info = inspect(&r.p, b"dev.example|all|7\n").unwrap();
+    assert!(info.contains("peak=6-7\n"));
 }

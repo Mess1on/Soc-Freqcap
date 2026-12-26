@@ -1,26 +1,25 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-//! Conservative, single-owner affinity hints for already verified foreground apps.
-//! This module never moves a task between cgroups, changes priority, or writes a
-//! frequency control.  A journal row is written before every kernel write.
+//! 逐包、逐线程持续应用规则。只修改应用线程允许的核心，不写分组、频率或调度优先级。
 use crate::{
     config::{Config, Mode},
     daemon::Input,
     lifecycle, Paths,
 };
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 mod journal;
-mod load;
-mod roles;
+mod profile;
 mod rules;
 pub(crate) use rules::inspect;
+pub(crate) fn profile_inspect(raw: &[u8]) -> Option<String> {
+    profile::Profile::inspect(raw)
+}
 mod topology;
-use journal::{restore_action, Restore};
-use roles::role;
+use journal::Restore;
 use std::{fmt::Write as FmtWrite, fs, io, path::Path};
 use topology::{cpulist, online_mask, topology, Mask, Plan};
 
 const MAX_TASKS: usize = 16;
-const MAX_CUSTOM: usize = 256;
-const WRITES_PER_STEP: usize = 12;
+const MAX_CUSTOM: usize = 8192;
 #[cfg(not(test))]
 const CPU_BYTES: usize = 128;
 const APP_UID_LOW: u32 = 10_000;
@@ -51,7 +50,6 @@ struct Stat {
     name: [u8; 32],
     len: usize,
     start: u64,
-    ticks: u64,
     nice: i64,
     policy: u64,
 }
@@ -60,29 +58,12 @@ impl Stat {
         std::str::from_utf8(&self.name[..self.len]).unwrap_or("")
     }
 }
-#[derive(Clone, Copy, Default)]
-struct Runtime {
-    run: u64,
-    wait: u64,
-    valid: bool,
-}
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Session {
     pid: i32,
     uid: u32,
     start: u64,
     package: String,
-}
-#[derive(Clone)]
-struct Candidate {
-    tid: i32,
-    role: Role,
-    stat: Stat,
-    before: Mask,
-    runtime: Runtime,
-    last_now: i64,
-    steady: u8,
-    target: Mask,
 }
 #[derive(Clone)]
 struct Owned {
@@ -102,26 +83,23 @@ pub(crate) struct Threads {
     rules: rules::Rules,
     rule_version: Option<rules::Version>,
     invalid_rules: bool,
+    profile: profile::Profile,
+    profile_version: Option<rules::Version>,
+    invalid_profile: bool,
     loaded: bool,
     dirty: bool,
-    owned: Vec<Owned>,
-    candidates: Vec<Candidate>,
-    session: Option<Session>,
+    owned: BTreeMap<i32, Owned>,
+    candidates: usize,
+    pass: Pass,
+    focus: Option<String>,
+    starts: BTreeMap<(i32, u64), i64>,
     next_scan: i64,
-    scan: Option<fs::ReadDir>,
     plan: Option<Plan>,
     generation: Option<[u64; 9]>,
-    // 已被外部重设的线程不在本会话中反复争抢。
-    yielded: Vec<(i32, u64)>,
-    not_before: i64,
     scene: &'static str,
     state: &'static str,
     why: &'static str,
     enabled: bool,
-    maint: usize,
-    io: usize,
-    render: usize,
-    work: usize,
 }
 
 fn err(s: &'static str) -> io::Error {
@@ -172,11 +150,6 @@ fn proc_stat(raw: &[u8], wanted: i32) -> Option<Stat> {
     if rest.len() <= 38 {
         return None;
     }
-    let ticks = rest
-        .get(11)?
-        .parse::<u64>()
-        .ok()?
-        .checked_add(rest.get(12)?.parse().ok()?)?;
     let nice = rest.get(16)?.parse::<i64>().ok()?;
     let start = rest.get(19)?.parse::<u64>().ok()?;
     let policy = rest.get(38)?.parse::<u64>().ok()?;
@@ -189,7 +162,6 @@ fn proc_stat(raw: &[u8], wanted: i32) -> Option<Stat> {
         name: copied,
         len: name.len(),
         start,
-        ticks,
         nice,
         policy,
     })
@@ -358,30 +330,6 @@ fn affinity_set(tid: i32, mask: Mask) -> io::Result<bool> {
     Ok(rc == 0)
 }
 
-fn runtime(p: &Paths, pid: i32, tid: i32) -> Runtime {
-    let path = p.root.join(format!("proc/{pid}/task/{tid}/schedstat"));
-    let Ok(v) = text(&path, 128) else {
-        return Runtime::default();
-    };
-    let mut it = v
-        .split(|b| b.is_ascii_whitespace())
-        .filter(|x| !x.is_empty())
-        .map(parse_num);
-    let (Some(Some(run)), Some(Some(wait)), Some(Some(n))) = (it.next(), it.next(), it.next())
-    else {
-        return Runtime::default();
-    };
-    if it.next().is_some() || run == 0 || n == 0 {
-        Runtime::default()
-    } else {
-        Runtime {
-            run,
-            wait,
-            valid: true,
-        }
-    }
-}
-
 fn config_num(cfg: &Config, key: &str, default: i32, low: i32, high: i32) -> i32 {
     cfg.fields
         .get(key)
@@ -393,594 +341,294 @@ fn config_num(cfg: &Config, key: &str, default: i32, low: i32, high: i32) -> i32
         .filter(|n| (*n >= low) && (*n <= high))
         .unwrap_or(default)
 }
-// 游戏交权时传感器可能不采集日常压力，只读同一内核指标。
-fn game_pressure_ok(p: &Paths) -> bool {
-    let Ok(raw) = text(&p.root.join("proc/pressure/cpu"), 1024) else {
-        return false;
-    };
-    let Some(line) = std::str::from_utf8(&raw)
-        .ok()
-        .and_then(|v| v.lines().next())
-        .and_then(|l| l.strip_prefix("some "))
-    else {
-        return false;
-    };
-    let mut fields = line
-        .split_ascii_whitespace()
-        .filter_map(|v| v.strip_prefix("avg10="));
-    fields
-        .next()
-        .and_then(|s| s.parse::<f32>().ok())
-        .is_some_and(|v| (0.0..15.0).contains(&v))
-        && fields.next().is_none()
-}
-impl Threads {
-    fn pause(&mut self, p: &Paths, reason: &'static str) -> io::Result<()> {
-        self.yield_tasks(p)?;
-        if !self.has_pending() {
-            self.why = reason;
-            self.state = match reason {
-                "off" => "off",
-                "topology" => "topology",
-                "identity" => "unavailable",
-                _ => "wait",
-            };
+// 只扫描 Android 普通应用。对照平台包表，避免仅凭可修改的进程名给其他 UID 绑核。
+fn package_ids(p: &Paths) -> io::Result<BTreeMap<String, u32>> {
+    let raw = text(&p.root.join("data/system/packages.list"), 4 * 1024 * 1024)?;
+    let mut ids = BTreeMap::new();
+    for line in raw.split(|b| *b == b'\n') {
+        let mut fields = line.split(|b| *b == b' ');
+        let (Some(pkg), Some(id)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        let (Ok(pkg), Some(uid)) = (
+            std::str::from_utf8(pkg),
+            parse_num(id).and_then(|n| u32::try_from(n).ok()),
+        ) else {
+            continue;
+        };
+        if app_uid(uid) {
+            ids.insert(pkg.to_owned(), uid);
         }
-        Ok(())
     }
-    fn process(&self, p: &Paths, package: &str) -> io::Result<Option<Session>> {
-        let mut found: Option<Session> = None;
-        // cpuset 切换期间，部分 ROM 的主进程只在 cpuctl 的 top-app 中。
-        // 仍需前台包名、主进程 UID、出生时间及 cpuset 全部吻合。
-        let mut ids = std::collections::BTreeSet::new();
-        for file in [
-            "dev/cpuset/top-app/cgroup.procs",
-            "dev/cpuctl/top-app/cgroup.procs",
-            "sys/fs/cgroup/top-app/cgroup.procs",
-        ] {
-            let bytes = match text(&p.root.join(file), 4096) {
-                Ok(v) => v,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e),
-            };
-            let Ok(names) = std::str::from_utf8(&bytes) else {
-                return Ok(None);
-            };
-            for s in names.split_ascii_whitespace() {
-                let Ok(pid) = s.parse::<i32>() else {
-                    return Ok(None);
-                };
-                if pid > 1 {
-                    ids.insert(pid);
-                }
-                if ids.len() > 128 {
-                    return Ok(None);
-                }
-            }
-        }
-        for pid in ids {
-            let Some(cmd) = read_cmdline(p, pid)? else {
+    Ok(ids)
+}
+
+#[derive(Default)]
+struct Pass {
+    queue: VecDeque<Session>,
+    tasks: Option<fs::ReadDir>,
+    seen: BTreeSet<i32>,
+    matches: usize,
+    limited: bool,
+}
+
+struct Request {
+    row: Owned,
+    name: Stat,
+    expected: Mask,
+    package: String,
+    previous: Option<Owned>,
+}
+
+impl Threads {
+    fn discover(&mut self, p: &Paths, cfg: &Config, plan: Plan, input: &Input) -> io::Result<()> {
+        let ids = package_ids(p)?;
+        let packages = self
+            .profile
+            .packages(plan)
+            .chain(self.rules.packages())
+            // Listed games are owned by the platform scheduler. Soc thread
+            // placement is application-only, regardless of legacy game flags.
+            .filter(|pkg| !cfg.is_game(pkg)
+                && cfg.enabled("THREAD_ALLOC")
+                && cfg.mode(pkg) != Mode::Full)
+            .collect::<BTreeSet<_>>();
+        let mut sessions = Vec::new();
+        for entry in fs::read_dir(p.root.join("proc"))?.flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.parse::<i32>().ok())
+                .filter(|v| *v > 1)
+            else {
                 continue;
             };
-            if cmd != package {
-                continue;
-            }
-            let Some(st) = read_stat(p, pid, pid)? else {
+            let Some(package) = read_cmdline(p, pid).ok().flatten() else {
                 continue;
             };
-            let Some(uid) = read_uid(p, pid, pid)? else {
+            if !packages.contains(package.as_str()) {
+                continue;
+            }
+            let Some(&uid) = ids.get(crate::config::package(&package)) else {
                 continue;
             };
-            if !app_uid(uid) {
+            if read_uid(p, pid, pid).ok().flatten() != Some(uid) {
                 continue;
             }
-            if allowed(p, pid, pid, true)?.is_none() {
+            let Some(st) = read_stat(p, pid, pid).ok().flatten() else {
                 continue;
-            }
-            if found.is_some() {
-                return Ok(None);
-            }
-            found = Some(Session {
+            };
+            sessions.push(Session {
                 pid,
                 uid,
                 start: st.start,
-                package: package.to_owned(),
+                package,
             });
         }
-        Ok(found)
-    }
-    fn task(
-        &self,
-        p: &Paths,
-        app: &Session,
-        tid: i32,
-        game: bool,
-    ) -> io::Result<Option<(Stat, Role, Mask, Mask)>> {
-        let Some(st) = read_stat(p, app.pid, tid)? else {
-            return Ok(None);
-        };
-        let Some(role) = self.rules.classify(&app.package, &st, tid == app.pid, game) else {
-            return Ok(None);
-        };
-        if read_uid(p, app.pid, tid)? != Some(app.uid) {
-            return Ok(None);
+        sessions.sort_by_key(|s| (input.package.as_ref() != Some(&s.package), s.pid));
+        let delay = i64::from(config_num(cfg, "THREAD_DELAY_SEC", 0, 0, 10)) * 1000;
+        self.starts
+            .retain(|k, _| sessions.iter().any(|s| *k == (s.pid, s.start)));
+        self.pass = Pass::default();
+        for app in sessions {
+            let start = *self.starts.entry((app.pid, app.start)).or_insert(input.now);
+            if input.now.saturating_sub(start) >= delay {
+                self.pass.queue.push_back(app);
+            } else {
+                self.next_scan = self.next_scan.min(start + delay);
+            }
         }
-        let Some(live) = allowed(p, app.pid, tid, true)? else {
-            return Ok(None);
+        Ok(())
+    }
+    fn task_request(&self, p: &Paths, app: &Session, tid: i32, plan: Plan) -> Option<Request> {
+        let st = read_stat(p, app.pid, tid).ok()??;
+        if !rules::safe_custom(&st) || read_uid(p, app.pid, tid).ok()?? != app.uid {
+            return None;
+        }
+        let mask = affinity_get(tid).ok()??;
+        let live = allowed(p, app.pid, tid, false).ok()??;
+        let target = if let Some(t) = self.rules.lookup(&app.package, st.name()) {
+            let result = plan.resolve(t)? & live;
+            if result == 0 {
+                return None;
+            }
+            result
+        } else {
+            self.profile
+                .app_target(&app.package, plan, st.name(), mask, live)?
         };
-        Ok(affinity_get(tid)?.map(|cur| (st, role, live, cur)))
+        let previous = self
+            .owned
+            .get(&tid)
+            .filter(|r| {
+                r.pid == app.pid
+                    && r.uid == app.uid
+                    && r.process_start == app.start
+                    && r.task_start == st.start
+            })
+            .cloned();
+        // 纠正偏离不能覆盖首次接管前的范围，否则关闭时无法准确归还。
+        let before = previous.as_ref().map_or(mask, |r| r.before);
+        Some(Request {
+            row: Owned {
+                pid: app.pid,
+                tid,
+                uid: app.uid,
+                process_start: app.start,
+                task_start: st.start,
+                before,
+                applied: target,
+                role: Role::Custom,
+                pending: true,
+            },
+            name: st,
+            expected: mask,
+            package: app.package.clone(),
+            previous,
+        })
+    }
+    fn verified(p: &Paths, q: &Request, mask: Mask) -> bool {
+        let r = &q.row;
+        read_stat(p, r.pid, r.pid)
+            .ok()
+            .flatten()
+            .is_some_and(|s| s.start == r.process_start)
+            && read_uid(p, r.pid, r.pid).ok().flatten() == Some(r.uid)
+            && read_cmdline(p, r.pid).ok().flatten().as_ref() == Some(&q.package)
+            && read_stat(p, r.pid, r.tid).ok().flatten().is_some_and(|s| {
+                s.start == r.task_start && s.name() == q.name.name() && rules::safe_custom(&s)
+            })
+            && read_uid(p, r.pid, r.tid).ok().flatten() == Some(r.uid)
+            && allowed(p, r.pid, r.tid, false)
+                .ok()
+                .flatten()
+                .is_some_and(|v| r.applied & !v == 0)
+            && affinity_get(r.tid).ok().flatten() == Some(mask)
     }
 
-    fn restore_one(&mut self, p: &Paths, idx: usize) -> io::Result<()> {
-        self.owned[idx].pending = true;
-        let r = &self.owned[idx];
+    // 先一次性持久化整批意图，再逐项检查线程身份、配置版本、授权及回读。
+    fn apply_batch(
+        &mut self,
+        p: &Paths,
+        requests: Vec<Request>,
+        permit: &impl Fn() -> bool,
+    ) -> io::Result<()> {
+        if requests.is_empty() {
+            return self.flush_if_dirty(p);
+        }
+        for q in &requests {
+            self.owned.insert(q.row.tid, q.row.clone());
+        }
+        if let Err(e) = self.save(p) {
+            for q in requests {
+                self.undo_intent(q);
+            }
+            return Err(e);
+        }
+        for q in requests {
+            let tid = q.row.tid;
+            if !Self::verified(p, &q, q.expected)
+                || !permit()
+                || !affinity_set(tid, q.row.applied).unwrap_or(false)
+            {
+                self.undo_intent(q);
+                continue;
+            }
+            if Self::verified(p, &q, q.row.applied) {
+                if q.row.before == q.row.applied {
+                    self.owned.remove(&tid);
+                } else if let Some(r) = self.owned.get_mut(&tid) {
+                    r.pending = false;
+                }
+            } else {
+                self.restore_one(p, tid)?;
+            }
+        }
+        self.dirty = true;
+        self.flush_if_dirty(p)
+    }
+    fn undo_intent(&mut self, q: Request) {
+        if let Some(old) = q.previous {
+            self.owned.insert(old.tid, old);
+        } else {
+            self.owned.remove(&q.row.tid);
+        }
+        self.dirty = true;
+    }
+    fn restore_one(&mut self, p: &Paths, tid: i32) -> io::Result<()> {
+        let Some(r) = self.owned.get_mut(&tid) else {
+            return Ok(());
+        };
+        self.dirty = true;
+        r.pending = true;
         let check = || -> io::Result<Restore> {
             if read_stat(p, r.pid, r.pid)?.map(|s| s.start) != Some(r.process_start)
-                || read_stat(p, r.pid, r.tid)?.map(|s| s.start) != Some(r.task_start)
+                || read_stat(p, r.pid, tid)?.map(|s| s.start) != Some(r.task_start)
                 || read_uid(p, r.pid, r.pid)? != Some(r.uid)
-                || read_uid(p, r.pid, r.tid)? != Some(r.uid)
+                || read_uid(p, r.pid, tid)? != Some(r.uid)
             {
                 return Ok(Restore::Done);
             }
-            let Some(live) = allowed(p, r.pid, r.tid, false)? else {
+            let Some(live) = allowed(p, r.pid, tid, false)? else {
                 return Ok(Restore::Pending);
             };
-            let Some(cur) = affinity_get(r.tid)? else {
+            let Some(cur) = affinity_get(tid)? else {
                 return Ok(Restore::Pending);
             };
-            Ok(restore_action(r.before, r.applied, cur, live))
+            // 退出时仅恢复本模块仍持有的范围。后台组可能不允许完整的原始掩码。
+            if cur == r.before || cur == (r.before & live) {
+                return Ok(Restore::Done);
+            }
+            if cur == r.applied || cur == (r.applied & live) {
+                return Ok(if r.before & live != 0 {
+                    Restore::Write
+                } else {
+                    Restore::Pending
+                });
+            }
+            Ok(Restore::Done)
         };
-        match check()? {
+        match check().unwrap_or(Restore::Pending) {
             Restore::Pending => return Ok(()),
             Restore::Write => {
-                if check()? != Restore::Write
-                    || !affinity_set(r.tid, r.before)?
-                    || affinity_get(r.tid)? != Some(r.before)
+                if check().ok() != Some(Restore::Write)
+                    || !affinity_set(tid, r.before).unwrap_or(false)
                 {
+                    return Ok(());
+                }
+                let Some(live) = allowed(p, r.pid, tid, false).ok().flatten() else {
+                    return Ok(());
+                };
+                if affinity_get(tid).ok().flatten() != Some(r.before & live) {
                     return Ok(());
                 }
             }
             Restore::Done => {}
         }
-        self.owned.remove(idx);
-        self.dirty = true;
+        self.owned.remove(&tid);
         Ok(())
     }
-
-    fn retry_pending(&mut self, p: &Paths) -> io::Result<()> {
-        for i in (0..self.owned.len()).rev() {
-            if self.owned[i].pending {
-                self.restore_one(p, i)?;
-            }
-        }
-        self.flush_if_dirty(p)
-    }
-
-    fn gate(cfg: &Config, input: &Input, game: bool) -> Result<(), &'static str> {
-        let key = if game {
-            "THREAD_ALLOC_GAME"
-        } else {
-            "THREAD_ALLOC"
-        };
-        if !cfg.enabled(key) {
-            return Err("off");
-        }
-        if cfg.smart || cfg.fields.get("STRATEGY") == Some("smart") {
-            return Err("smart");
-        }
-        // The coordinator releases these hints before a verified FAS trial.
-        if input.screen != Some(true)
-            || !input.confirmed
-            || !matches!(input.source.as_str(), "window" | "acc" | "top")
-        {
-            return Err("foreground");
-        }
-        if input.boot
-            || input.camera
-            || input.frame.camera
-            || input.frame.screen_off
-            || (game && input.source != "window")
-        {
-            return Err("protected");
-        }
-        let Some(pkg) = input
-            .package
-            .as_deref()
-            .filter(|s| crate::config::valid_package(s))
-        else {
-            return Err("no_app");
-        };
-        if game != cfg.is_game(pkg) {
-            return Err("scene_change");
-        }
-        if cfg.mode(pkg) == Mode::Full {
-            return Err("full_app");
-        }
-        Ok(())
-    }
-
-    pub(crate) fn step(
-        &mut self,
-        p: &Paths,
-        cfg: &Config,
-        input: &Input,
-        game: bool,
-        generation: [u64; 9],
-        permit: impl Fn() -> bool,
-    ) -> io::Result<()> {
-        if p.root != Path::new("/") && !cfg!(test) {
-            return Ok(());
-        }
-        if self.generation != Some(generation) || self.scene != if game { "game" } else { "daily" }
-        {
-            self.yield_tasks(p)?;
-            self.generation = Some(generation);
-        }
-        self.scene = if game { "game" } else { "daily" };
-        self.enabled = false;
-        self.maint = 0;
-        self.io = 0;
-        self.render = 0;
-        self.work = 0;
-        self.load(p)?;
-        self.retry_pending(p)?;
-        if self.has_pending() {
-            return self.yield_tasks(p);
-        }
-        if let Err(reason) = Self::gate(cfg, input, game) {
-            return self.pause(p, reason);
-        }
-        if input.sample.psi_pct >= 15 || (game && input.sample.psi_pct < 0 && !game_pressure_ok(p))
-        {
-            return self.pause(p, "pressure");
-        }
-        let package = input.package.as_deref().ok_or_else(|| err("no app"))?;
-        let Some(found) = self.process(p, package).ok().flatten() else {
-            return self.pause(p, "identity");
-        };
-        if self.invalid_rules {
-            return self.pause(p, "rules");
-        }
-        let revision = self.rule_version;
-        let permit = || permit() && (revision.is_none() || rules::version(p) == revision);
-        let custom = self.rules.has(package);
-        let current_online = online_mask(p);
-        let refresh = self.session.as_ref() != Some(&found)
-            || self.plan.map(|v| v.online) != current_online
-            || input.now >= self.next_scan;
-        let plan = if refresh {
-            topology(p).or_else(|| current_online.filter(|_| custom).map(Plan::physical))
-        } else {
-            self.plan
-        };
-        let Some(plan) = plan else {
-            return self.pause(p, "topology");
-        };
-        if self.session.as_ref() != Some(&found) || self.plan != Some(plan) {
-            self.yield_tasks(p)?;
-            if self.has_pending() {
-                return Ok(());
-            }
-            self.session = Some(found.clone());
-            self.plan = Some(plan);
-        }
-        self.enabled = true;
-        let now = if input.now > 0 {
-            input.now
-        } else {
-            crate::mono_ms()
-        };
-        let scan_sec = config_num(cfg, "THREAD_SCAN_SEC", 8, 2, 30) as i64;
-        if now >= self.next_scan {
-            self.next_scan = now.saturating_add(scan_sec * 1000);
-            let mut manual = self
-                .candidates
-                .iter()
-                .filter(|c| c.role == Role::Custom)
-                .count();
-            let mut automatic = self.candidates.len() - manual;
-            if automatic < MAX_TASKS || (custom && manual < MAX_CUSTOM) {
-                if self.scan.is_none() {
-                    self.scan = fs::read_dir(p.root.join(format!("proc/{}/task", found.pid))).ok();
-                }
-                // 保留目录迭代器本身；不收集也不排序整个目录，不在小目录上循环。
-                for _ in 0..128 {
-                    let Some(entry) = self.scan.as_mut().and_then(Iterator::next) else {
-                        self.scan = None;
-                        break;
-                    };
-                    let Ok(entry) = entry else { continue };
-                    let Some(tid) = entry
-                        .file_name()
-                        .to_str()
-                        .and_then(|s| s.parse::<i32>().ok())
-                    else {
-                        continue;
-                    };
-                    if tid <= 1
-                        || (tid == found.pid && !custom)
-                        || self.owned_index(tid).is_some()
-                        || self.candidates.iter().any(|c| c.tid == tid)
-                    {
-                        continue;
-                    }
-                    let Some((st, r, live, before)) =
-                        self.task(p, &found, tid, game).ok().flatten()
-                    else {
-                        continue;
-                    };
-                    if self.yielded.contains(&(tid, st.start)) {
-                        continue;
-                    }
-                    if (r == Role::Custom && manual >= MAX_CUSTOM)
-                        || (r != Role::Custom && automatic >= MAX_TASKS)
-                    {
-                        continue;
-                    }
-                    let target = if r == Role::Custom {
-                        self.rules.target(package, st.name(), plan, before, live)
-                    } else {
-                        plan.target(r, config_num(cfg, r.key(), 0, 0, 2), before, live)
-                    };
-                    let Some(target) = target else {
-                        continue;
-                    };
-                    if game
-                        && r == Role::Work
-                        && config_num(cfg, Role::Render.key(), 0, 0, 2) != 2
-                        && self
-                            .candidates
-                            .iter()
-                            .filter(|c| c.role == Role::Work)
-                            .count()
-                            >= MAX_TASKS - 2
-                    {
-                        continue;
-                    }
-                    if r == Role::Custom {
-                        manual += 1;
-                    } else {
-                        automatic += 1;
-                    }
-                    self.candidates.push(Candidate {
-                        tid,
-                        role: r,
-                        stat: st,
-                        before,
-                        runtime: if r == Role::Custom {
-                            Runtime::default()
-                        } else {
-                            runtime(p, found.pid, tid)
-                        },
-                        last_now: now,
-                        steady: 0,
-                        target,
-                    });
-                    if automatic == MAX_TASKS && (!custom || manual == MAX_CUSTOM) {
-                        break;
-                    }
-                }
-            }
-        }
-        if self.not_before == 0 {
-            self.not_before = now + i64::from(config_num(cfg, "THREAD_DELAY_SEC", 0, 0, 10)) * 1000;
-        }
-        // SAFETY: sysconf 只查询内核的时钟节拍常量。
-        let hz = unsafe {
-            let v = libc::sysconf(libc::_SC_CLK_TCK);
-            if v > 0 {
-                v as u64
-            } else {
-                0
-            }
-        };
-        let mut i = self.candidates.len();
-        let mut busy = false;
-        let mut issued = 0;
-        // 每轮限制新申请数量；旧请求的验证和交还不受此限。
-        while i > 0 {
-            i -= 1;
-            let tid = self.candidates[i].tid;
-            let old = self.candidates[i].clone();
-            let matches = |(st, role, live, _): &(Stat, Role, Mask, Mask)| {
-                st.start == old.stat.start
-                    && st.name() == old.stat.name()
-                    && *role == old.role
-                    && *live == old.before
-            };
-            let owned = self.owned_index(tid);
-            let expected = owned.map_or(old.before, |n| self.owned[n].applied);
-            let current = self
-                .task(p, &found, tid, game)
-                .ok()
-                .flatten()
-                .filter(matches);
-            if owned.is_some() && current.is_some_and(|x| x.3 != expected) {
-                if self.yielded.len() >= MAX_TASKS + MAX_CUSTOM {
-                    return self.pause(p, "external");
-                }
-                self.yielded.push((tid, old.stat.start));
-            }
-            let Some((st, _, live, _)) = current.filter(|x| x.3 == expected) else {
-                self.candidates.remove(i);
-                if let Some(n) = owned {
-                    self.restore_one(p, n)?;
-                }
-                continue;
-            };
-            let dt = now.saturating_sub(old.last_now);
-            if (0..250).contains(&dt) {
-                continue;
-            }
-            let target = old.target;
-            let c = &mut self.candidates[i];
-            // 用户规则按已核实的具体身份执行，不用自动负载阈值反复解绑。
-            // 会话、拓扑、配置或规则代数变化已在前面统一撤回，目标不可原地放宽。
-            let eligible = if old.role == Role::Custom {
-                c.stat = st;
-                c.last_now = now;
-                (250..=1500).contains(&dt)
-                    && self
-                        .rules
-                        .target(package, st.name(), plan, old.before, live)
-                        == Some(target)
-            } else {
-                let rt = runtime(p, found.pid, tid);
-                let mode = config_num(cfg, old.role.key(), 0, 0, 2);
-                plan.target(old.role, mode, old.before, live) == Some(target)
-                    && c.sample(st, rt, now, hz, owned.is_some())
-            };
-            if let Some(n) = owned {
-                if self.owned[n].pending || !eligible || expected != target {
-                    self.candidates.remove(i);
-                    self.restore_one(p, n)?;
-                }
-                continue;
-            }
-            if !eligible {
-                c.steady = 0;
-                busy = true;
-                continue;
-            }
-            c.steady = c.steady.saturating_add(1).min(2);
-            if c.steady < 2
-                || now < self.not_before
-                || (old.role == Role::Custom && issued >= WRITES_PER_STEP)
-            {
-                busy = true;
-                continue;
-            }
-            if self.has_pending() || !permit() {
-                return self.pause(p, "handoff");
-            }
-            if old.role == Role::Custom {
-                issued += 1;
-            }
-            self.owned.push(Owned {
-                pid: found.pid,
-                tid,
-                uid: found.uid,
-                process_start: found.start,
-                task_start: st.start,
-                before: old.before,
-                applied: target,
-                role: old.role,
-                pending: true,
-            });
-            self.dirty = true;
-            if let Err(e) = self.save(p) {
-                self.owned.pop();
-                self.dirty = true;
-                return Err(e);
-            }
-            let sampled = self.candidates.remove(i);
-            let verified = |mask| -> io::Result<bool> {
-                Ok(permit()
-                    && self.process(p, package)?.as_ref() == Some(&found)
-                    && online_mask(p) == Some(plan.online)
-                    && self
-                        .task(p, &found, tid, game)?
-                        .filter(matches)
-                        .is_some_and(|x| x.3 == mask))
-            };
-            let n = self.owned.len() - 1;
-            let written = verified(old.before).and_then(|ok| {
-                if !ok
-                    || lifecycle::blocked(p)
-                    || lifecycle::paused(p)
-                    || lifecycle::stopping()
-                    || !permit()
-                {
-                    return Ok(false);
-                }
-                affinity_set(tid, target)
-            });
-            // A failed precheck/write never grants ownership of an identical external mask.
-            if !matches!(written, Ok(true)) {
-                self.owned.pop();
-                self.dirty = true;
-                self.save(p)?;
-                written?;
-                continue;
-            }
-            if verified(target)? {
-                self.owned[n].pending = false;
-                self.dirty = true;
-                self.candidates.insert(i, sampled);
-            } else {
-                self.restore_one(p, n)?;
-            }
-        }
-        self.flush_if_dirty(p)?;
-        self.maint = self
-            .owned
-            .iter()
-            .filter(|r| !r.pending && r.role == Role::Maint)
-            .count();
-        self.io = self
-            .owned
-            .iter()
-            .filter(|r| !r.pending && r.role == Role::Io)
-            .count();
-        self.render = self
-            .owned
-            .iter()
-            .filter(|r| !r.pending && r.role == Role::Render)
-            .count();
-        self.work = self
-            .owned
-            .iter()
-            .filter(|r| !r.pending && r.role == Role::Work)
-            .count();
-        self.why = if self.has_pending() {
-            "restore"
-        } else if self.owned.iter().any(|r| !r.pending) {
-            "-"
-        } else if busy {
-            "load"
-        } else {
-            "idle"
-        };
-        self.state = if self.owned.iter().any(|r| r.pending) {
-            "pending"
-        } else if self.owned.iter().any(|r| !r.pending) {
-            "active"
-        } else {
-            "sample"
-        };
-        Ok(())
-    }
-
     pub(crate) fn has_pending(&self) -> bool {
-        self.owned.iter().any(|row| row.pending)
+        self.owned.values().any(|r| r.pending)
     }
-
-    // 从前台转入后台后，系统的 cpuset 可能暂时排除超大核。
-    // 保留原掩码，待系统放宽后重试。绝不扩展 cpuset 或清空未还原的记录。
     pub(crate) fn yield_tasks(&mut self, p: &Paths) -> io::Result<()> {
         self.load(p)?;
-        self.session = None;
-        self.scan = None;
-        self.plan = None;
-        self.yielded.clear();
+        self.pass = Pass::default();
+        self.starts.clear();
         self.next_scan = 0;
-        self.not_before = 0;
-        self.candidates.clear();
+        self.plan = None;
         self.enabled = false;
-        self.maint = 0;
-        self.io = 0;
-        self.render = 0;
-        self.work = 0;
-        for r in &mut self.owned {
-            r.pending = true;
+        self.candidates = 0;
+        self.scene = "";
+        self.focus = None;
+        for tid in self.owned.keys().copied().collect::<Vec<_>>() {
+            self.restore_one(p, tid)?;
         }
-        self.retry_pending(p)?;
-        let failed = !self.owned.is_empty();
-        self.state = if failed { "pending" } else { "off" };
-        self.why = if failed { "restore" } else { "off" };
+        self.flush_if_dirty(p)?;
+        self.state = if self.has_pending() { "pending" } else { "off" };
+        self.why = if self.has_pending() { "restore" } else { "off" };
         Ok(())
     }
-
     pub(crate) fn release(&mut self, p: &Paths) -> io::Result<()> {
         self.yield_tasks(p)?;
         if self.has_pending() {
@@ -988,51 +636,186 @@ impl Threads {
         }
         Ok(())
     }
-
+    fn stop_reason(&mut self, p: &Paths, why: &'static str) -> io::Result<()> {
+        self.yield_tasks(p)?;
+        if !self.has_pending() && why != "off" {
+            self.state = "wait";
+            self.why = why;
+        }
+        Ok(())
+    }
+    pub(crate) fn step(
+        &mut self,
+        p: &Paths,
+        cfg: &Config,
+        input: &Input,
+        generation: [u64; 9],
+        permit: impl Fn() -> bool,
+    ) -> io::Result<()> {
+        if p.root != Path::new("/") && !cfg!(test) {
+            return Ok(());
+        }
+        self.load(p)?;
+        if self.generation != Some(generation) {
+            self.yield_tasks(p)?;
+            self.generation = Some(generation);
+        }
+        let daily = cfg.enabled("THREAD_ALLOC");
+        let game = cfg.enabled("THREAD_ALLOC_GAME");
+        if cfg.smart || !(daily || game) {
+            return self.stop_reason(p, "off");
+        }
+        if self.invalid_rules {
+            return self.stop_reason(p, "rules");
+        }
+        if self.invalid_profile {
+            return self.stop_reason(p, "profile");
+        }
+        let (revision, profile) = (self.rule_version, self.profile_version);
+        let authorized = || {
+            permit()
+                && !lifecycle::paused(p)
+                && !lifecycle::blocked(p)
+                && !lifecycle::stopping()
+                && rules::version(p) == revision
+                && rules::profile_version(p) == profile
+        };
+        if !authorized() {
+            return self.stop_reason(p, "handoff");
+        }
+        let now = input.now;
+        let Some(online) = online_mask(p) else {
+            return self.stop_reason(p, "topology");
+        };
+        if self.plan.is_some_and(|a| a.online != online) {
+            self.yield_tasks(p)?;
+        }
+        self.scene = match (daily, game) {
+            (true, true) => "both",
+            (true, false) => "daily",
+            _ => "game",
+        };
+        self.enabled = true;
+        // 焦点只用于新应用的优先发现，不再作为持续绑核的条件。
+        if let Some(name) = input
+            .package
+            .as_ref()
+            .filter(|name| input.confirmed && self.focus.as_ref() != Some(*name))
+        {
+            self.focus = Some(name.clone());
+            self.next_scan = 0;
+        }
+        if self.pass.queue.is_empty() {
+            if now < self.next_scan {
+                return Ok(());
+            }
+            let plan = topology(p).unwrap_or_else(|| Plan::physical(online));
+            self.plan = Some(plan);
+            self.next_scan =
+                now.saturating_add(i64::from(config_num(cfg, "THREAD_SCAN_SEC", 8, 2, 30)) * 1000);
+            if self.discover(p, cfg, plan, input).is_err() {
+                return self.stop_reason(p, "identity");
+            }
+        }
+        let plan = self.plan.ok_or_else(|| err("missing CPU topology"))?;
+        let mut batch = Vec::new();
+        // 逐批推进，避免超多线程进程长时间阻塞同一守护的其他工作。
+        for _ in 0..512 {
+            let Some(app) = self.pass.queue.front() else {
+                break;
+            };
+            if self.pass.tasks.is_none() {
+                self.pass.tasks = fs::read_dir(p.root.join(format!("proc/{}/task", app.pid))).ok();
+            }
+            let Some(entry) = self.pass.tasks.as_mut().and_then(Iterator::next) else {
+                self.pass.queue.pop_front();
+                self.pass.tasks = None;
+                continue;
+            };
+            let Some(tid) = entry
+                .ok()
+                .and_then(|e| e.file_name().to_str()?.parse::<i32>().ok())
+                .filter(|t| *t > 1)
+            else {
+                continue;
+            };
+            if self.pass.seen.contains(&tid) {
+                continue;
+            }
+            let Some(q) = self.task_request(p, app, tid, plan) else {
+                continue;
+            };
+            self.pass.matches += 1;
+            if q.row.applied == q.expected {
+                if q.previous
+                    .as_ref()
+                    .is_some_and(|r| r.applied == q.row.applied && !r.pending)
+                {
+                    self.pass.seen.insert(tid);
+                }
+                continue;
+            }
+            if self.owned.len() + batch.len() >= MAX_CUSTOM && q.previous.is_none() {
+                self.pass.limited = true;
+                continue;
+            }
+            self.pass.seen.insert(tid);
+            batch.push(q);
+        }
+        if !authorized() || online_mask(p) != Some(online) {
+            return self.stop_reason(p, "handoff");
+        }
+        self.apply_batch(p, batch, &authorized)?;
+        if !authorized() {
+            return self.stop_reason(p, "handoff");
+        }
+        if self.pass.queue.is_empty() {
+            let stale = self
+                .owned
+                .keys()
+                .filter(|tid| !self.pass.seen.contains(tid))
+                .copied()
+                .collect::<Vec<_>>();
+            for tid in stale {
+                self.restore_one(p, tid)?;
+            }
+            self.flush_if_dirty(p)?;
+            self.candidates = self.pass.matches;
+        } else {
+            self.candidates = self.pass.matches.max(self.owned.len());
+        }
+        let active = self.owned.values().any(|r| !r.pending);
+        self.state = if self.has_pending() {
+            "pending"
+        } else if active {
+            "active"
+        } else {
+            "wait"
+        };
+        self.why = if self.has_pending() {
+            "restore"
+        } else if self.pass.limited {
+            "limit"
+        } else if active {
+            "-"
+        } else if self.candidates > 0 {
+            "matched"
+        } else {
+            "idle"
+        };
+        Ok(())
+    }
     pub(crate) fn status(&self, out: &mut String) {
-        let custom = self
-            .owned
-            .iter()
-            .filter(|r| !r.pending && r.role == Role::Custom)
-            .count();
-        let active = self.maint + self.io + self.render + self.work + custom;
-        let _ = writeln!(
-            out,
-            "ta_rules_api=1\nta_custom={custom}\nta_rules_count={}",
-            self.rules.count
-        );
-        let pending = self.owned.iter().filter(|r| r.pending).count();
-        let _=writeln!(out,"ta_tune_api=1\nta_scene={}\nta_state={}\nta_why={}\nta_enabled={}\nta_candidates={}\nta_pending={}\nta_active={}\nta_maint={}\nta_io={}\nta_render={}\nta_work={}",self.scene,self.state,self.why,u8::from(self.enabled),self.candidates.len(),pending,active,self.maint,self.io,self.render,self.work);
+        let pending = self.owned.values().filter(|r| r.pending).count();
+        let active = self.owned.len() - pending;
+        let _=writeln!(out,"ta_bind_api=1\nta_rules_api=1\nta_profile_api=1\nta_custom={active}\nta_rules_count={}",self.rules.count);
+        let _=writeln!(out,"ta_tune_api=1\nta_scene={}\nta_state={}\nta_why={}\nta_enabled={}\nta_candidates={}\nta_pending={pending}\nta_active={active}\nta_maint=0\nta_io=0\nta_render=0\nta_work=0",self.scene,self.state,self.why,u8::from(self.enabled),self.candidates);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn handoff_pending_tracks_only_unrestored_threads() {
-        let mut threads = Threads::default();
-        assert!(!threads.has_pending());
-        threads.owned.push(Owned {
-            pid: 500, tid: 501, uid: 10000, process_start: 1, task_start: 2,
-            before: 255, applied: 63, role: Role::Maint, pending: false,
-        });
-        assert!(!threads.has_pending());
-        threads.owned[0].pending = true;
-        assert!(threads.has_pending());
-        threads.owned.clear();
-        assert!(!threads.has_pending());
-    }
-    #[test]
-    fn restore_requires_full_mask_and_ownership() {
-        use Restore::*;
-        assert_eq!(restore_action(15, 3, 3, 15), Write);
-        assert_eq!(restore_action(15, 3, 3, 7), Pending);
-        assert_eq!(restore_action(15, 3, 1, 5), Pending);
-        assert_eq!(restore_action(15, 3, 5, 5), Pending);
-        assert_eq!(restore_action(15, 3, 4, 7), Done);
-        assert_eq!(restore_action(15, 3, 15, 15), Done);
-    }
     #[test]
     fn truncated_utf8_never_authorizes_a_task() {
         let mut raw = b"900 (worker)\xe4\xb8) S".to_vec();
@@ -1041,17 +824,10 @@ mod tests {
         }
         let st = proc_stat(&raw, 900).unwrap();
         assert_eq!(st.start, 123);
-        assert_eq!(role(st.name(), false, st.nice, st.policy), None);
+        assert!(!rules::safe_custom(&st));
         assert!(proc_stat(&raw, 901).is_none());
         assert!(task_gone(&io::Error::from_raw_os_error(libc::ESRCH)));
         assert!(!task_gone(&io::Error::from_raw_os_error(libc::EACCES)));
-    }
-    #[test]
-    fn group_change_delays_restoration_until_mask_returns() {
-        assert_eq!(restore_action(255, 63, 63, 63), Restore::Pending);
-        assert_eq!(restore_action(255, 63, 63, 255), Restore::Write);
-        assert_eq!(restore_action(255, 63, 3, 255), Restore::Done);
-        assert_eq!(restore_action(255, 63, 255, 255), Restore::Done);
     }
     #[test]
     fn masks_are_strict() {
@@ -1064,12 +840,5 @@ mod tests {
         assert_eq!(kernel_mask(&[3, 1]), None);
         assert_eq!(cpulist(b"0-16"), Some(0x1ffff));
         assert_eq!(count(0b11), 2);
-    }
-    #[test]
-    fn role_whitelist_excludes_renderer() {
-        assert_eq!(role("Job.Worker 2", true, 0, 0), Some(Role::Work));
-        assert_eq!(role("RenderThread", true, 0, 0), None);
-        assert_eq!(role("Jit thread pool", false, 0, 0), Some(Role::Maint));
-        assert_eq!(role("Jit thread pool", false, -1, 0), None);
     }
 }
