@@ -399,7 +399,10 @@ impl Daemon {
             self.controls.release(p)?;
             self.limiter=Default::default();
         }
-        if (!game && !daily) || self.session!=input.package || self.scene!=next {self.threads.yield_tasks(p)?;}
+        // Entering or remaining in a listed game must never retain Soc-owned
+        // task placement from the previous scene. Restore it on the boundary;
+        // repeated handoff frames are harmless and keep the invariant explicit.
+        if !daily || self.session!=input.package || self.scene!=next {self.threads.yield_tasks(p)?;}
         let gated_switch = self.cfg.cpumax_random_evidence == RandomEvidence::Required && self.session != input.package;
         self.session.clone_from(&input.package);
         if next!=Scene::Normal || self.scene!=Scene::Normal || !loaded || input.frame.camera || gated_switch {
@@ -416,9 +419,8 @@ impl Daemon {
         self.scene=next;
         self.e.set_screen_off(input.screen!=Some(true));
         self.action=ControlAction::decide(next,loaded,self.failures,self.retry_handoff);
-        // Only a confirmed continuation may hold the separate, opt-in FAS lease.
-        // The normal coordinator cannot Apply on a game frame.
-        if continuing && self.game_cap.is_some() {self.action=ControlAction::Hold;}
+        // The normal coordinator cannot Apply on a game frame. A listed game
+        // therefore always follows the handoff path below.
         match self.action {
             ControlAction::Hold => self.events.suspend(),
             ControlAction::Handoff => {
@@ -438,18 +440,20 @@ impl Daemon {
             Scene::FocusGap => self.last_daily,
             _ => None,
         };
-        let game=if game && (self.e.pending().is_empty() || self.game_cap.is_some()) {
+        let game=if game && self.e.pending().is_empty() {
             input.package.as_deref()
         } else {None};
         let mut frame=self.fas.step_prepared(&p.root,&self.cfg.fas,game,input.now);
         if let Some(summary)=frame.history {
             self.history.record(&self.owner,&p.runtime,input.now,summary.as_bytes())?;
         }
-        let active=game.filter(|_|self.cfg.opted("FAS_OBSERVE") && self.cfg.fields.get("FAS_OBSERVE")==Some("0")
-            && self.cfg.fields.get("FAS_ENABLED")==Some("1") && self.permitted(p));
-        // Acquire exclusivity before collecting the baseline. Excluded games,
-        // observation-only sessions and cooldowns do not claim affinity.
-        let active=active.filter(|_|frame.status.lines().any(|line|line=="fas_state=observe"));
+        // FAS is game-only and opt-in. Observation is a separate mode and
+        // never acquires a frequency request or task-placement ownership.
+        // FAS is game-only and opt-in. The planner already rejects excluded,
+        // cooldown, non-game, and observation-only sessions; do not require its
+        // transient state to be `observe` before the trial can start.
+        let active=game.filter(|_|self.cfg.enabled("FAS_ENABLED")
+            && self.cfg.fields.get("FAS_OBSERVE")!=Some("1") && self.permitted(p));
         let plan=if let Some(pkg)=active {
             if self.trial.ready(pkg,input.now) {self.threads.yield_tasks(p)?;}
             if self.threads.has_pending() { None } else {
@@ -481,19 +485,23 @@ impl Daemon {
                 } else if self.game_cap.is_some(){self.release()?;}
             } else if self.game_cap.is_some(){self.release()?;}
         }
-        self.threads.refresh_rules(p)?;
-        let thread_key=if game.is_some(){"THREAD_ALLOC_GAME"}else{"THREAD_ALLOC"};
+        // Rule refresh can yield/restore affinities.  Do not run it while
+        // the official game scheduler owns the scene.
+        if self.scene!=Scene::Game {self.threads.refresh_rules(p)?;}
         if active.is_some() && self.game_cap.is_none() {
             frame.status=if exclusive {
                 frame.status.replace("fas_state=observe\n","fas_state=baseline\n")
                     .replace("fas_exclusive=0\n","fas_exclusive=1\n")
             } else {frame.status.replace("fas_state=observe\n","fas_state=cooldown\n")};
         }
-        if (game.is_some() || (daily && self.scene==Scene::Normal)) && !exclusive && !self.retry_handoff
-            && self.controls.offline()==0 && self.cfg.enabled(thread_key) && self.permitted(p) {
+        // A listed game is a hard handoff boundary.  The vendor game
+        // scheduler owns task placement there: never apply THREAD_ALLOC_GAME,
+        // affinity, cpuset, or any other Soc task hint in this scene.
+        if daily && self.scene==Scene::Normal && !exclusive && !self.retry_handoff
+            && self.controls.offline()==0 && self.cfg.enabled("THREAD_ALLOC") && self.permitted(p) {
             if let Some(generation)=self.stamp {
                 let (owner,cfg)=(&self.owner,&self.cfg);
-                self.threads.step(p,cfg,input,game.is_some(),generation,
+                self.threads.step(p,cfg,input,false,generation,
                     || Self::authorized(owner,cfg,Some(generation),p))?;
             } else {self.threads.yield_tasks(p)?;}
         }else if !exclusive {self.threads.yield_tasks(p)?;}
@@ -776,7 +784,8 @@ impl Daemon {
         let pending=self.e.pending();
         let receipt=self.e.handoff_report();
         let holding=self.scene==Scene::FocusGap;
-        let restoring=self.retry_handoff || (!holding && !self.scene.applies() && self.game_cap.is_none() && !pending.is_empty());
+        let thread_handoff_pending=self.threads.has_pending();
+        let restoring=self.retry_handoff || thread_handoff_pending || (!holding && !self.scene.applies() && self.game_cap.is_none() && !pending.is_empty());
         let pkg=input.package.as_deref().filter(|v|input.screen==Some(true) && crate::config::valid_package(v)).unwrap_or("-");
         let game=self.scene==Scene::Game;
         let listed=self.cfg.is_game(pkg);
@@ -788,7 +797,7 @@ impl Daemon {
         let category=input.frame.category.and_then(|i|crate::config::GROUPS.get(i)).copied().unwrap_or("-");
         let active=self.scene.applies() && !restoring && self.failures==0;
         let game_cap=u8::from(self.game_cap.is_some());
-        let _=writeln!(out,"cap_only=1\ncpu_downonly=1\nstrat={}\nfg={pkg}\nfgsrc={src}\ncat={category}\ngame_cap={game_cap}\nhandoff_pending={}\nwalt_cap_pending={}\ncpu_control={}\ncap_pending={}\nboot_full={}\ninterval={}",u8::from(self.cfg.smart),u8::from(restoring),u8::from(pending.walt),if restoring || holding {"pending"}else{"downonly"},pending.settling,self.cfg.boot,self.cfg.interval);
+        let _=writeln!(out,"cap_only=1\ncpu_downonly=1\nstrat={}\nfg={pkg}\nfgsrc={src}\ncat={category}\ngame_cap={game_cap}\nhandoff_pending={}\nthread_handoff_pending={}\nwalt_cap_pending={}\ncpu_control={}\ncap_pending={}\nboot_full={}\ninterval={}",u8::from(self.cfg.smart),u8::from(restoring),u8::from(thread_handoff_pending),u8::from(pending.walt),if restoring || holding {"pending"}else{"downonly"},pending.settling,self.cfg.boot,self.cfg.interval);
         let _=writeln!(out,"handoff_submitted={}\nhandoff_matched={}\nhandoff_external_overridden={}\nhandoff_released={}\nhandoff_stale_boot={}\nhandoff_unresolved={}",
             receipt.submitted,receipt.matched,receipt.external_overridden,
             receipt.released,receipt.stale_boot,receipt.unresolved);
@@ -923,6 +932,26 @@ impl Daemon {
 mod tests {
     use super::*;
     use sf_sensors::Sample;
+
+    #[test]
+    fn game_selector_keeps_handoff_through_switch_and_grace() {
+        let mut c=Config::parse(crate::config::Fields::parse("INTERVAL=2\nGAME_GRACE_SEC=3\n"));
+        c.games=vec![Box::<str>::from("game.a"),Box::<str>::from("game.b")].into_boxed_slice();
+        let mut s=Selector::default();
+        let mut i=Input {screen:Some(true), confirmed:true, source:"window".into(),
+            package:Some("game.a".into()), ..Input::default()};
+        assert_eq!(s.classify(&c,&i),Scene::Game);
+        i.now=100; i.package=Some("game.b".into());
+        assert_eq!(s.classify(&c,&i),Scene::Game);
+        i.now=200; i.package=Some("com.example.app".into()); i.source="top".into();
+        assert_eq!(s.classify(&c,&i),Scene::Game);
+        i.now=3199;
+        assert_eq!(s.classify(&c,&i),Scene::Game);
+        i.now=3200;
+        assert_eq!(s.classify(&c,&i),Scene::Normal);
+        i.now=3300; i.package=Some("game.a".into());
+        assert_eq!(s.classify(&c,&i),Scene::Game);
+    }
 
     #[test]
     fn random_evidence_refuses_unknown_stale_and_busy_inputs() {

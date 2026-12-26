@@ -195,37 +195,29 @@ fn scan_resumes_after_budget_and_does_not_wrap_in_place() {
     assert!(r.worker.scan.is_none());
 }
 #[test]
-fn game_quota_render_window_and_pressure() {
+fn game_scheduler_handoff_does_not_change_task_affinity() {
     let mut r = Rig::new();
-    r.cfg = Config::parse(crate::config::Fields::parse(
-        "STRATEGY=cap\nTHREAD_ALLOC_GAME=1\nR4_OPT_THREAD_ALLOC_GAME=1\n",
-    ));
-    r.cfg.games = vec![Box::<str>::from("dev.example")].into_boxed_slice();
-    r.input.sample.psi_pct = 1;
-    for tid in 510..530 {
-        r.task(tid, "Job.Worker 2", 22);
-    }
+    r.put("data/adb/soc_freqcap/socfreq.conf", "STRATEGY=cap\nBOOT_FULL_S=0\nTHREAD_ALLOC=1\nR4_OPT_THREAD_ALLOC=1\nTHREAD_ALLOC_GAME=1\nR4_OPT_THREAD_ALLOC_GAME=1\nTHREAD_SCAN_SEC=2\n");
+    r.put("data/adb/soc_freqcap/games.txt", "dev.game\n");
     r.task(540, "RHIThread", 25);
-    let game = |r: &mut Rig, n: i64| {
-        r.put(
-            "proc/500/task/540/schedstat",
-            &format!("{} 1000 10", 1 + n * 40_000_000),
-        );
-        r.input.now = 1000 + n * 400;
-        r.worker
-            .step(&r.p, &r.cfg, &r.input, true, r.gen, || true)
-            .unwrap();
-    };
-    for i in 0..3 {
-        game(&mut r, i);
+    let mut d = crate::daemon::Daemon::claim(&r.p).unwrap();
+    let mut now = crate::mono_ms();
+    for (pkg, expected) in [("dev.example", 63), ("dev.game", 255), ("dev.example", 63)] {
+        r.put("proc/500/cmdline", &format!("{pkg}\0"));
+        r.input.package = Some(pkg.into());
+        for _ in 0..10 {
+            now += 350;
+            r.input.now = now;
+            let valid = d.prepare(&r.p).is_some();
+            let status = d.sampled(&r.p, &r.input, valid).unwrap();
+            if pkg == "dev.game" {
+                assert!(status.lines().any(|l| l == "state=game"));
+                assert!(!r.p.runtime.join("affinity.saved").exists());
+                assert_eq!(writes(), [(501, 63), (501, 255)]);
+            }
+        }
+        assert_eq!(affinity_get(501).unwrap(), Some(expected));
     }
-    assert_eq!((r.worker.work, r.worker.render), (14, 1));
-    assert_eq!(affinity_get(540).unwrap(), Some(192));
-    r.input.sample.psi_pct = 15;
-    game(&mut r, 3);
-    assert_eq!(r.worker.why, "pressure");
-    assert!(r.worker.owned.is_empty());
-    assert_eq!(affinity_get(540).unwrap(), Some(255));
 }
 #[test]
 fn changed_configuration_and_pressure_end_a_lease() {

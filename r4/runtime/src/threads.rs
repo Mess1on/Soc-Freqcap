@@ -1010,6 +1010,20 @@ impl Threads {
 mod tests {
     use super::*;
     #[test]
+    fn handoff_pending_tracks_only_unrestored_threads() {
+        let mut threads = Threads::default();
+        assert!(!threads.has_pending());
+        threads.owned.push(Owned {
+            pid: 500, tid: 501, uid: 10000, process_start: 1, task_start: 2,
+            before: 255, applied: 63, role: Role::Maint, pending: false,
+        });
+        assert!(!threads.has_pending());
+        threads.owned[0].pending = true;
+        assert!(threads.has_pending());
+        threads.owned.clear();
+        assert!(!threads.has_pending());
+    }
+    #[test]
     fn restore_requires_full_mask_and_ownership() {
         use Restore::*;
         assert_eq!(restore_action(15, 3, 3, 15), Write);
