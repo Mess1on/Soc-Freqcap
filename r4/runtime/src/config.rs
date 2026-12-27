@@ -294,6 +294,7 @@ impl Config {
         }
     }
     pub fn mode(&self,name:&str)->Mode {self.modes.get(package(name)).copied().unwrap_or_default()}
+    pub fn has_app_mode(&self,name:&str)->bool {self.modes.contains_key(package(name))}
     pub fn is_game(&self,name:&str)->bool {
         let pkg=package(name);
         self.games.binary_search_by(|entry|package(entry).cmp(pkg)).is_ok()

@@ -64,7 +64,8 @@ impl Sampler {
         let underlay=focus.source=="underlay" && !gaming;
         let game=c.is_game(name);
         let confirmed=focus.confirmed && (!focus.overlay || underlay || game);
-        let eligible=confirmed && !game && mode!=Mode::Full && !boot && focus.screen_on==Some(true);
+        let has_app_mode=c.has_app_mode(name);
+        let eligible=confirmed && (!game || has_app_mode) && mode!=Mode::Full && !boot && focus.screen_on==Some(true);
         let cameras=c.fields.on("CAMERA_HOLD",true);
         let camera=cameras && eligible && (matches!(name,"com.android.camera"|"com.oplus.camera"|"com.coloros.camera"|
             "com.google.android.GoogleCamera"|"com.miui.camera"|"com.huawei.camera"|"com.vivo.camera"|"com.iqoo.camera"|
@@ -78,7 +79,7 @@ impl Sampler {
         // Monitor 已按配置和场景计算过 PSI、电量与温控，不能用另一套历史算法覆盖。
         let sample=self.sensors.step_prepared(&p.root,self.parsed.as_ref(),ts,off,daily,changed);
         let mut ai=[0;3];
-        if daily && mode==Mode::Global && !camera && !focus.overlay {
+        if daily && mode!=Mode::Full && !camera && !focus.overlay {
             let row=self.overrides.limits(name);
             if row!=[0;3] {
                 let verified=focus.source=="window" || {

@@ -1228,3 +1228,5 @@ fn stale_boot_rows_are_audited_without_writing_on_claim() -> io::Result<()> {
     drop(d);
     Ok(())
 }
+
+include!("integration_app_priority.rs");

@@ -134,7 +134,7 @@ impl Selector {
             return if self.game {Scene::Game}else{Scene::Unknown};
         };
         // FSM 5 describes demand, not permission to restore Max.
-        if c.is_game(name) {
+        if c.is_game(name) && !c.has_app_mode(name) {
             self.game=true;self.missing_since=None;self.previous=name.into();return Scene::Game;
         }
         if self.game {
@@ -387,8 +387,10 @@ impl Daemon {
         if !matches!(self.scene,Scene::Recovery|Scene::FocusGap) && !self.scene.applies() && next.applies(){
             self.e.defer_cpu(Duration::from_secs(3));
         }
+        let app_mode=input.package.as_deref().map(|n|self.cfg.mode(n)).unwrap_or(Mode::Global);
+        let app_target=matches!(app_mode,Mode::Target{..});
         let game=next==Scene::Game && loaded && input.confirmed && input.screen==Some(true)
-            && !input.boot && !input.camera && !input.frame.camera && input.package.as_deref()
+            && !input.boot && !input.camera && !input.frame.camera && !app_target && input.package.as_deref()
                 .is_some_and(|s|self.cfg.is_game(s) && self.cfg.mode(s)!=Mode::Full);
         let daily=next==Scene::Normal && !self.retry_handoff && loaded && !self.cfg.smart
             && !input.camera && !input.frame.camera && input.confirmed && input.screen==Some(true);
@@ -510,7 +512,7 @@ impl Daemon {
         let now=input.now;
         let scene_limit=self.cfg.scene_limits(input);
         let scene_core=scene_limit.map_or(0,|r|r.core);
-        let controls_run=daily || (self.cfg.smart && scene_core != 0);
+        let controls_run=daily || matches!(input.frame.mode, Mode::Target{..}) || (self.cfg.smart && scene_core != 0);
         self.controls.set_scene_core(scene_core, !daily && self.cfg.smart);
         if controls_run {
             if !self.before_submit(p)? { return Ok(()); }
