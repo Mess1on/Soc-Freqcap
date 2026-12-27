@@ -6,7 +6,7 @@ sys.path.insert(0,str(P('rust/ci').resolve()))
 from bundle import source_items, digest
 
 UNITS='runtime device core-crate foreground sensors fas resources events diagnostics'.split()
-TOOLS='rust/ci/bundle.py rust/ci/installer.py r4/package/preview.sh r4/package/preview.py r4/oracle/link_audit.py tools/check_loadable.ps1 tools/fix_tls_align.js r4/runtime/Cargo.lock'.split()
+TOOLS='rust/ci/bundle.py rust/ci/installer.py rust/ci/test_sleep.sh r4/package/preview.sh r4/package/preview.py r4/oracle/link_audit.py tools/check_loadable.ps1 tools/fix_tls_align.js r4/runtime/Cargo.lock'.split()
 
 def sources():
     src=source_items()

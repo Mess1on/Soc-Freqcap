@@ -10,7 +10,7 @@ pub const KEYS: [&str; 4] = ["CPU_PCT_BIG", "CPU_PCT_MID2", "CPU_PCT_MID", "CPU_
 const DEFAULTS: [i32; 4] = [62,67,70,80];
 pub const GROUPS: [&str; 6] = ["video", "social", "reading", "tool", "news", "audio"];
 const PROFILE_IDS: [&str; 8] = ["balance","performance","powersave","fast","video","social","reading","music"];
-const LIMIT: usize = 256*1024;
+pub(crate) const LIMIT: usize = 256*1024;
 
 fn invalid(s:&str)->io::Error {io::Error::new(io::ErrorKind::InvalidData,s)}
 fn snapshot(path:&Path, strict:bool)->io::Result<String> {

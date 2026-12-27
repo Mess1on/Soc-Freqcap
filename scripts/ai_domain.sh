@@ -139,7 +139,7 @@ ai_domain_apply_conf() {
   done
   # Validation above proves every token is a known key and canonical integer.
   # shellcheck disable=SC2086
-  _single_cap=0 cmd_conf_set_many $_kvs >/dev/null || die WRITE 5
+  cmd_conf_set_many $_kvs >/dev/null || die WRITE 5
   for _item in "$@"; do
     _key=${_item%%=*}; _rest=${_item#*=}; _new=${_rest#*:}
     [ "$(ai_domain_conf_value "$_key")" = "$_new" ] || die VERIFY 6

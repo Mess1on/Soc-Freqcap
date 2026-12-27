@@ -77,7 +77,7 @@ tail -n 30 "$V/socfreqd.log"
 另外这台机上 `sendevent` 注入的事件 getevent 收不到（ROM 侧独占），
 `input keyevent` 走 InputManager 也不经 `/dev/input`，**这条链路只能真人按键验**。
 
-配置写入通过模块根目录的 [api.sh](../../api.sh) 统一校验；封顶预览直接调用守护的 `probe` 命令。
+配置操作仍通过模块根目录的 [api.sh](../../api.sh) 调用。R4 的 `conf_keys`、`conf_get`、`conf_sync`、`conf_export`、`conf_set`、`conf_set_many`、`conf_import_many` 由配套的 `socfreqd control` 解析和校验。脚本负责写锁、临时文件核对及原子替换，不要单独替换脚本或二进制。封顶预览直接调用守护的 `probe` 命令。
 
 `getevent` 读不到音量键、机器上没有 `timeout`、或者 api.sh 不可读时，
 不进按键循环，改为打印等价的命令行清单后退出。

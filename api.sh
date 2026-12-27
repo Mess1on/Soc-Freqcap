@@ -145,65 +145,6 @@ conf_read() {
     | sed "s/^\"\([^\"]*\)\"$/\1/; s/^'\([^']*\)'$/\1/"
 }
 
-# 可写的键。区间在 cfg_set 里按键名分支，键增删时这里必须同步。
-KEYS='STRATEGY APP_SWITCH_TIER INTERVAL GAME_GRACE_SEC KERNEL_TUNE LIMITER LIMITER_APPS LIMITER_GAMES LIMITER_SAMPLE LIMITER_MARGIN LIMITER_SMOOTH LIMITER_PREFER GOV_UP_BIG GOV_DOWN_BIG GOV_UP_MID GOV_DOWN_MID GOV_UP_LITTLE GOV_DOWN_LITTLE GOV_WALT_FOLLOW FG_ACC CPU_PCT_BIG CPU_PCT_MID2 CPU_PCT_MID CPU_PCT_LITTLE CPU_MIN_PCT_BIG CPU_MIN_PCT_MID2 CPU_MIN_PCT_MID CPU_MIN_PCT_LITTLE GPU_PCT GPU_MIN_LOCK GPU_BOOST_OFF BG_LIGHT BIG_MIN BIG_OFFLINE CPU_MIN_LOCK CPU_FLOOR_M MIN_WINDOW_STEPS CAP_BACKEND SCREEN_UNCAP SCREEN_POLICY SOFF_INTERVAL SCREEN_STATE_PATH IDLE_CURRENT_MA IDLE_HOLD_CYCLE IDLE_INTERVAL WAKE_DELTA_MA BATT_CURRENT_PATH BATT_CURRENT_UNIT BOOT_FULL_S PSI_ADAPT PSI_GAIN PSI_STEP PSI_HOLD PSI_BACK TH_CAP TH_HIGH TH_LOW TH_STEP TH_MAX TH_BACK CHG_UNCAP CHG_PCT ADAPT_UP_MAX ADAPT_DOWN_MAX BATT_STEP BATT_LOW BATT_LOW_CUT BATT_CRIT BATT_CRIT_CUT FSM_CPU_DEEP_BIG FSM_CPU_DEEP_OTHER FSM_MIN_DEEP_BIG FSM_MIN_DEEP_OTHER FSM_GPU_DEEP FSM_CPU_LIGHT_BIG FSM_CPU_LIGHT_OTHER FSM_MIN_LIGHT_BIG FSM_MIN_LIGHT_OTHER FSM_GPU_LIGHT FSM_CPU_MOD_BIG FSM_CPU_MOD_OTHER FSM_MIN_MOD_BIG FSM_MIN_MOD_OTHER FSM_GPU_MOD FSM_CPU_HEAVY_BIG FSM_CPU_HEAVY_OTHER FSM_MIN_HEAVY_BIG FSM_MIN_HEAVY_OTHER FSM_GPU_HEAVY FSM_CPU_SUSTAIN_BIG FSM_CPU_SUSTAIN_OTHER FSM_MIN_SUSTAIN_BIG FSM_MIN_SUSTAIN_OTHER FSM_GPU_SUSTAIN FSM_CPU_GAME_BIG FSM_CPU_GAME_OTHER FSM_MIN_GAME_BIG FSM_MIN_GAME_OTHER FSM_GPU_GAME FSM_CPU_HI_IN FSM_CPU_HI_OUT FSM_CPU_MOD_IN FSM_CPU_MOD_OUT FSM_GPU_GAME_IN FSM_GPU_GAME_OUT FSM_GPU_HI_IN FSM_GPU_HI_OUT FSM_UP_S FSM_DOWN_S FSM_PAIR_S FSM_WARMUP_S FSM_DWELL_HEAVY_S FSM_DWELL_GAME_S FSM_DWELL_SUSTAIN_S FSM_THERMAL_HOLD_S FSM_TEMP_IN FSM_TEMP_OUT FSM_PSI_MOD FSM_PSI_HI FSM_SKIN_HI FSM_SKIN_LO FSM_ADPF_HI FSM_HR_SOFT FSM_HR_HARD FSM_GAME_HINT LOG_VERBOSE FSM_BOUNDS FSM_ALPHA FSM_CUR_HEAVY FSM_CUR_MOD FSM_LEARN FSM_LEARN_RATE PROBE_CADENCE QUIET_NIGHT QUIET_NIGHT_S IDLE_UCLAMP APP_PROFILE GAME_DND WIFI_PS CAMERA_HOLD CAMERA_HOLD_PCT CAMERA_HOLD_PKGS FSM_JOINT GAME_CPUSET_FIX AUTO_BATT BG_TRIM BG_TRIM_INTERVAL BOOT_TRIM CHARGE_SAVER COOL_PERF DRAIN_HIGH FSM_TICK_S QUIET_NIGHT_END QUIET_NIGHT_START SYS_TUNE'
-KEYS="$KEYS THREAD_ALLOC THREAD_ALLOC_GAME FAS_ENABLED PERF_STRENGTH KT_CPUSET KT_HISPEED KT_UP0 KT_UP1 KT_UP2 KT_UP3 KT_DN0 KT_DN1 KT_DN2 KT_DN3"
-KEYS="$KEYS FSM_BATTERY_BIAS FSM_LEARN_PROGRESS CPUMAX_RANDOM_EVIDENCE"
-FAS_TUNE_KEYS='FAS_MARGIN_60_X10 FAS_TARGET_PM FAS_CORRECT FAS_LOW_FPS FAS_OBSERVE'
-THREAD_TUNE_KEYS='THREAD_SCAN_SEC THREAD_DELAY_SEC THREAD_MAINT THREAD_IO THREAD_RENDER THREAD_WORK'
-KEYS="$KEYS $FAS_TUNE_KEYS $THREAD_TUNE_KEYS"
-
-# 只在配置入口构造场景白名单，不能让 cfg_set 的通用整数分支绕过授权事务。
-SCENE_KEYS=
-case "${1:-}" in
-  conf_get|conf_sync|conf_export|conf_keys|conf_set|conf_set_many|conf_import_many)
-    for _sc in VIDEO SOCIAL READING NEWS AUDIO DEEP LIGHT MOD HEAVY SUSTAIN GAME; do
-      for _axis in BIG MID2 MID LITTLE GPU CORE; do
-        SCENE_KEYS="$SCENE_KEYS SCENE_${_sc}_$_axis"
-      done
-    done ;;
-esac
-
-scene_validate() {
-  case "$1" in *[!A-Z0-9_]*) die BAD_KEY ;; esac
-  case "$SCENE_KEYS " in *" $1 "*) ;; *) die BAD_KEY ;; esac
-  case "$1" in
-    *_CORE) case "$2" in [0-3]) ;; *) die RANGE ;; esac ;;
-    *) case "$2" in [0-9]|[1-9][0-9]|100) ;; *) die RANGE ;; esac ;;
-  esac
-}
-
-is_tune_key() {
-  for _ft in $FAS_TUNE_KEYS $THREAD_TUNE_KEYS; do [ "$1" = "$_ft" ] && return 0; done
-  return 1
-}
-
-# 读取、写入和导入共用一份范围与默认值。只接受规范的十进制整数，
-# 不允许先转成数值，否则前导零、负零、截断和溢出都可能伪装成合法输入。
-TUNE_AWK='
-  function tune_rule(k,a,b,d) { tune_min[k]=a; tune_max[k]=b; tune_default[k]=d }
-  BEGIN {
-    tune_rule("FAS_MARGIN_60_X10", 0, 30, 10)
-    tune_rule("FAS_TARGET_PM", -50, 10, 0)
-    tune_rule("FAS_CORRECT", 0, 1, 1)
-    tune_rule("FAS_LOW_FPS", 0, 240, 0)
-    tune_rule("FAS_OBSERVE", 0, 1, 0)
-    tune_rule("THREAD_SCAN_SEC", 2, 30, 8)
-    tune_rule("THREAD_DELAY_SEC", 0, 10, 0)
-    tune_rule("THREAD_MAINT", 0, 2, 0)
-    tune_rule("THREAD_IO", 0, 2, 0)
-    tune_rule("THREAD_RENDER", 0, 2, 0)
-    tune_rule("THREAD_WORK", 0, 2, 0)
-  }
-  function tune_valid(k,v) {
-    return (k in tune_default) && v ~ /^(0|-?[1-9][0-9]?[0-9]?)$/ && v+0 >= tune_min[k] && v+0 <= tune_max[k] && (k!="FAS_LOW_FPS" || v==0 || v+0>=5)
-  }'
-
-is_key() {
-  for k in $KEYS; do [ "$1" = "$k" ] && return 0; done
-  return 1
-}
-
 # 只接受十进制整数，位数封顶 5（100000 以上没有意义，顺带挡畸形输入）
 is_uint() {
   case "$1" in ''|*[!0-9]*) return 1 ;; esac
@@ -213,17 +154,6 @@ is_uint() {
 }
 
 is_switch() { [ "$1" = "0" ] || [ "$1" = "1" ]; }
-
-# 调速器：空 = 不干预。用词表挡，不是词表里的一律拒绝。
-# 特意不含 hmbird/scx，它们会把写权限从调度器手里夺走，
-# 和本模块"游戏态把写权限交回系统"的设计直接冲突。
-is_governor() {
-  [ -z "$1" ] && return 0
-  case "$1" in
-    walt|schedutil|powersave|conservative|performance|ondemand|userspace) return 0 ;;
-  esac
-  return 1
-}
 
 # 包名：Android 包名的实际形态是 段(.段)+，段内允许字母数字下划线。
 # 这里比"没有非法字符"更严：必须含点，且不允许首尾点和连续点
@@ -257,33 +187,6 @@ ensure_final_newline() {
   # tail -c 1 拿到末字节，命令替换会吃掉结尾的换行，所以还要 tr 一次才判得准：
   if [ -n "$(tail -c 1 "$1" 2>/dev/null | tr -d '\n')" ]; then
     printf '\n' >> "$1" 2>/dev/null
-  fi
-}
-
-# 按 KEY=VALUE 更新 conf：命中就整行替换，没命中就追加。
-conf_put() {
-  [ -f "$CONF" ] || : > "$CONF" || return 1
-  case "$1" in
-    CHG_UNCAP|CPUMAX_RANDOM_EVIDENCE|R4_OPT_*|GPU_BOOST_OFF|BIG_OFFLINE|BIG_MIN|KERNEL_TUNE|KT_CPUSET|LIMITER|KT_*|FAS_*|THREAD_*|STRATEGY|CPU_PCT_BIG|CPU_PCT_MID2|CPU_PCT_MID|CPU_PCT_LITTLE|GPU_PCT)
-      # 缩进或注释中的同名文本不能阻止写入；只有手动改百分比才清除相应的智能设置。
-      awk -v k="$1" -v v="$2" '
-        { line=$0
-          sub(/^[[:space:]]+/,"",line)
-          if(k=="CPUMAX_RANDOM_EVIDENCE") sub(/^CPUMAX_RANDOM_EVIDENCE[[:space:]]+=/,k "=",line)
-          if(k ~ /^(CPU_PCT_|GPU_PCT)/ && index(line,"AI_CAP_" k "=")==1) next;
-          if(index(line,k "=")==1) { if(!seen++) print k "=" v; next }
-          print }
-        END{ if(!seen) print k "=" v }' "$CONF" | write_atomic "$CONF"
-      return $? ;;
-  esac
-  if grep -q -F "$1=" "$CONF" 2>/dev/null; then
-    # 用 index() 判断行首，保证只在真正的赋值行上替换，
-    awk -v k="$1" -v v="$2" \
-      'index($0, k "=") == 1 { print k "=" v; next } { print }' "$CONF" \
-      | write_atomic "$CONF"
-  else
-    ensure_final_newline "$CONF"
-    { cat "$CONF"; printf '%s=%s\n' "$1" "$2"; } | write_atomic "$CONF"
   fi
 }
 
@@ -519,440 +422,43 @@ st_about() {
   return 0
 }
 
-# 配置
-
+# 配置业务在 Rust 中处理。只传标准输入，不给子命令指定文件或直接改配置的能力。
 cfg_get() {
-  [ -f "$CONF" ] || die "NO_CONF" 4
-  # 一次 awk 读完整份配置：逐键起 sed 会产生两百多次进程。
-  # 安卓 awk 可能在 NUL 处截断，把残缺数字误读为合法值；先把 NUL 标成非法字符。
-  _cfg_stream=$(LC_ALL=C tr '\000' '?' < "$CONF") || die "NO_CONF" 4
-  printf '%s\n' "$_cfg_stream" | FORMAT="${1:-ui}" KEYS="$KEYS CPU_GOVERNOR$SCENE_KEYS" awk "$TUNE_AWK"'
-    BEGIN {
-      mode = ENVIRON["FORMAT"]
-      n = split(ENVIRON["KEYS"], ks, " ")
-      for (i = 1; i <= n; i++) want[ks[i]] = 1
-    }
-    {
-      i = index($0, "=")
-      if (i <= 1) next
-      k = substr($0, 1, i - 1)
-      # 与 cfg_get 一样只跳过行首空白，空赋值不占位，非空坏值不向后找替代值。
-      t = k; sub(/^[[:space:]]+/, "", t)
-      # 场景键不剥引号、注释或值首尾空白；空行赋值同样计入重复。
-      if (t ~ /^(R4_OPT_)?SCENE_/) {
-        raw = substr($0,i+1)
-        if (sub(/[[:space:]]+$/, "", t)) raw = ""
-        if (t ~ /^SCENE_/) {
-          if (t in want && ++scene_count[t]==1) val[t]=raw
-          next
-        }
-        if (++opt_count[t]==1) opt[t]=raw
-        next
-      }
-      if (t ~ /^R4_OPT_/) { if (++opt_count[t]==1) opt[t]=substr($0,i+1); next }
-      if (t ~ /^CPUMAX_RANDOM_EVIDENCE[[:space:]]*$/) {
-        if (sub(/[[:space:]]+$/, "", t) || ++seen_switch[t]>1 || substr($0,i+1) !~ /^[01]$/) invalid_switch[t]=1
-        val[t]=substr($0,i+1)
-        next
-      }
-      if (t ~ /^FAS_OBSERVE[[:space:]]+$/) { invalid_switch["FAS_OBSERVE"]=1; next }
-      if (t ~ /^(FAS_ENABLED|FAS_OBSERVE|THREAD_ALLOC|THREAD_ALLOC_GAME)$/) {
-        val[t]=substr($0,i+1)
-        if (++seen_switch[t]>1 || val[t] !~ /^[01]$/) invalid_switch[t]=1
-        next
-      }
-      if (t in tune_default) {
-        if (!(t in val) && length($0) > i) val[t] = substr($0, i + 1)
-        next
-      }
-      if (t=="STRATEGY") {
-        if (++strategies>1 || substr($0,i+1) !~ /^(cap|smart)$/) {
-          invalid_switch["FAS_ENABLED"]=invalid_switch["THREAD_ALLOC"]=invalid_switch["THREAD_ALLOC_GAME"]=1
-        }
-        k=t
-      }
-      if (!(k in want) || (k in val)) next
-      v = substr($0, i + 1)
-      sub(/[[:space:]]*#.*$/, "", v)
-      gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
-      if (v ~ /^"[^"]*"$/ || v ~ /^\047[^\047]*\047$/) v = substr(v, 2, length(v) - 2)
-      val[k] = v
-    }
-    END {
-      for (t in invalid_switch) val[t]=(t=="FAS_OBSERVE"?"1":"0")
-      # Never serialize damaged gate settings as 0 (which permits timer-only drops).
-      ev="CPUMAX_RANDOM_EVIDENCE"
-      if (invalid_switch[ev]) delete val[ev]
-      else if (mode=="ui" && !(ev in val)) val[ev]="0"
-      if (mode=="ui" && !("CHG_UNCAP" in val)) val["CHG_UNCAP"]="1"
-      if (invalid_switch["FAS_OBSERVE"]) val["FAS_ENABLED"]="0"
-      for (t in tune_default) if (!tune_valid(t, val[t])) val[t] = tune_default[t]
-      if (!strategies || val["FAS_ENABLED"] !~ /^1$/) val["FAS_ENABLED"] = "0"
-      for (i = 1; i <= n; i++) {
-        k = ks[i]
-        if (k ~ /^SCENE_/) {
-          # 缺省的键不进备份；备份也不携带授权字段。
-          if (mode=="export" && !(k in val)) continue
-          a="R4_OPT_" k
-          if (scene_count[k]!=1 || opt_count[a]!=1 || opt[a] !~ /^1$/ ||
-              (k ~ /_CORE$/ ? val[k] !~ /^[0-3]$/ : val[k] !~ /^(0|[1-9][0-9]?|100)$/)) val[k]="0"
-        }
-        # Legacy files contain enabled defaults, not consent to new hardware writes.
-        if (mode == "ui" && k ~ /^(GPU_BOOST_OFF|BIG_OFFLINE|BIG_MIN|KERNEL_TUNE|KT_CPUSET|LIMITER|THREAD_ALLOC|THREAD_ALLOC_GAME|FAS_OBSERVE)$/ &&
-            (opt_count["R4_OPT_" k]!=1 || opt["R4_OPT_" k] !~ /^1$/)) val[k]=(k=="FAS_OBSERVE"?"1":"0")
-        if (mode == "export" && (!(k in val) ||
-            (val[k] == "" && k !~ /^(CPU_GOVERNOR|SCREEN_STATE_PATH|BATT_CURRENT_PATH|CAMERA_HOLD_PKGS)$/))) continue
-        print k "=" ((k in val) ? val[k] : "")
-      }
-    }
-  ' || die "NO_CONF" 4
-  [ "${1:-ui}" = "ui" ] || return 0
-  # 荣耀 / 华为内核不切换调速器（守护侧同一判断，见 socfreqd.c 的
+  [ -f "$CONF" ] && [ ! -L "$CONF" ] || die NO_CONF 4
+  [ -x "$BIN" ] || die NO_BIN 3
+  "$BIN" control "$1" < "$CONF" || return $?
+  [ "$1" != conf_export ] || return 0
+  # 部分厂商的调速器锁仍按系统属性判断。
   case "$(getprop ro.product.brand 2>/dev/null | tr 'a-z' 'A-Z') $(getprop ro.product.manufacturer 2>/dev/null | tr 'a-z' 'A-Z')" in
     *HONOR*|*HUAWEI*|*SAMSUNG*) printf 'gov_locked=1\n' ;;
     *)                          printf 'gov_locked=0\n' ;;
   esac
 }
 
-cfg_set() {
-  _k=${1:-}; _v=${2:-}
-  [ -f "$CONF" ] || die "NO_CONF" 4
-
-  if is_tune_key "$_k"; then
-    # 不用 awk -v 传入待校验的值，避免反斜杠转义在校验前被展开。
-    [ "${#_v}" -le 3 ] && LC_ALL=C TUNE_K="$_k" TUNE_V="$_v" awk "$TUNE_AWK"'
-      BEGIN { exit !tune_valid(ENVIRON["TUNE_K"], ENVIRON["TUNE_V"]) }' || die RANGE
-  elif [ "$_k" = CPU_GOVERNOR ]; then
-    is_governor "$_v" || die "BAD_GOVERNOR"
-  elif [ "$_k" = STRATEGY ]; then
-    case "$_v" in cap|smart) ;; *) die "BAD_STRATEGY" ;; esac
-  elif [ "$_k" = SCREEN_POLICY ]; then
-    case "$_v" in uncap|keep|cap|cap_off) ;; *) die "BAD_POLICY" ;; esac
-  elif [ "$_k" = CAP_BACKEND ]; then
-    case "$_v" in auto|sysfs|ppm|msm) ;; *) die "BAD_MODE" ;; esac
-  elif [ "$_k" = SCREEN_STATE_PATH ] || [ "$_k" = BATT_CURRENT_PATH ]; then
-    case "$_v" in ''|/sys/*) ;; *) die "BAD_PATH" ;; esac
-  elif [ "$_k" = CAMERA_HOLD_PKGS ]; then
-    _camera_rest=$_v
-    case "$_camera_rest" in ,*|*,|*,,*) die "BAD_PKG" ;; esac
-    while [ -n "$_camera_rest" ]; do
-      is_package "${_camera_rest%%,*}" || die "BAD_PKG"
-      case "$_camera_rest" in *,*) _camera_rest=${_camera_rest#*,} ;; *) break ;; esac
-    done
-  elif [ "$_k" = BATT_CURRENT_UNIT ]; then
-    case "$_v" in auto|ua|ma) ;; *) die "BAD_UNIT" ;; esac
-  elif [ "$_k" = WIFI_PS ]; then
-    case "$_v" in auto|on|off) ;; *) die "BAD_WIFIPS" ;; esac
-  elif [ "$_k" = FSM_LEARN_PROGRESS ] && [ "$_v" = -1 ]; then
-    : # 自动跟随真实置信度
-  elif [ "$_k" = KT_HISPEED ] || case "$_k" in KT_UP[0-3]|KT_DN[0-3]) true ;; *) false ;; esac; then
-    case "$_v" in -1) ;; *) is_uint "$_v" || die "NOT_NUM" ;; esac
-    _max=20000
-    [ "$_k" != KT_HISPEED ] || _max=100
-    [ "$_v" -le "$_max" ] || die "RANGE"
-  else
-    is_key "$_k" || die "BAD_KEY"
-    is_uint "$_v" || die "NOT_NUM"
-    # 越界直接报错，不静默夹到边界：
-    case "$_k" in
-      INTERVAL)       [ "$_v" -ge 2 ] && [ "$_v" -le 60 ] || die "RANGE" ;;
-      GAME_GRACE_SEC) [ "$_v" -ge 2 ] && [ "$_v" -le 300 ] || die "RANGE" ;;
-      APP_SWITCH_TIER) [ "$_v" -ge 0 ] && [ "$_v" -le 3 ] || die "RANGE" ;;
-      GPU_MIN_LOCK)   is_switch "$_v" || die "RANGE" ;;
-      GPU_BOOST_OFF)  is_switch "$_v" || die "RANGE" ;;
-      BG_LIGHT)       is_switch "$_v" || die "RANGE" ;;
-      BIG_MIN)        is_switch "$_v" || die "RANGE" ;;
-      BIG_OFFLINE)    is_switch "$_v" || die "RANGE" ;;
-      CPU_MIN_LOCK)   is_switch "$_v" || die "RANGE" ;;
-      CPU_FLOOR_M)    [ "$_v" -ge 0 ] && [ "$_v" -le 10000000 ] || die "RANGE" ;;
-      THREAD_ALLOC_GAME|THREAD_ALLOC) is_switch "$_v" || die "RANGE" ;;
-      FAS_ENABLED)    is_switch "$_v" || die "RANGE" ;;
-      CPUMAX_RANDOM_EVIDENCE|LIMITER) is_switch "$_v" || die "RANGE" ;;
-      LIMITER_APPS)   is_switch "$_v" || die "RANGE" ;;
-      LIMITER_GAMES)  is_switch "$_v" || die "RANGE" ;;
-      LIMITER_SAMPLE) [ "$_v" -ge 1 ] && [ "$_v" -le 3 ] || die "RANGE" ;;
-      LIMITER_MARGIN) [ "$_v" -ge 100 ] && [ "$_v" -le 600 ] || die "RANGE" ;;
-      LIMITER_SMOOTH) [ "$_v" -ge 1 ] && [ "$_v" -le 16 ] || die "RANGE" ;;
-      LIMITER_PREFER) [ "$_v" -ge 1 ] && [ "$_v" -le 3 ] || die "RANGE" ;;
-      MIN_WINDOW_STEPS) [ "$_v" -ge 0 ] && [ "$_v" -le 8 ] || die "RANGE" ;;
-      SCREEN_UNCAP)   is_switch "$_v" || die "RANGE" ;;
-      SOFF_INTERVAL)  [ "$_v" -ge 5 ] && [ "$_v" -le 300 ] || die "RANGE" ;;
-      IDLE_CURRENT_MA) [ "$_v" -ge 20 ] && [ "$_v" -le 2000 ] || die "RANGE" ;;
-      IDLE_HOLD_CYCLE) [ "$_v" -ge 1 ] && [ "$_v" -le 10 ] || die "RANGE" ;;
-      IDLE_INTERVAL)  [ "$_v" -ge 10 ] && [ "$_v" -le 300 ] || die "RANGE" ;;
-      WAKE_DELTA_MA)  [ "$_v" -ge 20 ] && [ "$_v" -le 2000 ] || die "RANGE" ;;
-      # 开机满血窗口：0=关，上限 600s。再长就失去"开机提速"的意义，
-      BOOT_FULL_S)    [ "$_v" -ge 0 ] && [ "$_v" -le 600 ] || die "RANGE" ;;
-      GOV_UP_BIG|GOV_UP_MID|GOV_UP_LITTLE)
-                      [ "$_v" -ge 100 ] && [ "$_v" -le 50000 ] || die "RANGE" ;;
-      GOV_DOWN_BIG|GOV_DOWN_MID|GOV_DOWN_LITTLE)
-                      [ "$_v" -ge 0 ] && [ "$_v" -le 50000 ] || die "RANGE" ;;
-      GOV_WALT_FOLLOW) is_switch "$_v" || die "RANGE" ;;
-      FG_ACC) is_switch "$_v" || die "RANGE" ;;
-      CPU_MIN_PCT_BIG|CPU_MIN_PCT_MID2|CPU_MIN_PCT_MID|CPU_MIN_PCT_LITTLE)
-                      [ "$_v" -ge 0 ] && [ "$_v" -le 100 ] || die "RANGE" ;;
-      # 实时偏移。区间一律和守护 load_cfg 里的 clampi 对齐 ，
-      PSI_ADAPT|TH_CAP|CHG_UNCAP)  is_switch "$_v" || die "RANGE" ;;
-      PSI_GAIN)       [ "$_v" -ge 0 ] && [ "$_v" -le 30 ] || die "RANGE" ;;
-      PSI_STEP)       [ "$_v" -ge 1 ] && [ "$_v" -le 10 ] || die "RANGE" ;;
-      PSI_HOLD)       [ "$_v" -ge 5 ] && [ "$_v" -le 600 ] || die "RANGE" ;;
-      PSI_BACK)       [ "$_v" -ge 5 ] && [ "$_v" -le 600 ] || die "RANGE" ;;
-      TH_HIGH)        [ "$_v" -ge 35 ] && [ "$_v" -le 110 ] || die "RANGE" ;;
-      TH_LOW)         [ "$_v" -ge 30 ] && [ "$_v" -le 105 ] || die "RANGE" ;;
-      TH_STEP)        [ "$_v" -ge 1 ] && [ "$_v" -le 10 ] || die "RANGE" ;;
-      TH_MAX)         [ "$_v" -ge 0 ] && [ "$_v" -le 60 ] || die "RANGE" ;;
-      TH_BACK)        [ "$_v" -ge 5 ] && [ "$_v" -le 600 ] || die "RANGE" ;;
-      CHG_PCT)        [ "$_v" -ge 20 ] && [ "$_v" -le 100 ] || die "RANGE" ;;
-      # 合计偏移的总闸。单个来源各自有上限，叠起来仍可能过狠；
-      # 0 = 那一侧完全封死（仍保留另一侧）。
-      ADAPT_UP_MAX|ADAPT_DOWN_MAX)
-                      [ "$_v" -ge 0 ] && [ "$_v" -le 100 ] || die "RANGE" ;;
-      FSM_TEMP_IN)    [ "$_v" -ge 45 ] && [ "$_v" -le 80 ] || die "RANGE" ;;
-      FSM_TEMP_OUT)   [ "$_v" -ge 40 ] && [ "$_v" -le 70 ] || die "RANGE" ;;
-      FSM_CPU_HI_IN|FSM_CPU_HI_OUT|FSM_CPU_MOD_IN|FSM_CPU_MOD_OUT|FSM_GPU_GAME_IN|FSM_GPU_GAME_OUT|FSM_GPU_HI_IN|FSM_GPU_HI_OUT)
-                      [ "$_v" -ge 1 ] && [ "$_v" -le 100 ] || die "RANGE" ;;
-      FSM_CPU_*|FSM_MIN_*|FSM_GPU_*)
-                      [ "$_v" -ge 0 ] && [ "$_v" -le 100 ] || die "RANGE" ;;
-      FSM_UP_S|FSM_DOWN_S|FSM_PAIR_S)
-                      [ "$_v" -ge 2 ] && [ "$_v" -le 300 ] || die "RANGE" ;;
-      FSM_WARMUP_S|FSM_DWELL_HEAVY_S|FSM_DWELL_GAME_S|FSM_DWELL_SUSTAIN_S|FSM_THERMAL_HOLD_S)
-                      [ "$_v" -ge 0 ] && [ "$_v" -le 1800 ] || die "RANGE" ;;
-      FSM_PSI_MOD|FSM_PSI_HI|FSM_ADPF_HI)
-                      [ "$_v" -ge 0 ] && [ "$_v" -le 100 ] || die "RANGE" ;;
-      FSM_SKIN_HI|FSM_SKIN_LO)
-                      [ "$_v" -ge 0 ] && [ "$_v" -le 120 ] || die "RANGE" ;;
-      FSM_GAME_HINT)  is_switch "$_v" || die "RANGE" ;;
-      FSM_BOUNDS)     is_switch "$_v" || die "RANGE" ;;
-      FSM_ALPHA)      [ "$_v" -ge 0 ] && [ "$_v" -le 1000 ] || die "RANGE" ;;
-      FSM_CUR_HEAVY|FSM_CUR_MOD) [ "$_v" -ge 0 ] && [ "$_v" -le 3000 ] || die "RANGE" ;;
-      FSM_LEARN)      is_switch "$_v" || die "RANGE" ;;
-      PROBE_CADENCE|QUIET_NIGHT|APP_PROFILE|GAME_DND) is_switch "$_v" || die "RANGE" ;;
-      WIFI_PS)        case "$_v" in auto|on|off) ;; *) die "BAD_WIFIPS" ;; esac ;;
-      CAMERA_HOLD|FSM_JOINT|GAME_CPUSET_FIX) is_switch "$_v" || die "RANGE" ;;
-      CAMERA_HOLD_PCT) [ "$_v" -ge 40 ] && [ "$_v" -le 100 ] || die "RANGE" ;;
-      QUIET_NIGHT_S)  [ "$_v" -ge 60 ] && [ "$_v" -le 1800 ] || die "RANGE" ;;
-      IDLE_UCLAMP)    [ "$_v" -ge 0 ] && [ "$_v" -le 100 ] || die "RANGE" ;;
-      FSM_BATTERY_BIAS|FSM_LEARN_PROGRESS|FSM_LEARN_RATE) [ "$_v" -ge 0 ] && [ "$_v" -le 1000 ] || die "RANGE" ;;
-      LOG_VERBOSE)    is_switch "$_v" || die "RANGE" ;;
-      FSM_HR_SOFT|FSM_HR_HARD)
-                      [ "$_v" -ge 1 ] && [ "$_v" -le 100 ] || die "RANGE" ;;
-      BATT_STEP)      is_switch "$_v" || die "RANGE" ;;
-      BATT_LOW)       [ "$_v" -ge 5 ] && [ "$_v" -le 95 ] || die "RANGE" ;;
-      BATT_LOW_CUT)   [ "$_v" -ge 0 ] && [ "$_v" -le 30 ] || die "RANGE" ;;
-      BATT_CRIT)      [ "$_v" -ge 1 ] && [ "$_v" -le 95 ] || die "RANGE" ;;
-      BATT_CRIT_CUT)  [ "$_v" -ge 0 ] && [ "$_v" -le 30 ] || die "RANGE" ;;
-      # 下面这些键是开关或独立量纲，落到默认的 1-100 会被误判：
-      # 开关的 0 被拒、夜间间隔 60-1800 被夹到 100、耗电阈值 5 以下被拒。
-      AUTO_BATT|BG_TRIM|BOOT_TRIM|CHARGE_SAVER|COOL_PERF|SYS_TUNE)
-                      is_switch "$_v" || die "RANGE" ;;
-      QUIET_NIGHT_START|QUIET_NIGHT_END)
-                      [ "$_v" -ge 0 ] && [ "$_v" -le 23 ] || die "RANGE" ;;
-      BG_TRIM_INTERVAL) [ "$_v" -ge 30 ] && [ "$_v" -le 600 ] || die "RANGE" ;;
-      DRAIN_HIGH)     [ "$_v" -ge 5 ] && [ "$_v" -le 40 ] || die "RANGE" ;;
-      FSM_TICK_S)     [ "$_v" -ge 1 ] && [ "$_v" -le 60 ] || die "RANGE" ;;
-      KERNEL_TUNE)    [ "$_v" -ge 0 ] && [ "$_v" -le 3 ] || die "RANGE" ;;
-      KT_CPUSET)      is_switch "$_v" || die "RANGE" ;;
-      PERF_STRENGTH)  [ "$_v" -eq 0 ] || { [ "$_v" -ge 30 ] && [ "$_v" -le 100 ]; } || die "RANGE" ;;
-      *)              [ "$_v" -ge 1 ] && [ "$_v" -le 100 ] || die "RANGE" ;;
-    esac
-    # 温控的迟滞带：恢复线必须低于触发线，否则温度在阈值附近会逐档来回抖。
-    if [ "$_k" = TH_LOW ]; then
-      _hi=${TH_HIGH_FINAL:-$(conf_read TH_HIGH)}
-      case "$_hi" in ''|*[!0-9]*) : ;; *) [ "$_v" -lt "$_hi" ] || die "TH_ORDER" ;; esac
-    fi
-    if [ "$_k" = TH_HIGH ]; then
-      _lo=${TH_LOW_FINAL:-$(conf_read TH_LOW)}
-      case "$_lo" in ''|*[!0-9]*) : ;; *) [ "$_v" -gt "$_lo" ] || die "TH_ORDER" ;; esac
-    fi
-    # 电量两档必须错开：CRIT 必须低于 LOW，否则两刀会在同一区间叠加。
-    if [ "$_k" = BATT_LOW ]; then
-      _cr=${BATT_CRIT_FINAL:-$(conf_read BATT_CRIT)}
-      case "$_cr" in ''|*[!0-9]*) : ;; *) [ "$_v" -gt "$_cr" ] || die "BATT_ORDER" ;; esac
-    fi
-    # 0 = 关；非 0 时必须至少能凑出一整档，否则界面上填 5、实际一档 10。
-    if [ "$_k" = PSI_GAIN ] && [ "$_v" -gt 0 ]; then
-      _st=${PSI_STEP_FINAL:-$(conf_read PSI_STEP)}
-      case "$_st" in ''|*[!0-9]*) _st=5 ;; esac
-      [ "$_v" -ge "$_st" ] || die "PSI_ORDER"
-    fi
-    if [ "$_k" = PSI_STEP ]; then
-      _g=${PSI_GAIN_FINAL:-$(conf_read PSI_GAIN)}
-      case "$_g" in ''|*[!0-9]*) _g=10 ;; esac
-      { [ "$_g" -eq 0 ] || [ "$_v" -le "$_g" ]; } || die "PSI_ORDER"
-    fi
-    if [ "$_k" = TH_MAX ] && [ "$_v" -gt 0 ]; then
-      _ts=${TH_STEP_FINAL:-$(conf_read TH_STEP)}
-      case "$_ts" in ''|*[!0-9]*) _ts=5 ;; esac
-      [ "$_v" -ge "$_ts" ] || die "TH_ORDER"
-    fi
-    if [ "$_k" = TH_STEP ]; then
-      _tm=${TH_MAX_FINAL:-$(conf_read TH_MAX)}
-      case "$_tm" in ''|*[!0-9]*) _tm=25 ;; esac
-      { [ "$_tm" -eq 0 ] || [ "$_v" -le "$_tm" ]; } || die "TH_ORDER"
-    fi
-    if [ "$_k" = BATT_CRIT ]; then
-      _lo=${BATT_LOW_FINAL:-$(conf_read BATT_LOW)}
-      case "$_lo" in ''|*[!0-9]*) : ;; *) [ "$_v" -lt "$_lo" ] || die "BATT_ORDER" ;; esac
-    fi
+# 即使是预设和 AI 的内部调用，也必须持有同一把写锁。
+cfg_update() (
+  [ "$_API_LOCK_HELD" = 1 ] || die BUSY 8
+  [ -x "$BIN" ] || die NO_BIN 3
+  [ -f "$CONF" ] && [ ! -L "$CONF" ] || die NO_CONF 4
+  local response next='' receipt count
+  response=$(mktemp "$CONF.plan.XXXXXX") || die WRITE 5
+  trap 'rm -f "$response"; [ -z "$next" ] || rm -f "$next"' EXIT
+  trap 'exit 1' INT TERM HUP
+  "$BIN" control "$@" < "$CONF" > "$response" || exit $?
+  IFS= read -r receipt < "$response" || die VERIFY 6
+  count=${receipt#OK }
+  [ "$receipt" = "OK $count" ] || die VERIFY 6
+  case "$count" in ''|*[!0-9]*) die VERIFY 6 ;; esac
+  if [ "$count" != 0 ]; then
+    next=$(mktemp "$CONF.import.XXXXXX") || die WRITE 5
+    tail -n +2 "$response" > "$next" && [ -s "$next" ] || die WRITE 5
+    { printf '%s\n' "$receipt"; cat "$next"; } | cmp -s - "$response" || die VERIFY 6
+    chmod 0644 "$next" && mv -f "$next" "$CONF" || die WRITE 5
+    next=''
   fi
-
-  conf_put "$_k" "$_v" || die "WRITE" 5
-  # 写完立刻读回核对。只信 mv 的返回码不够：
-  [ "$(conf_read "$_k")" = "$_v" ] || die "VERIFY" 6
-  # 全局百分比变了：记下方向，给建议做 7 天反向冷却。
-  printf 'OK %s=%s\n' "$_k" "$_v"
-}
-
-# 一次保存所有键：逐键 conf_set 是三十多次 root IPC，要十几秒。
-cmd_conf_set_many() {
-  [ "$#" -gt 0 ] || die "BAD_ARGS"
-  # 只有导入旧备份时能跳过旧键，普通保存必须明确拒绝。
-  for _kv in "$@"; do
-    case "$_kv" in FAS_MODE=*|FAS_MARGIN_X10=*|FAS_TRIM_PM=*|FAS_LOW_PCT=*|FAS_COOLDOWN_S=*) die BAD_KEY ;; esac
-  done
-  # 逐键写主文件会在中途失败时留下"半份新配置"：UI 报错回退，核心却已经读到
-  # 新值。改成在临时副本上写完、全部校验通过后只 mv 一次（同 import_many）。
-  _r4_explicit=1 cmd_conf_import_many "$@"
-}
-
-# 仅处理经 scene_validate 校验的键值。一次生成整批配置和逐项授权，
-# 不逐键启动进程；验证暂存文件后，仍由原来的持锁事务统一发布。
-scene_batch() {
-  LC_ALL=C SCENE_ITEMS="$_scene_items" SCENE_OPT="$_r4_explicit" awk -v verify="$1" '
-    BEGIN {
-      n=split(ENVIRON["SCENE_ITEMS"],items," ")
-      for (i=1; i<=n; i++) {
-        split(items[i],pair,"="); key[i]=k=pair[1]
-        value[k]=pair[2]; value["R4_OPT_" k]=ENVIRON["SCENE_OPT"]
-      }
-    }
-    {
-      p=index($0,"="); k=p ? substr($0,1,p-1) : ""
-      gsub(/^[[:space:]]+|[[:space:]]+$/,"",k)
-      if (k in value) {
-        if (verify && (++seen[k]>1 || $0 != k "=" value[k])) bad=1
-      } else if (!verify) print
-    }
-    END {
-      if (verify) {
-        for (k in value) if (seen[k]!=1) bad=1
-        exit bad+0
-      }
-      for (i=1; i<=n; i++) {
-        k=key[i]; print k "=" value[k]; print "R4_OPT_" k "=" value["R4_OPT_" k]
-      }
-    }' "$2"
-}
-
-# 导入/批量保存共用事务：在临时副本验证全部字段，只一次原子替换。
-cmd_conf_import_many() {
-  [ "$#" -gt 0 ] || die "BAD_ARGS"
-  _strength=0 _caps=0
-  _auth_keys=' '
-  _scene_items=
-  for _kv in "$@"; do
-    case "$_kv" in
-      SCENE_*=*)
-        scene_validate "${_kv%%=*}" "${_kv#*=}"
-        _scene_items="$_scene_items $_kv" ;;
-      SCENE_*) die BAD_KV ;;
-    esac
-    case "${_kv%%=*}" in
-      CPUMAX_RANDOM_EVIDENCE|SCENE_*|STRATEGY|THREAD_*|FAS_ENABLED|FAS_OBSERVE|GPU_BOOST_OFF|BIG_OFFLINE|BIG_MIN|KERNEL_TUNE|KT_CPUSET|LIMITER)
-        case "$_auth_keys" in *" ${_kv%%=*} "*) die BAD_KV ;; esac
-        _auth_keys="$_auth_keys${_kv%%=*} " ;;
-    esac
-    case "$_kv" in
-      PERF_STRENGTH=*) _strength=1 ;;
-      CPU_PCT_BIG=*|CPU_PCT_MID2=*|CPU_PCT_MID=*|CPU_PCT_LITTLE=*|GPU_PCT=*) _caps=1 ;;
-    esac
-  done
-  # 分别调各簇或导入旧配置后，原强度不再对应新上限。
-  _clear_strength=0
-  if [ "$_caps:$_strength" = '1:0' ]; then
-    case "$(conf_read PERF_STRENGTH)" in ''|0) ;; *) _clear_strength=1 ;; esac
-  fi
-  # 成对阈值按"本批最终值"校验：逐键看临时文件时，结果会随参数顺序变化
-  # （preset_apply 先写 TH_HIGH，就会拿旧的 TH_LOW 比较，直接 E/TH_ORDER）。
-  TH_HIGH_FINAL= TH_LOW_FINAL= BATT_CRIT_FINAL= BATT_LOW_FINAL=
-  PSI_GAIN_FINAL= PSI_STEP_FINAL= TH_MAX_FINAL= TH_STEP_FINAL=
-  for _kv in "$@"; do
-    case "$_kv" in
-      TH_HIGH=*)   TH_HIGH_FINAL=${_kv#*=} ;;
-      TH_LOW=*)    TH_LOW_FINAL=${_kv#*=} ;;
-      BATT_CRIT=*) BATT_CRIT_FINAL=${_kv#*=} ;;
-      BATT_LOW=*)  BATT_LOW_FINAL=${_kv#*=} ;;
-      PSI_GAIN=*)  PSI_GAIN_FINAL=${_kv#*=} ;;
-      PSI_STEP=*)  PSI_STEP_FINAL=${_kv#*=} ;;
-      TH_MAX=*)    TH_MAX_FINAL=${_kv#*=} ;;
-      TH_STEP=*)   TH_STEP_FINAL=${_kv#*=} ;;
-    esac
-  done
-  export TH_HIGH_FINAL TH_LOW_FINAL BATT_CRIT_FINAL BATT_LOW_FINAL PSI_GAIN_FINAL PSI_STEP_FINAL TH_MAX_FINAL TH_STEP_FINAL
-  if [ -n "$_scene_items" ]; then
-    # awk 可能将 NUL 后的整行截断；损坏的快照不重写。
-    [ -f "$CONF" ] && [ ! -L "$CONF" ] || die WRITE 5
-    LC_ALL=C tr -d '\000' < "$CONF" | cmp -s - "$CONF" || die WRITE 5
-    _tmp=$(mktemp "$CONF.import.XXXXXX") || die WRITE 5
-    scene_batch 0 "$CONF" > "$_tmp" && chmod 0644 "$_tmp" || { rm -f "$_tmp"; die WRITE 5; }
-  else
-    _tmp="$CONF.import.$$"
-    cp -f "$CONF" "$_tmp" 2>/dev/null || die "WRITE" 5
-  fi
-  _orig="$CONF"
-  CONF="$_tmp"
-  _n=0
-  for _kv in "$@"; do
-    case "$_kv" in *=*) ;; *) CONF="$_orig"; rm -f "$_tmp"; die "BAD_KV" ;; esac
-    _k=${_kv%%=*}; _v=${_kv#*=}
-    [ -n "$_k" ] || { CONF="$_orig"; rm -f "$_tmp"; die "BAD_KV"; }
-    case "$_k" in SCENE_*) _n=$((_n + 1)); continue ;; esac
-    # 旧模式不能推断新开关，连原来的调频模式也不能自动授权。
-    case "$_kv" in FAS_MODE=0|FAS_MODE=1|FAS_MODE=2) continue ;; esac
-    # 老备份仍可导入，但这些已移除的选项不落盘也不重新启用。
-    case "$_k" in
-      FAS_MARGIN_X10|FAS_TRIM_PM|FAS_LOW_PCT|FAS_COOLDOWN_S) continue ;;
-      GPU_MOD_PCT|GMU_MIN_PWRLVL|GMU_MAX_PWRLVL|KT_UM[0-2]) continue ;;
-    esac
-    if ! is_key "$_k" && [ "$_k" != CPU_GOVERNOR ]; then
-      CONF="$_orig"; rm -f "$_tmp"; die "BAD_KEY"
-    fi
-    _err=$( ( cfg_set "$_k" "$_v" ) 2>&1 >/dev/null )
-    _rc=$?
-    if [ "$_rc" -ne 0 ]; then
-      CONF="$_orig"; rm -f "$_tmp"
-      if [ "${_single_cap:-0}" = 1 ]; then
-        printf '%s\n' "${_err:-E/WRITE}" >&2
-        return "$_rc"
-      fi
-      printf '%s %s\n' "${_err:-E/WRITE}" "$_k" >&2
-      return 7
-    fi
-    case "$_k" in
-      GPU_BOOST_OFF|BIG_OFFLINE|BIG_MIN|KERNEL_TUNE|KT_CPUSET|LIMITER|THREAD_ALLOC|THREAD_ALLOC_GAME|FAS_OBSERVE)
-        # Imports cannot authorize a new control. Store consent in the same rename.
-        conf_put "R4_OPT_$_k" "${_r4_explicit:-0}" || { CONF="$_orig"; rm -f "$_tmp"; die WRITE 5; } ;;
-    esac
-    _n=$((_n + 1))
-  done
-  if [ "$(conf_read BIG_OFFLINE)" = 1 ] && [ "$(conf_read BIG_MIN)" = 1 ] &&
-     [ "$(conf_read R4_OPT_BIG_OFFLINE)" = 1 ] && [ "$(conf_read R4_OPT_BIG_MIN)" = 1 ]; then
-    CONF="$_orig"; rm -f "$_tmp"; die BAD_KV
-  fi
-  if [ "$_clear_strength" = 1 ] && ! (cfg_set PERF_STRENGTH 0 >/dev/null); then
-    CONF="$_orig"; rm -f "$_tmp"; die "WRITE" 5
-  fi
-  CONF="$_orig"
-  if [ -n "$_scene_items" ] && ! scene_batch 1 "$_tmp"; then
-    rm -f "$_tmp"; die VERIFY 6
-  fi
-  if [ "$_n" -eq 0 ]; then
-    rm -f "$_tmp"
-  else
-    mv -f "$_tmp" "$CONF" 2>/dev/null || { rm -f "$_tmp"; die "WRITE" 5; }
-  fi
-  printf 'OK %s\n' "$_n"
-}
+  if [ "$1" = conf_set ]; then printf 'OK %s=%s\n' "$2" "$3"; else printf '%s\n' "$receipt"; fi
+)
+cmd_conf_set_many() { cfg_update conf_set_many "$@"; }
 
 # 芯片预设（省电 / 均衡）
 _cpu_count() {
@@ -3350,7 +2856,6 @@ if [ -e "$SCENE_TX" ] || [ -L "$SCENE_TX" ]; then
        if [ -e "$SCENE_TX" ]; then scene_restore || die RECOVERY 5; fi ;;
   esac
 fi
-_r4_explicit=0
 case "${1:-}" in
   thread_profile_get|thread_profile_set|thread_profile_reset) thread_profile "$@" ;;
   thread_rules_get|thread_rules_set) thread_rules "$@" ;;
@@ -3360,21 +2865,9 @@ case "${1:-}" in
   logs)       shift; cmd_logs "$@" ;;
   log_export) cmd_log_export ;;
   about)      st_about ;;
-  conf_get|conf_sync) cfg_get ;;
-  conf_export) cfg_get export ;;
-  conf_keys)
-    for _k in $KEYS $SCENE_KEYS; do printf '%s\n' "$_k"; done ;;
-  conf_set)
-    case "${2:-}" in
-      CPUMAX_RANDOM_EVIDENCE|SCENE_*|GPU_BOOST_OFF|BIG_OFFLINE|BIG_MIN|KERNEL_TUNE|KT_CPUSET|LIMITER|THREAD_ALLOC|THREAD_ALLOC_GAME|FAS_OBSERVE)
-        [ "$#" -eq 3 ] || die BAD_ARGS
-        cmd_conf_set_many "$2=$3" >/dev/null && printf 'OK %s=%s\n' "$2" "$3" ;;
-      FAS_*|THREAD_*) [ "$#" -eq 3 ] || die BAD_ARGS; cfg_set "$2" "$3" ;;
-      CPU_PCT_BIG|CPU_PCT_MID2|CPU_PCT_MID|CPU_PCT_LITTLE|GPU_PCT)
-        _single_cap=1 cmd_conf_set_many "$2=${3:-}" >/dev/null && printf 'OK %s=%s\n' "$2" "${3:-}" ;;
-      *) cfg_set "${2:-}" "${3:-}" ;;
-    esac ;;
-  conf_set_many) shift; cmd_conf_set_many "$@" ;;
+  conf_get|conf_sync|conf_export) cfg_get "$1" ;;
+  conf_keys) [ -x "$BIN" ] || die NO_BIN 3; "$BIN" control conf_keys ;;
+  conf_set|conf_set_many|conf_import_many) cfg_update "$@" ;;
   kin_context) shift; cmd_kin_context "$@" ;;
   kin_prepare) shift; cmd_kin_prepare "$@" ;;
   kin_apply) shift; cmd_kin_apply "$@" ;;
@@ -3386,7 +2879,6 @@ case "${1:-}" in
   ai_cap_apply) shift; cmd_ai_cap_apply "$@" ;;
   ai_domain_get) shift; cmd_ai_domain_get "$@" ;;
   ai_domain_apply) shift; cmd_ai_domain_apply "$@" ;;
-  conf_import_many) shift; cmd_conf_import_many "$@" ;;
   fas_games|fas_game) cmd_fas "$@" ;;
   # 默认只列"这台机上真装了的"。要用全量预设名单时传 all。
   games_list) [ "${2:-}" = all ] && list_all || list_installed ;;

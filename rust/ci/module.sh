@@ -6,4 +6,5 @@ set -euo pipefail
 mkdir -p out candidate build
 bash r4/package/toolchain.sh
 python3 -B r4/package/cleanroom.py --check | tee out/cleanroom.txt
+bash rust/ci/test_sleep.sh
 bash r4/package/preview.sh

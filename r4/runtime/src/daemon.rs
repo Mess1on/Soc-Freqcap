@@ -350,9 +350,9 @@ impl Daemon {
         if !self.reload(p) || self.owner.should_stop() { return None; }
         Some((&self.cfg, &self.e, self.stamp?))
     }
-    pub(crate) fn patrol_due(&self,p:&Paths)->bool {
+    pub(crate) fn patrol_due(&self,p:&Paths,plugged:Option<bool>)->bool {
         self.retry_handoff || self.stamp!=Some(Config::identity(p)) ||
-            (self.cfg.fields.on("CHG_UNCAP",true) && sf_sensors::charging_now(&p.root)
+            (self.cfg.fields.on("CHG_UNCAP",true) && plugged
                 .is_some_and(|charging|charging!=(self.scene==Scene::Charging)))
     }
     pub(crate) fn stopping(&self)->bool {self.owner.should_stop()}

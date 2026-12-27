@@ -26,6 +26,7 @@ pub(crate) struct Sampler {
     scan:sf_foreground::Scan,
     pub(crate) sensors:Monitor,
     previous:(Option<String>,Option<bool>),
+    sleep_events:crate::sleep::SleepEvents,
     snapshot:Option<[u64;9]>,
     idle_cycles:i32,
     parsed:Option<sf_sensors::Prepared>,
@@ -39,6 +40,7 @@ impl Sampler {
         let held=gaming || d.current_scene()==Scene::FocusGap;
         let Some((c,device,identity))=d.prepare(p) else {
             self.snapshot=None;
+            self.sleep_events.observe(p,None,false);
             d.sampled(p,&Input{now,..Input::default()},false)?;
             return Ok(500);
         };
@@ -97,6 +99,7 @@ impl Sampler {
         let mut input=Input{now:mono_ms(),screen:focus.screen_on,package:focus.package,confirmed,
             source:focus.source,boot,camera:scan,frame,sample,overlay_valid:self.overrides.verified && !focus.overlay};
         if self.foreground.changed(&p.root){input.confirmed=false;input.screen=None;}
+        self.sleep_events.observe(p,input.screen,input.sample.charging);
         let delay=if input.screen==Some(false) {
             let light=sample.stat_power=="off" && (0..i64::from(c.idle_current_ma)).contains(&sample.current_ma);
             self.idle_cycles=if light {self.idle_cycles.saturating_add(1)}else{0};
@@ -145,14 +148,23 @@ pub(crate) fn run(p:&Paths)->io::Result<()> {
             while !daemon.stopping() {
                 let part=left.min(1600);
                 daemon.idle_once(p,part)?;
-                if delay<=1600 || daemon.stopping() || daemon.patrol_due(p)
-                    || !sampler.foreground.still_dark(&p.root,mono_ms()) {break;}
+                if delay<=1600 || daemon.stopping() {break;}
+                // Deep sleep must exit on power even with CHG_UNCAP disabled.
+                // Reuse this sample for the cap patrol rather than probing twice.
+                let plugged=sf_sensors::charging_now(&p.root);
+                if plugged==Some(true) {sampler.sleep_events.observe(p,Some(false),true);}
+                if daemon.patrol_due(p,plugged) {break;}
+                if !sampler.foreground.still_dark(&p.root,mono_ms()) {
+                    sampler.sleep_events.observe(p,None,false);
+                    break;
+                }
                 left=(deadline-elapsed_ms()).clamp(0,i64::from(left-part)) as i32;
                 if left==0 {break;}
             }
         }
         Ok(())
     })();
+    sampler.sleep_events.observe(p,None,false);
     // Do not let an error in sampling, event polling or status publication skip handback.
     daemon.finish()?;
     result

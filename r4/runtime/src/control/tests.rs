@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+use super::{execute, schema, Error, LIMIT};
+use std::collections::BTreeSet;
+
+fn call(args: &[&str], text: &str) -> String {
+    execute(args, text.as_bytes()).unwrap()
+}
+
+#[test]
+fn ordered_wire_keys_and_export_exceptions() {
+    let keys = call(&["conf_keys"], "");
+    assert_eq!(keys.lines().collect::<BTreeSet<_>>().len(), 249);
+    assert_eq!(keys.lines().count(), 249);
+    assert!(keys.starts_with("STRATEGY\nAPP_SWITCH_TIER\nINTERVAL\n"));
+    assert!(keys.ends_with("SCENE_GAME_GPU\nSCENE_GAME_CORE\n"));
+    assert!(!keys.contains("CPU_GOVERNOR"));
+    let raw = "#GPU_PCT=23\nGPU_PCT=\"45\"  # note\nCPU_GOVERNOR=''\nSCREEN_STATE_PATH=\n";
+    let ui = call(&["conf_get"], raw);
+    assert_eq!(ui.lines().count(), 250);
+    assert_eq!(ui, call(&["conf_sync"], raw));
+    for entry in ["GPU_PCT=45", "CPU_GOVERNOR=", "CHG_UNCAP=1", "CPUMAX_RANDOM_EVIDENCE=0", "FAS_OBSERVE=1"] {
+        assert!(ui.lines().any(|s| s == entry), "{entry}");
+    }
+    let backup = call(&["conf_export"], raw);
+    assert!(backup.contains("CPU_GOVERNOR=\n") && backup.contains("SCREEN_STATE_PATH=\n"));
+    for key in ["SCENE_", "CPUMAX_RANDOM_EVIDENCE=", "CHG_UNCAP=", "R4_OPT_"] { assert!(!backup.contains(key)); }
+}
+
+#[test]
+fn unsafe_switches_cannot_look_authorized() {
+    let raw = "STRATEGY=cap\nFAS_ENABLED=1\nFAS_OBSERVE=0\nFAS_OBSERVE=0\nR4_OPT_FAS_OBSERVE=1\n\
+               THREAD_ALLOC=1\nR4_OPT_THREAD_ALLOC=1\nR4_OPT_THREAD_ALLOC=1\nCPUMAX_RANDOM_EVIDENCE=0\0junk\n\
+               SCENE_VIDEO_GPU=36\nR4_OPT_SCENE_VIDEO_GPU=1\nSCENE_VIDEO_GPU=99\n";
+    let ui = call(&["conf_get"], raw);
+    for row in ["FAS_ENABLED=0", "FAS_OBSERVE=1", "THREAD_ALLOC=0", "SCENE_VIDEO_GPU=0", "CPUMAX_RANDOM_EVIDENCE="] {
+        assert!(ui.lines().any(|s| s==row), "{row}");
+    }
+    assert!(!call(&["conf_export"], raw).contains("CPUMAX_RANDOM_EVIDENCE="));
+    assert_eq!(execute(&["conf_set", "GPU_PCT", "40"], raw.as_bytes()), Err(Error(5,"WRITE".into())));
+}
+
+#[test]
+fn explicit_consent_never_survives_import_of_the_same_option() {
+    let raw = "STRATEGY=cap\n GPU_BOOST_OFF=1\nR4_OPT_GPU_BOOST_OFF=1\nSCENE_VIDEO_GPU=\n";
+    for cmd in ["conf_set_many", "conf_import_many"] {
+        let out = call(&[cmd, "GPU_BOOST_OFF=1", "SCENE_VIDEO_GPU=36"], raw);
+        let body = out.strip_prefix("OK 2\n").unwrap();
+        let ui = call(&["conf_get"], body);
+        for key in ["GPU_BOOST_OFF", "SCENE_VIDEO_GPU"] {
+            assert_eq!(body.matches(&format!("R4_OPT_{key}=")).count(), 1);
+            assert!(body.contains(&format!("R4_OPT_{key}={}\n", u8::from(cmd=="conf_set_many"))));
+            assert!(!call(&["conf_export"], body).contains("R4_OPT_"));
+        }
+        assert!(ui.contains(if cmd=="conf_set_many" { "SCENE_VIDEO_GPU=36\n" } else { "SCENE_VIDEO_GPU=0\n" }));
+    }
+}
+
+#[test]
+fn validate_before_emitting_and_keep_unrelated_caps() {
+    let raw = "# GPU_PCT=42\nAI_CAP_GPU_PCT=50:43\nGPU_PCT=50\n  GPU_PCT=51\nAI_CAP_CPU_PCT_BIG=75:46\nPERF_STRENGTH=60";
+    let out = call(&["conf_set", "GPU_PCT", "36"], raw);
+    assert_eq!(out, "OK 1\n# GPU_PCT=42\nAI_CAP_CPU_PCT_BIG=75:46\nGPU_PCT=36\nPERF_STRENGTH=0\n");
+    for (item, code) in [("TH_HIGH=9",7), ("R4_OPT_LIMITER=1",1), ("AI_CAP_GPU_PCT=90:60",1), ("SCENE_AUDIO_CORE=4",1),
+        ("FAS_LOW_FPS=4",7), ("THREAD_IO=01",7), ("SCREEN_STATE_PATH=/sys/a\nLIMITER=1",7)] {
+        assert_eq!(execute(&["conf_set_many","GPU_PCT=40",item], raw.as_bytes()).unwrap_err().0,code,"{item}");
+    }
+    assert!(execute(&["conf_get"], vec![b'#';LIMIT+1].as_slice()).is_err());
+    assert!(execute(&["conf_set_many", "STRATEGY=cap", "STRATEGY=smart"], &b""[..]).is_err());
+    assert!(execute(&["conf_set_many", "BIG_MIN=1", "BIG_OFFLINE=1"], &b""[..]).is_err());
+    assert_eq!(call(&["conf_import_many", "FAS_MODE=1", "KT_UM1=3"], raw), "OK 0\n");
+}
+
+#[test]
+fn thresholds_are_order_independent_and_bounds_are_strict() {
+    for (a,b) in [("TH_HIGH=55","TH_LOW=52"), ("BATT_LOW=15","BATT_CRIT=3"), ("TH_MAX=2","TH_STEP=1"), ("PSI_GAIN=2","PSI_STEP=2")] {
+        for pair in [[a,b],[b,a]] {
+            assert!(call(&["conf_set_many",pair[0],pair[1]], "TH_LOW=60\nBATT_CRIT=30\n").starts_with("OK 2\n"));
+        }
+    }
+    for (k,v) in [("CPU_PCT_BIG","0"),("FAS_TARGET_PM","-0"),("SCENE_DEEP_GPU","01"),("THREAD_WORK","3"),
+        ("CAMERA_HOLD_PKGS","a..b"),("GPU_BOOST_OFF","01"),("KT_UP0","20001"),("CPU_GOVERNOR","scx")] {
+        assert!(schema::validate(k,v).is_err(), "{k}={v}");
+    }
+    assert_eq!(execute(&["conf_set", "TH_LOW", "60"], &b"TH_HIGH=60\n"[..]),Err(Error(1,"TH_ORDER".into())));
+}

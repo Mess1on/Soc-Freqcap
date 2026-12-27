@@ -3,7 +3,7 @@
 use crate::{config::{Config,Fields,Mode},daemon::Input};
 
 pub(crate) const NAMES: [&str; 11] = ["VIDEO","SOCIAL","READING","NEWS","AUDIO","DEEP","LIGHT","MOD","HEAVY","SUSTAIN","GAME"];
-const AXES: [&str; 6] = ["BIG","MID2","MID","LITTLE","GPU","CORE"];
+pub(crate) const AXES: [&str; 6] = ["BIG","MID2","MID","LITTLE","GPU","CORE"];
 const LABELS: [&str; 11] = ["video","social","reading","news","audio","deep","light","mod","heavy","sustain","game"];
 
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]

@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub mod config;
+mod control;
 // 旧版适配器用于主机时序对照；设备侧只使用 sf_sensors::Monitor。
 #[cfg(not(target_os="android"))]
 pub mod adapt;
@@ -27,6 +28,7 @@ mod threads;
 mod frame_control;
 mod limiter;
 mod service;
+mod sleep;
 mod overrides;
 #[cfg(test)]
 mod integration;
@@ -154,6 +156,7 @@ pub fn dispatch(p:&Paths,args:&[OsString])->Option<i32> {
         };
         return Some(match result {Ok(())=>0, Err(e)=>{eprintln!("socfreqd: {e}");1}});
     }
+    if cmd==b"control" {return Some(control::run(&args[1..]));}
     if matches!(cmd,b"label"|b"labels"|b"icon"|b"iconpath"|b"score") {return sf_resources::dispatch(args);}
     if matches!(cmd,b"gpu_boost_info"|b"ktune_info") {
         let argv=args.iter().map(|v|String::from_utf8_lossy(v.as_bytes()).into_owned()).collect::<Vec<_>>();

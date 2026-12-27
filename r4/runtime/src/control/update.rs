@@ -1,0 +1,109 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+//! Validate the entire request against its final values before emitting any bytes.
+use super::{error, schema, view::plain, Error};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write;
+
+fn retired(key: &str, value: &str) -> bool {
+    match key {
+        "FAS_MODE" => matches!(value, "0" | "1" | "2"),
+        "FAS_MARGIN_X10" | "FAS_TRIM_PM" | "FAS_LOW_PCT" | "FAS_COOLDOWN_S" |
+        "GPU_MOD_PCT" | "GMU_MIN_PWRLVL" | "GMU_MAX_PWRLVL" | "KT_UM0" | "KT_UM1" | "KT_UM2" => true,
+        _ => false,
+    }
+}
+
+fn field_error(single: bool, k: &str, reason: &str) -> Error {
+    if k.starts_with("SCENE_") || (single && !schema::opt_in(k) && k != "CPUMAX_RANDOM_EVIDENCE") {
+        error(reason)
+    } else {
+        Error(7, format!("{reason} {k}"))
+    }
+}
+
+// Only the pairs affected by this transaction can veto it. Legacy files may
+// contain unrelated, obsolete values; do not silently rewrite those on save.
+fn pairs(text: &str, edits: &BTreeMap<&str, &str>, single: bool) -> Result<(), Error> {
+    let mut current = BTreeMap::new();
+    for line in text.split('\n') {
+        if let Some((key, raw)) = line.split_once('=') {
+            current.entry(key.trim_ascii()).or_insert_with(|| plain(raw));
+        }
+    }
+    let get = |key: &str| edits.get(key).or_else(|| current.get(key)).copied();
+    let number = |key: &str| get(key).and_then(|s| s.parse::<u32>().ok());
+    for (low, high, reason) in [("TH_LOW", "TH_HIGH", "TH_ORDER"), ("BATT_CRIT", "BATT_LOW", "BATT_ORDER")] {
+        if (edits.contains_key(low) || edits.contains_key(high)) && number(low).zip(number(high)).is_some_and(|(l,h)| l>=h) {
+            return Err(field_error(single, if edits.contains_key(low) { low } else { high }, reason));
+        }
+    }
+    for (step, bound, default, reason) in [("PSI_STEP", "PSI_GAIN", 10, "PSI_ORDER"), ("TH_STEP", "TH_MAX", 25, "TH_ORDER")] {
+        let max = number(bound).unwrap_or(default);
+        if (edits.contains_key(step) || edits.contains_key(bound)) && max != 0 && number(step).unwrap_or(5)>max {
+            return Err(field_error(single, if edits.contains_key(step) { step } else { bound }, reason));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn plan(text: &str, cmd: &str, args: &[&str]) -> Result<(usize, String), Error> {
+    let single = cmd == "conf_set";
+    let import = cmd == "conf_import_many";
+    if args.is_empty() || args.len() > 512 || (single && args.len() != 2) {
+        return Err(error("BAD_ARGS"));
+    }
+    let names = schema::keys(true);
+    let public: BTreeSet<_> = names.iter().map(String::as_str).collect();
+    let mut edits = BTreeMap::new();
+    let mut order = Vec::new();
+    let mut count = 0;
+    for item in &args[..if single { 1 } else { args.len() }] {
+        let (key, value) = if single { (args[0], args[1]) } else {
+            item.split_once('=').ok_or_else(|| error("BAD_KV"))?
+        };
+        if key.is_empty() { return Err(error("BAD_KV")); }
+        if import && retired(key, value) { continue; }
+        if !public.contains(key) { return Err(error("BAD_KEY")); }
+        if edits.contains_key(key) && (schema::opt_in(key) || key.starts_with("THREAD_") ||
+            matches!(key, "CPUMAX_RANDOM_EVIDENCE" | "STRATEGY" | "FAS_ENABLED")) {
+            return Err(error("BAD_KV"));
+        }
+        schema::validate(key, value).map_err(|why| field_error(single, key, why))?;
+        if edits.insert(key, value).is_none() { order.push(key); }
+        count += 1;
+    }
+    if count == 0 { return Ok((0, String::new())); }
+    pairs(text, &edits, single)?;
+    let manual = order.iter().any(|k| schema::cap(k));
+    if manual && !edits.contains_key("PERF_STRENGTH") && text.split('\n').any(|l| {
+        l.split_once('=').is_some_and(|(k,v)| k.trim_ascii()=="PERF_STRENGTH" && !matches!(plain(v), "" | "0"))
+    }) {
+        edits.insert("PERF_STRENGTH", "0");
+        order.push("PERF_STRENGTH");
+    }
+
+    // Remove every older spelling of a touched field, including indented
+    // duplicates. Leave unrelated directives, comments and blank lines intact.
+    let mut body = String::with_capacity(text.len());
+    for line in text.split_terminator('\n') {
+        if let Some((raw, _)) = line.split_once('=') {
+            let key = raw.trim_ascii();
+            if edits.contains_key(key)
+                || key.strip_prefix("R4_OPT_").is_some_and(|k| schema::opt_in(k) && edits.contains_key(k))
+                || key.strip_prefix("AI_CAP_").is_some_and(|k| schema::cap(k) && edits.contains_key(k)) {
+                continue;
+            }
+        }
+        body.push_str(line);
+        body.push('\n');
+    }
+    for key in order {
+        let _ = writeln!(body, "{key}={}", edits[key]);
+        if schema::opt_in(key) { let _ = writeln!(body, "R4_OPT_{key}={}", u8::from(!import)); }
+    }
+    let fields = crate::config::Fields::parse(&body);
+    if ["BIG_MIN", "BIG_OFFLINE"].iter().all(|k| fields.get(k)==Some("1") && fields.get(&format!("R4_OPT_{k}"))==Some("1")) {
+        return Err(error("BAD_KV"));
+    }
+    Ok((count, body))
+}
