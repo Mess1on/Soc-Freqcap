@@ -106,14 +106,10 @@ set_perm "$MODPATH/tools/collect_crash.sh"  0 0 0755
 set_perm "$MODPATH/socfreq.conf" 0 0 0644
 set_perm "$MODPATH/games.txt"    0 0 0644
 
-# 后端 api.sh 放在模块根目录；不再提供 WebUI 页面。
-# 否则不同管理器的 WebUI 直接 ./api.sh 调用会 permission denied。
+# 后端 api.sh 放在模块根目录，供原生 App 和管理器菜单调用。
 set_perm "$MODPATH/api.sh" 0 0 0755
-# WebUI 已取消：模块里不再保留 webroot，管理器不会出现「打开」入口
+# 升级时清理旧 WebUI，避免管理器显示失效的页面入口。
 rm -rf "$MODPATH/webroot" 2>/dev/null
-# WebUI 已取消：控制台只用 App。旧版本留下的页面文件一并清掉。
-rm -f "$MODPATH/webroot/index.html" 2>/dev/null
-rm -f "$MODPATH/webroot/reward-wechat.webp" "$MODPATH/webroot/reward-alipay.webp" 2>/dev/null
 
 # 名单统一成 LF：CRLF 行尾的 \r 会让 api.sh 的 grep -x 整行比对全部失配且不报错。
 if [ -f "$MODPATH/games.txt" ]; then

@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# Soc智能限频，WebUI 后端
+# Soc智能限频模块控制 API
 
 set -u
 
@@ -10,8 +10,8 @@ case "$_self" in
   *)   _d=. ;;
 esac
 case "$_d" in
-  */webroot) _d=${_d%/webroot} ;;
-  webroot)   _d=. ;;
+  */webroot) _d=${_d%/webroot} ;; # 兼容旧版管理器调用路径
+  webroot)   _d=. ;;              # 兼容旧版管理器调用路径
   .)         _d=$(pwd) ;;
 esac
 ROOT=$_d

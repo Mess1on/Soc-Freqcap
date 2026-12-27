@@ -26,8 +26,7 @@ if ! command -v ui_print >/dev/null 2>&1; then
 fi
 say() { ui_print "  $1"; }
 
-# 所有操作都转给 api.sh：区间校验、白名单、原子写、回执格式只有一份实现。
-# 命令行里自己写配置的话，同一个值会在 WebUI 被拒、在这里被接受。
+# 所有操作都转给根目录 api.sh：区间校验、白名单、原子写、回执格式只有一份实现。
 api() { sh "$API" "$@" 2>/dev/null; }
 # 读一个配置项的当前值；读不到或不是纯数字就按默认值起算
 confv() { api conf_get | sed -n "s/^$1=//p" | head -n 1 | tr -d ' \r\t'; }
@@ -35,7 +34,7 @@ confv() { api conf_get | sed -n "s/^$1=//p" | head -n 1 | tr -d ' \r\t'; }
 # ── 往守护日志里记几步 ─────────────────────────────────────────
 # 屏幕上分不出"我们自己超时""读不到按键""管理器不再读输出"这三种退出，
 # 而它们的处理完全不同，所以每一步在日志里留一行。
-# 写进守护那份日志（而不是新开文件）：WebUI 的日志卡片和菜单第 3 项已经在读它。
+# 与守护共用日志，方便从 App 和菜单第 3 项排查。
 _T0=$(date +%s 2>/dev/null || echo 0)
 atrace() {
   [ -n "$_T0" ] || return 0
@@ -265,7 +264,7 @@ if ! can_use_keys; then
   say "12 $DAEMON stop"
   say "15 sh $API safemode_off   （退出安全模式）"
   ui_print ""
-  say "参数与 WebUI 一致，改完由守护巡检生效"
+  say "与 App 共用同一份配置，改完由守护巡检生效"
   exit 0
 fi
 

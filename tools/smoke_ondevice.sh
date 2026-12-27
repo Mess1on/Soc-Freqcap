@@ -36,7 +36,7 @@ D=${1:-/data/adb/modules/soc_freqcap}
 # 守护侧 SF_DATADIR 是编译期的，不读环境变量。
 # 冒烟要验的是"守护真正在用哪份配置"，跟着钩子走会验到一个守护根本不读的路径。
 DATA=/data/adb/soc_freqcap
-API="$D/webroot/api.sh"
+API="$D/api.sh"
 BAD=0
 
 # 名单路径要在每次读之前重新解析，不能开头算一次就存下来。
@@ -58,11 +58,15 @@ if [ ! -d "$D" ]; then
   echo "     用法：$0 [/data/adb/modules/soc_freqcap]"
   exit 1
 fi
+if [ ! -f "$API" ] || [ ! -r "$API" ]; then
+  echo "FAIL 找不到可读取的模块控制接口：$API"
+  exit 1
+fi
 
 say() { echo "  $1"; }
 bad() { echo "  FAIL $1"; BAD=$((BAD+1)); }
 
-echo "== 1. WebUI 能否列游戏 =="
+echo "== 1. 模块 API 能否列游戏 =="
 # 列不出任何一行是最典型的症状：名单几百条，页面显示"本机已装 0 个"。
 # 这类静默失败不会让命令失败，所以必须单独数行数。
 N=$(sh "$API" games_list 2>/dev/null | grep -c .)
@@ -154,7 +158,7 @@ N=$(printf '%s\n' "$EX" | sed -n 's/^ncores=//p')
 echo "== 5. 新键接上了 + 守护读的是搬家后的配置 =="
 # screen_uncap / boot_full 是这一版新增的两项。export 里少一行通常不是
 # printf 忘了写，而是 load_cfg 的解析没跟上（键名拼错、clampi 区间写反），
-# 表现是 WebUI 存了值但守护永远用默认——页面上一切正常，只有行为不对。
+# 表现是 App 存了值但守护永远用默认——页面上一切正常，只有行为不对。
 printf '%s\n' "$EX" | grep -q '^screen_uncap=' \
   || bad "export 里没有 screen_uncap（熄屏解除没接上）"
 printf '%s\n' "$EX" | grep -q '^boot_full=' \

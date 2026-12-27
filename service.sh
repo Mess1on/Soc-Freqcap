@@ -95,7 +95,7 @@ if [ "${1:-}" != --monitor ] && { [ -f "$DATA/run/freeze.saved" ] || [ -d /dev/f
   ( . "$DS_SH" >/dev/null 2>&1; ds_freeze_restore_if_any; ds_ops_restore_if_any ) >/dev/null 2>&1
 fi
 
-# 启动看门狗自己的日志：WebUI「完整日志」的“启动”来源读这里。
+# 启动看门狗日志：原生 App 的日志页通过根目录 API 读取。
 # 超过 256KB 砍半，和守护日志同一个规矩。
 SVC_LOG="$DATA/service.log"
 mkdir -p "$DATA" 2>/dev/null
@@ -320,8 +320,8 @@ ds_start() {
   mkdir -p "$DATA/run" 2>/dev/null
   BOOT=$(sed -n 's/^BOOT_FULL_S=//p' "$DATA/socfreq.conf" 2>/dev/null \
          | head -n 1 | tr -d ' \r\t')
-  # 键缺失时按守护的默认值 60 处理：conf / 守护 dflt / WebUI 滑杆 / 这里四处默认值需一致。
-  # 值为 0 时不写文件，表示用户在页面上明确关掉；最终判定在守护（再查 cfg.boot_full_s > 0）。
+  # 键缺失时按守护的默认值 60 处理：conf / 守护 dflt / App 滑杆 / 这里四处默认值需一致。
+  # 值为 0 时不写文件，表示用户在 App 中明确关掉；最终判定在守护（再查 cfg.boot_full_s > 0）。
   case "$BOOT" in ''|*[!0-9]*) BOOT=60 ;; esac
   [ "$BOOT" -gt 600 ] && BOOT=600
   if [ "$BOOT" -eq 0 ] || ! allowed; then

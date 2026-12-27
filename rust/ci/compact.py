@@ -91,25 +91,16 @@ unset _SF_TMP _SF_DB _sf_file
 
 
 def api(s):
-    # No shared selected_preset.conf: concurrent API calls must not truncate or
-    # replace one another's selection. The installer still writes DATA/adapt.conf.
-    s=span(s,'_preset_match() {','# 某档（sav/bal）',r'''_preset_match() {
-  local db="$ROOT/scripts/defaults.ini"
-  [ -r "$db" ] || return 1
-  [ -r "$ROOT/scripts/soc_preset.sh" ] || return 2
-  . "$ROOT/scripts/soc_preset.sh"
-  PRESET_SOC=$(soc_detect)
-  PRESET_FILE=$(soc_preset_key "$db" "$PRESET_SOC" "${SF_TEST_CORES:-$(_cpu_count)}") || return 1
-  PRESET_BODY=$(sf_section "$db" "adapt/$PRESET_FILE") || return 1
-  [ -n "$PRESET_BODY" ]
+    # api.sh already reads the compact catalog into a per-call PRESET_BODY.
+    # Keep its title/value readers, but never fall back to loose adapt files.
+    s=span(s,'  [ -d "$ROOT/adapt" ] || return 1','_preset_val() {',r'''  return 1
 }
 
-_preset_val() {
-  printf '%s\n' "$PRESET_BODY" | sed -n "s/^$1=//p" | head -n 1 | tr -d ' \r\t'
+_preset_source() {
+  printf '%s\n' "$PRESET_BODY"
 }
 
 ''')
-    s=once(s,'''_title=$(sed -n 's/^# *//p' "$PRESET_FILE" | head -n 1)''',r'''_title=$(printf '%s\n' "$PRESET_BODY" | sed -n 's/^# *//p' | head -n 1)''')
     s=once(s,'CAT_DEFAULT="$ROOT/app_categories.conf"','CAT_DEFAULT="$DATA/defaults/app_categories.conf"')
     s=span(s,'# 首次（或迁移漏了）','# run/ 由守护写',r'''# Recover missing installation seeds without changing user overrides or doing
 # any work in a normal status poll. Kin, AI and FAS remain non-migrating paths.
