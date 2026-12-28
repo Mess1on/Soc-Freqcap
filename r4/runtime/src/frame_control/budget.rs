@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-//! Frame-time guard. Only new presentation intervals enter the two windows.
-use super::{Config, MS};
+//! Cadence, frame-time feedback and CPU headroom use separate units.
+use super::{Config, Policy, MS};
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Correction { Off, Delay, Thermal }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Budget {
     fps: i64,
-    pub avg: f64,
-    low: i64,
+    trim: i64,
+    margin_khz: i64,
     slow_beat: i64,
-    correct: bool,
+    correction: Correction,
 }
 
 impl Budget {
@@ -18,77 +21,105 @@ impl Budget {
             let n = raw.parse::<i64>().ok()?;
             (n.to_string() == raw).then_some(n)
         } else { Some(default) };
-        let margin = get("FAS_MARGIN_60_X10", 10)?;
         let trim = get("FAS_TARGET_PM", 0)?;
-        let mut low = get("FAS_LOW_FPS", 0)?;
-        let correct = get("FAS_CORRECT", 1)?;
+        let offset = get("FAS_MARGIN_MHZ", 0)?;
+        let correction = match get("FAS_CORRECT", 1)? {
+            0 => Correction::Off,
+            1 => Correction::Delay,
+            2 => Correction::Thermal,
+            _ => return None,
+        };
         if !(24..=240).contains(&fps) || !(3*MS..=100*MS).contains(&period)
-            || period*fps > 1020*MS || !(0..=30).contains(&margin) || !(-50..=10).contains(&trim)
-            || !matches!(low, 0 | 5..=240) || !matches!(correct, 0 | 1) { return None; }
-        let avg = (fps * (3000 + 3*trim - 5*margin).clamp(2850, 3000)) as f64 / 3000.0;
+            || period*fps > 1020*MS || !(-50..=100).contains(&offset) || !(-50..=10).contains(&trim) {
+            return None;
+        }
         let ideal = 1000*MS / fps;
         let beats = ((ideal + period - 1 - period/50)/period).max(1);
-        let slow_beat = (beats*period).max(ideal);
-        if low == 0 {
-            low = (4*fps+4)/5;
-            if slow_beat > ideal + period/20 {low = low.min(990*MS/slow_beat);}
-        }
-        (low > 0 && low as f64 <= avg).then_some(Self {fps,avg,low,slow_beat,correct:correct==1})
+        Some(Self {fps,trim,margin_khz:offset*1000,slow_beat:(beats*period).max(ideal),correction})
+    }
+
+    // Estimate the reserve from this domain's normal OPP spacing. It is a
+    // capacity budget, not an OPP to write or a per-chip calibration constant.
+    pub fn reserve(self, p: &Policy) -> i64 {
+        let mut gaps = p.frequencies.windows(2)
+            .filter(|w| !p.boost.contains(&w[0]) && !p.boost.contains(&w[1]))
+            .map(|w| w[1]-w[0]).filter(|&v| v>0).collect::<Vec<_>>();
+        gaps.sort_unstable();
+        let step = gaps.get(gaps.len()/2).copied().unwrap_or(300_000);
+        let base = ((240_000 + step - 1) / step * step).clamp(240_000,300_000);
+        base + self.margin_khz
     }
 }
 
 #[derive(Default)]
+pub(super) struct Thermal {
+    last: Option<i64>,
+    tenths: i64,
+}
+impl Thermal {
+    pub fn target(&mut self, b: Budget, at: i64, warm: bool) -> f64 {
+        let nominal = (b.fps * (1000+b.trim)) as f64 / 1000.0;
+        if b.correction != Correction::Thermal { return nominal; }
+        let last = self.last.get_or_insert(at);
+        if at-*last >= 1000 {
+            *last += 1000;
+            self.tenths = (self.tenths + if warm {-1} else {1}).clamp(-30,0);
+        }
+        nominal + self.tenths as f64 / 10.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Feedback { Wait, Reduce, Relax }
+
+#[derive(Default)]
 pub(super) struct Window {
-    // Only the slowest ceil(2048 / 100) intervals can contribute to 1% Low.
-    tail: [i64;21],
-    frames: usize,
     span: i64,
-    short: i64,
     n: i64,
-    late: i64,
+    mean: f64,
+    m2: f64,
+    filtered: Option<f64>,
     debt: i64,
     pub settle_until: i64,
 }
 
 impl Window {
-    pub fn push(&mut self, dt:&[i64], at:i64, b:Budget, held:bool) -> Result<bool,&'static str> {
+    fn delay(&mut self, raw: f64, mode: Correction) -> f64 {
+        if mode != Correction::Delay { return raw; }
+        // Welford variance of instantaneous FPS, normalized to be independent
+        // of the detected frame rate. No smoothing of the raw stall veto.
+        let variance = self.m2.max(0.0) / self.n as f64;
+        let weight = 1.0 / (1.0 + variance.sqrt() / self.mean.max(1.0));
+        let value = raw*weight + self.filtered.unwrap_or(raw)*(1.0-weight);
+        self.filtered = Some(value);
+        value
+    }
+
+    pub fn push(&mut self, dt:&[i64], at:i64, b:Budget, target:f64, held:bool) -> Result<Feedback,&'static str> {
         if dt.is_empty() || dt.len()>128 {return Err("stale");}
-        let settling = self.settle_until!=0;
-        if settling && at>=self.settle_until { self.settle_until=0; }
         for &d in dt {
             if !(MS..=250*MS).contains(&d) {return Err("sequence");}
-            self.short+=d;
-            self.n+=1;
-            self.late+=i64::from(d*b.low>1010*MS);
-            // Fractional cadence incurs no debt on its normal longer beat.
-            self.debt = (self.debt + d - b.slow_beat - b.slow_beat/12).max(0);
-            if held && (d > b.slow_beat*3 || self.debt > b.slow_beat*2) {return Err("burst");}
-            if self.short>=300*MS && self.n>=8 {
-                let throughput=self.n as f64*1e9/self.short as f64;
-                if throughput > b.fps as f64*1.10 {return Err("cadence");}
-                if held && (throughput < b.avg*0.80 || (b.correct &&
-                    (throughput < b.avg/1.04 || self.late*10 > self.n))) {return Err("frame_debt");}
-                (self.short,self.n,self.late)=(0,0,0);
-            }
-            if settling {continue;}
             self.span+=d;
-            self.frames+=1;
-            if self.frames>2048 || self.span>30_000*MS {return Err("sequence");}
-            if d>self.tail[20] {
-                let pos=self.tail.partition_point(|&x| x>=d);
-                self.tail.copy_within(pos..20,pos+1);
-                self.tail[pos]=d;
-            }
+            self.n+=1;
+            let fps=1e9/d as f64;
+            let delta=fps-self.mean;
+            self.mean+=delta/self.n as f64;
+            self.m2+=delta*(fps-self.mean);
+            self.debt=(self.debt+d-b.slow_beat-b.slow_beat/12).max(0);
+            if d>b.slow_beat*3 || self.debt>b.slow_beat*2 {return Err("burst");}
         }
-        if self.frames<300 || self.span<6000*MS {return Ok(false);}
-        let k=self.frames.div_ceil(100);
-        let tail=self.tail[..k].iter().sum::<i64>();
-        if (self.frames as f64)*1e9 < self.span as f64*b.avg {return Err("average");}
-        if tail*b.low > k as i64*1000*MS {return Err("low");}
-        self.frames=0;
-        self.span=0;
-        self.tail.fill(0);
-        Ok(true)
+        if self.span<500*MS || self.n<8 {return Ok(Feedback::Wait);}
+        let raw=self.span as f64/self.n as f64;
+        let delay=self.delay(raw,b.correction);
+        (self.span,self.n,self.mean,self.m2)=(0,0,0.0,0.0);
+        if raw*(b.fps as f64) < 1e9/1.10 {return Err("cadence");}
+        if raw*target>1e9/0.80 {return Err("frame_debt");}
+        // Balanced tolerance is internal; MHz never enters the frame budget.
+        let error=delay*(target-b.fps as f64/60.0)-1e9;
+        if error>0.0 {return if held {Ok(Feedback::Relax)} else {Err("average")};}
+        if at<self.settle_until {return Ok(Feedback::Wait);}
+        self.settle_until=0;
+        Ok(Feedback::Reduce)
     }
 }
 
@@ -96,35 +127,56 @@ impl Window {
 mod tests {
     use super::*;
     use crate::config::Fields;
-    fn budget(hz:i64, period:i64, text:&str) -> Budget {
-        Budget::read(&Config::parse(Fields::parse(text)),hz,period).unwrap()
+    fn budget(text:&str) -> Budget {
+        Budget::read(&Config::parse(Fields::parse(text)),100,10*MS).unwrap()
     }
     #[test]
-    fn fractional_and_trim() {
-        let b=budget(90,8_333_333,"");
-        assert_eq!(b.low,59);
-        assert_eq!(budget(120,8_333_333,"FAS_TARGET_PM=5\n").avg,118.6);
-        assert!(Budget::read(&Config::parse(Fields::parse("FAS_LOW_FPS=60\n")),60,16_666_667).is_none());
-        let mut w=Window::default();
-        let beats=[8_333_333,8_333_333,16_666_666].repeat(12);
-        for k in 1..=16 {assert_eq!(w.push(&beats,k*400,b,true),Ok(k==16));}
+    fn offset_is_khz_not_fps_and_old_units_are_ignored() {
+        let p=Policy{id:0,members:1,tier:0,hw_min:500_000,hw_max:1_000_000,opps:String::new(),
+            frequencies:vec![500_000,625_000,750_000,875_000,1_000_000],boost:vec![]};
+        let b=budget("FAS_MARGIN_60_X10=30\nFAS_LOW_FPS=240\n");
+        assert_eq!(b,budget(""));
+        assert_eq!(b.reserve(&p),250_000);
+        for offset in [-50,0,100] {
+            let c=budget(&format!("FAS_MARGIN_MHZ={offset}\n"));
+            assert_eq!(c.reserve(&p),250_000+offset*1000);
+            assert_eq!(Thermal::default().target(c,0,true),100.0);
+        }
+        assert_eq!(Thermal::default().target(budget("FAS_TARGET_PM=10"),0,false),101.0);
+        assert_eq!(Thermal::default().target(budget("FAS_TARGET_PM=-50"),0,false),95.0);
     }
     #[test]
-    fn stale_spikes_and_disabled_correction() {
-        let b=budget(100,10*MS,"");
+    fn temperature_is_time_based_reversible_and_bounded() {
+        let b=budget("FAS_CORRECT=2");
+        let mut t=Thermal::default();
+        assert_eq!(t.target(b,100,true),100.0);
+        assert_eq!(t.target(b,1099,true),100.0);
+        assert_eq!(t.target(b,1100,true),99.9);
+        for n in 2..=40 {t.target(b,n*1000+100,true);}
+        assert_eq!(t.target(b,40_101,true),97.0);
+        assert_eq!(t.target(b,41_100,false),97.1);
+        assert_eq!(t.target(budget("FAS_CORRECT=0"),42_100,true),100.0);
+    }
+    #[test]
+    fn jitter_smooths_delay_but_never_masks_a_stall() {
         let mut w=Window::default();
-        assert_eq!(w.push(&[],500,b,false),Err("stale"));
-        for k in 1..=15 {assert_eq!(w.push(&[10*MS;40],k*400,b,false),Ok(k==15));}
-        w.settle_until=7200;
-        assert_eq!(w.push(&[10*MS;40],7200,b,true),Ok(false));
-        assert_eq!(w.frames,0);
-        assert!(w.push(&[11*MS;40],7600,b,true).is_err());
-        let b=budget(100,10*MS,"FAS_CORRECT=0\n");
-        assert!(Window::default().push(&[20*MS;25],500,b,true).is_err());
-        let mut w=Window::default();
-        let mut dt=[10*MS;40]; dt[0]=28*MS;
-        w.push(&dt,400,b,false).unwrap();
-        for k in 2..15 {assert_eq!(w.push(&[10*MS;40],k*400,b,false),Ok(false));}
-        assert_eq!(w.push(&[10*MS;40],6000,b,false),Err("low"));
+        let b=budget("");
+        assert_eq!(w.push(&[10*MS;50],500,b,100.0,true),Ok(Feedback::Reduce));
+        let jitter=[5*MS,16*MS].repeat(25);
+        assert_eq!(w.push(&jitter,1025,b,100.0,true),Ok(Feedback::Relax));
+        assert!(w.filtered.is_some_and(|ns|ns>1e7 && ns<1.05e7));
+        for m in 0..=2 {
+            let b=budget(&format!("FAS_CORRECT={m}"));
+            assert_eq!(Window::default().push(&[40*MS],600,b,100.0,true),Err("burst"));
+        }
+        let mut off=Window::default();
+        assert_eq!(off.push(&[11*MS;50],600,budget("FAS_CORRECT=0"),100.0,true),Ok(Feedback::Relax));
+        assert_eq!(off.filtered,None);
+    }
+    #[test]
+    fn fractional_beats_do_not_accumulate_false_debt() {
+        let b=Budget::read(&Config::parse(Fields::parse("")),90,8_333_333).unwrap();
+        let dt=[8_333_333,8_333_333,16_666_666].repeat(16);
+        assert_eq!(Window::default().push(&dt,540,b,90.0,true),Ok(Feedback::Reduce));
     }
 }

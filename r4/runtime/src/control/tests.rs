@@ -9,14 +9,14 @@ fn call(args: &[&str], text: &str) -> String {
 #[test]
 fn ordered_wire_keys_and_export_exceptions() {
     let keys = call(&["conf_keys"], "");
-    assert_eq!(keys.lines().collect::<BTreeSet<_>>().len(), 249);
-    assert_eq!(keys.lines().count(), 249);
+    assert_eq!(keys.lines().collect::<BTreeSet<_>>().len(), 248);
+    assert_eq!(keys.lines().count(), 248);
     assert!(keys.starts_with("STRATEGY\nAPP_SWITCH_TIER\nINTERVAL\n"));
     assert!(keys.ends_with("SCENE_GAME_GPU\nSCENE_GAME_CORE\n"));
     assert!(!keys.contains("CPU_GOVERNOR"));
     let raw = "#GPU_PCT=23\nGPU_PCT=\"45\"  # note\nCPU_GOVERNOR=''\nSCREEN_STATE_PATH=\n";
     let ui = call(&["conf_get"], raw);
-    assert_eq!(ui.lines().count(), 250);
+    assert_eq!(ui.lines().count(), 249);
     assert_eq!(ui, call(&["conf_sync"], raw));
     for entry in ["GPU_PCT=45", "CPU_GOVERNOR=", "CHG_UNCAP=1", "CPUMAX_RANDOM_EVIDENCE=0", "FAS_OBSERVE=1"] {
         assert!(ui.lines().any(|s| s == entry), "{entry}");
@@ -61,7 +61,7 @@ fn validate_before_emitting_and_keep_unrelated_caps() {
     let out = call(&["conf_set", "GPU_PCT", "36"], raw);
     assert_eq!(out, "OK 1\n# GPU_PCT=42\nAI_CAP_CPU_PCT_BIG=75:46\nGPU_PCT=36\nPERF_STRENGTH=0\n");
     for (item, code) in [("TH_HIGH=9",7), ("R4_OPT_LIMITER=1",1), ("AI_CAP_GPU_PCT=90:60",1), ("SCENE_AUDIO_CORE=4",1),
-        ("FAS_LOW_FPS=4",7), ("THREAD_IO=01",7), ("SCREEN_STATE_PATH=/sys/a\nLIMITER=1",7)] {
+        ("FAS_MARGIN_MHZ=-51",7), ("FAS_CORRECT=3",7), ("THREAD_IO=01",7), ("SCREEN_STATE_PATH=/sys/a\nLIMITER=1",7)] {
         assert_eq!(execute(&["conf_set_many","GPU_PCT=40",item], raw.as_bytes()).unwrap_err().0,code,"{item}");
     }
     assert!(execute(&["conf_get"], vec![b'#';LIMIT+1].as_slice()).is_err());
@@ -113,4 +113,21 @@ fn one_tap_control_preserves_observe_and_import_never_grants_it() {
     let imported=call(&["conf_import_many","FAS_ENABLED=1"],&body);
     assert!(imported.contains("\nFAS_OBSERVE=1\nR4_OPT_FAS_OBSERVE=0\n"));
     assert!(!enable("STRATEGY=cap\nFAS_ENABLED=0\nFAS_OBSERVE=0\nFAS_OBSERVE=1\n").contains("R4_OPT_FAS_OBSERVE=1"));
+}
+
+#[test]
+fn frequency_headroom_is_not_a_frame_rate() {
+    let old="STRATEGY=cap\nFAS_MARGIN_60_X10=30\nFAS_LOW_FPS=72\nFAS_CORRECT=1\n";
+    let ui=call(&["conf_sync"],old);
+    assert!(ui.contains("FAS_MARGIN_MHZ=0\n"));
+    for key in ["FAS_MARGIN_60_X10","FAS_LOW_FPS"] {
+        assert!(!ui.contains(key) && !call(&["conf_export"],old).contains(key));
+        assert!(execute(&["conf_set",key,"10"],old.as_bytes()).is_err());
+    }
+    assert_eq!(call(&["conf_import_many","FAS_MARGIN_60_X10=10","FAS_LOW_FPS=90"],old),"OK 0\n");
+    for (k,lo,hi) in [("FAS_MARGIN_MHZ",-50,100),("FAS_CORRECT",0,2),("FAS_TARGET_PM",-50,10)] {
+        for n in lo-1..=hi+1 { assert_eq!(schema::validate(k,&n.to_string()).is_ok(),(lo..=hi).contains(&n)); }
+        let item=format!("{k}=0");
+        assert!(execute(&["conf_set_many",&item,&item],old.as_bytes()).is_err());
+    }
 }

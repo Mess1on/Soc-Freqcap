@@ -31,8 +31,8 @@ KT_DN3 FSM_BATTERY_BIAS FSM_LEARN_PROGRESS CPUMAX_RANDOM_EVIDENCE";
 
 // min, max, default. Never parse a malformed signed value as a valid prefix.
 const TUNING: &[(&str, i32, i32, &str)] = &[
-    ("FAS_MARGIN_60_X10", 0, 30, "10"), ("FAS_TARGET_PM", -50, 10, "0"),
-    ("FAS_CORRECT", 0, 1, "1"), ("FAS_LOW_FPS", 0, 240, "0"), ("FAS_OBSERVE", 0, 1, "0"),
+    ("FAS_TARGET_PM", -50, 10, "0"), ("FAS_CORRECT", 0, 2, "1"),
+    ("FAS_MARGIN_MHZ", -50, 100, "0"), ("FAS_OBSERVE", 0, 1, "0"),
     ("THREAD_SCAN_SEC", 2, 30, "8"), ("THREAD_DELAY_SEC", 0, 10, "0"),
     ("THREAD_MAINT", 0, 2, "0"), ("THREAD_IO", 0, 2, "0"),
     ("THREAD_RENDER", 0, 2, "0"), ("THREAD_WORK", 0, 2, "0"),
@@ -58,7 +58,7 @@ pub(super) fn opt_in(k: &str) -> bool {
 pub(super) fn tuning(k: &str, value: &str) -> Option<(&'static str, bool)> {
     let &(_, min, max, default) = TUNING.iter().find(|t| t.0 == k)?;
     let valid = value.len() <= 3 && value.parse::<i32>().is_ok_and(|n| {
-        (min..=max).contains(&n) && value == n.to_string() && (k != "FAS_LOW_FPS" || n == 0 || n >= 5)
+        (min..=max).contains(&n) && value == n.to_string()
     });
     Some((default, valid))
 }

@@ -1318,9 +1318,10 @@ fn standby_requires_fresh_doze_and_releases_before_foreground_lookup() -> io::Re
 
 #[test]
 fn game_feedback_uses_real_steps_and_releases_on_debt_or_external_cap() -> io::Result<()> {
-    for exit in ["burst", "queue", "external", "excluded", "observe", "screen", "thermal", "focus", "charge", "vendor", "reuse", "unreadable", "reset", "pending"] {
+    for exit in ["burst", "queue", "external", "excluded", "observe", "screen", "thermal", "focus", "charge", "vendor", "reuse", "unreadable", "reset", "pending", "relax"] {
         let m=Mirror::new()?;
         let cfg=CONF.replace("FAS_ENABLED=0", &format!("FAS_ENABLED=1\nFAS_OBSERVE={}\nR4_OPT_FAS_OBSERVE=1",u8::from(exit=="observe")));
+        let cfg=if exit=="relax" {format!("{cfg}FAS_CORRECT=0\n")} else {cfg};
         fs::write(m.0.config(),cfg)?;
         m.put("dev/soc_freqcap/soc","sm8750")?;
         m.put("dev/cpuset/top-app/cgroup.procs","765\n")?;
@@ -1350,6 +1351,7 @@ fn game_feedback_uses_real_steps_and_releases_on_debt_or_external_cap() -> io::R
             let mut text=String::from("10000000\n");
             for n in (0..=60).rev() {
                 if exit=="burst" && k==48 && (1..=4).contains(&n) {continue;}
+                if exit=="relax" && k==46 && matches!(n, 7|17|27) {continue;}
                 text.push_str(&format!("1 {} 3\n",(input.now-10*n)*1_000_000));
             }
             m.put("dev/soc_freqcap/surface_latency",&text)?;
@@ -1357,6 +1359,7 @@ fn game_feedback_uses_real_steps_and_releases_on_debt_or_external_cap() -> io::R
             let wait=if k==48 && exit=="queue" {180_000_000} else {0};
             m.put("proc/765/task/765/schedstat",&format!("{} {wait} 7\n",k*100_000_000))?;
             if k==48 {match exit {
+                "relax"=>input.confirmed=false,
                 "screen"=>input.screen=Some(false),
                 "pending"=>fs::rename(&node,node.with_extension("hidden"))?,
                 "focus"=>input.confirmed=false,
@@ -1380,7 +1383,11 @@ fn game_feedback_uses_real_steps_and_releases_on_debt_or_external_cap() -> io::R
                 let target=value("fas_target=").to_owned();
                 if seen.last()!=Some(&target) {seen.push(target);}
             }
-            if k==47 && exit!="observe" {assert_eq!(seen,["4396800","3993600"],"{exit} {} {}",value("fas_state="),value("fas_reason="));}
+            if k==47 && exit!="observe" {
+                let mut expected=vec!["4396800","3993600"];
+                if exit=="relax" {expected.push("4396800");}
+                assert_eq!(seen,expected,"{exit} {} {}",value("fas_state="),value("fas_reason="));
+            }
             if k==48 {
                 assert_eq!(value("fas_effective="),"0","{exit}");
                 assert_eq!(value("fas_exclusive="),value("fas_pending="),"{exit}");

@@ -4,10 +4,10 @@ from pathlib import Path
 import hashlib, io, stat, struct
 
 TOP='''module.prop service.sh post-fs-data.sh action.sh api.sh uninstall.sh customize.sh socfreq.conf app_modes.conf app_categories.conf games.txt vendors.txt LICENSE NOTICE.md META-INF/com/google/android/update-binary META-INF/com/google/android/updater-script tools/collect_crash.sh tools/safemode.sh tools/fix_metamodule.sh'''.split()
-NAME='V2.6 R4 Preview 6'
+NAME='R1 Next Preview1'
 CODE='2601225'
-VERSION='socfreqd '+NAME[1:]
-PROP_SHA256='a6ddb586bdb5162a007c93c27fb706949f76659c65208206303274502a42af96'
+VERSION='socfreqd '+NAME
+PROP_SHA256='b0c7146cd030e6903831d694b9400b898f58215821776ee068d02fa4d18d3207'
 VERSION_GUARD=f'''[ "$("$MODPATH/socfreqd" version 2>/dev/null)" = '{VERSION}' ] || abort '''
 APP='soc_freqcap.apk'
 BIN=['socfreqd']
@@ -41,7 +41,7 @@ def check(items):
     assert all(b for b in items.values())
     assert all(b'\r' not in b for p,b in items.items() if p.endswith(('.sh','.prop','update-binary')))
     check_prop(items['module.prop'])
-    assert all(k in items['socfreqd'] for k in (NAME[1:].encode(), b'standby_enabled=', b'standby_active='))
+    assert all(k in items['socfreqd'] for k in (NAME.encode(), b'standby_enabled=', b'standby_active=', b'FAS_MARGIN_MHZ'))
     assert all(v in items['socfreqd'] for v in (b'cpu_downonly=1',b'cpu_control=',b'min_control=system',b'cpu_min_khz_',b'cpu_max_khz_',b'cpu_cur_khz_',b'cpu_goal_',b'cap_events=',b'cpu_frequency_limits'))
     assert b'cpu_system=1' not in items['socfreqd'] and b'cap_event_count' in items['api.sh']
     assert b'cpu_control' in items['api.sh'] and b'min_control' in items['api.sh']

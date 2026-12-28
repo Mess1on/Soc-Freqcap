@@ -1,6 +1,6 @@
 id=soc_freqcap
 name=Soc智能限频
-version=V2.6 R4 Preview 6
+version=R1 Next Preview1
 versionCode=2601225
 author=梦笙Mess1on & Ktwo
 description=游戏帧感调频：结合呈现帧与线程负载逐档试降 CPU 上限，掉帧或失焦时交还系统。

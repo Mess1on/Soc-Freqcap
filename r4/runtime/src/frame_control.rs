@@ -62,7 +62,7 @@ impl Axis {
 fn score(load:Load, i:usize, current:i64, next:i64, demand:i64)->Option<u64> {
     let share=u64::from(load.share[i]);
     let peak=i64::from(load.peak[i]);
-    if share<150 || load.wait>=60 || peak*current>=next*700 || demand*100>next*95 {return None;}
+    if share<150 || load.wait>=60 || peak*current>=next*700 || demand>=next {return None;}
     let room=1000-demand*1000/next;
     Some(share*(room as u64)*(1000-peak as u64))
 }
@@ -79,6 +79,8 @@ pub(crate) struct Controller {
     references:[Option<i64>;16],
     meter:Meter,
     window:Window,
+    thermal:budget::Thermal,
+    reserves:[i64;16],
     axis:Option<Axis>,
     clean:bool,
     pub reason:&'static str,
@@ -90,7 +92,7 @@ impl Controller {
         let delay=match reason {
             "external"|"readback"|"topology"=>30_000,
             "threads"|"scan_budget"|"no_headroom"|"tuning"=>60_000,
-            "burst"|"frame_debt"|"average"|"low"|"queue"=>12_000,
+            "burst"|"frame_debt"|"average"|"queue"=>12_000,
             _=>6000,
         };
         *self=Self{game:std::mem::take(&mut self.game),retry:now.saturating_add(delay),reason,..Self::default()};
@@ -138,12 +140,17 @@ impl Controller {
                 limits::identify(["ro.soc.model","ro.board.platform","ro.chipname"].map(crate::export::prop))
             } else {text(&p.runtime.join("soc"),64).unwrap_or_default()};
             self.references=limits::targets(&policies,soc.trim());
+            for (reserve,policy) in self.reserves.iter_mut().zip(&policies) {
+                *reserve=budget.reserve(policy);
+            }
             self.policies=policies;
             self.layout=Some(layout.clone());
             self.identity=Some(key);
             self.since=at;
         } else if self.layout.as_ref()!=Some(&layout) || self.policies!=policies {return Err("topology");}
         self.at=frame.at_ms;
+        let warm=input.sample.temperature_milli>=cfg.fields.number("TH_LOW",30,105,68)*1000;
+        let target_fps=self.thermal.target(budget,at,warm);
         let Some(load)=self.meter.sample(p,frame.pid,frame.birth,&layout,at)? else {self.reason="threads";return Ok(None)};
         if load.wait>=100 {return Err("queue");}
         let allowed=|i:usize,pol:&Policy| !input.sample.vendor.is_some_and(|votes| votes.iter().enumerate().any(|(cpu,&max)|
@@ -153,7 +160,7 @@ impl Controller {
                 if !allowed(i,pol){return None;}
                 let (axis,demand)=Axis::inspect(p,e,pol,i,pol.hw_max)?;
                 let next=axis.lower(pol,pol.hw_max,self.references[i])?;
-                Some((score(load,i,pol.hw_max,next,demand)?,axis))
+                Some((score(load,i,pol.hw_max,next,demand+self.reserves[i])?,axis))
             }).max_by_key(|(s,_)|*s).map(|(_,a)|a);
             self.reason="no_headroom";
             if self.axis.is_some(){self.since=at;self.clean=true;self.reason="baseline";}
@@ -169,23 +176,34 @@ impl Controller {
         if live!=*axis {return Err("external");}
         if load.share[i]<100 || load.peak[i]>=850 {return Err("queue");}
         let next=axis.lower(pol,current,self.references[i]);
-        self.clean &= next.and_then(|v|score(load,i,current,v,demand)).is_some() && !(load.weak && held.is_some());
-        let pass=self.window.push(frame.intervals,at,budget,held.is_some())?;
+        let required=demand+self.reserves[i];
+        self.clean &= next.and_then(|v|score(load,i,current,v,required)).is_some() && !(load.weak && held.is_some());
+        let feedback=self.window.push(frame.intervals,at,budget,target_fps,held.is_some())?;
         self.reason=if held.is_none(){"baseline"}else if self.window.settle_until!=0{"settling"}else{"stable"};
-        if pass {
-            let step=self.clean && at-self.since>=2000;
-            self.clean=true;
-            if step {
-                let target=next.ok_or("no_headroom")?;
-                self.reason="step";
-                self.window=Window::default();
-                self.window.settle_until=at.saturating_add(1200);
-                self.since=at;
-                return Ok(Some((pol.id,pol.hw_max,target)));
+        let target=match feedback {
+            budget::Feedback::Wait=>return Ok(held),
+            budget::Feedback::Relax=>{
+                // Returning the last step is a complete handback, not a new
+                // request for the hardware maximum.
+                self.reason="relax";
+                pol.frequencies.iter().copied().find(|v| *v>current && *v<pol.hw_max && !pol.boost.contains(v))
+                    .ok_or("frame_debt")?
             }
-            if held.is_none(){return Err("no_headroom");}
-        }
-        Ok(held)
+            budget::Feedback::Reduce=>{
+                let step=self.clean && at-self.since>=2000;
+                self.clean=true;
+                if !step {
+                    if held.is_none() && at-self.since>8000 {return Err("no_headroom");}
+                    return Ok(held);
+                }
+                self.reason="step";
+                next.ok_or("no_headroom")?
+            }
+        };
+        self.clean=true;
+        self.window.settle_until=at.saturating_add(1200);
+        self.since=at;
+        Ok(Some((pol.id,pol.hw_max,target)))
     }
 }
 

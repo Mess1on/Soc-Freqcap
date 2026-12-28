@@ -17,7 +17,7 @@
 Soc-Freqcap 可分别限制各 CPU 簇和 GPU 的最高频率。当名单内的游戏或标记为「满血」的应用进入前台时，模块撤回自己设置的上限，将调度交还系统。
 
 > [!IMPORTANT]
-> 本页介绍 **R4 Preview 6 / 2601225**。设置方法见 [FAS 帧感调频](docs/reference/fas.md)和[深度睡眠与频率上限](docs/guide/deep-sleep.md)。
+> 本页介绍 **R1 Next Preview1**。设置方法见 [FAS 帧感调频](docs/reference/fas.md)和[深度睡眠与频率上限](docs/guide/deep-sleep.md)。
 
 ## 主要功能
 
@@ -91,12 +91,12 @@ sh gradlew --no-daemon \
 
 </details>
 
-## Rust R4 预览版
+## R1 Next Preview1 构建与验收
 
-[模块描述](module.prop)和[预览打包配置](rust/ci/bundle.py)对应 **R4 Preview 6 / 2601225**。安装后用 `socfreqd version` 核对实际版本。预览构建使用 JDK 21、Android SDK 37、Gradle 9.6.1、AGP 9.3.1、Kotlin 2.4.10 和 Compose Multiplatform 1.11.1；控制端保留 COUI 17 与液态玻璃两种渲染器，共用同一套配置和 Kin 授权逻辑。
+[模块描述](module.prop)和[预览打包配置](rust/ci/bundle.py)对应 **R1 Next Preview1**。安装后用 `socfreqd version` 核对实际版本。预览构建使用 JDK 21、Android SDK 37、Gradle 9.6.1、AGP 9.3.1、Kotlin 2.4.10 和 Compose Multiplatform 1.11.1；控制端保留 COUI 17 与液态玻璃两种渲染器，共用同一套配置和 Kin 授权逻辑。
 
 - R4 守护从白名单 Rust 源码直接构建，不链接项目自有 C。冻结的 C 对照实现和迁移台架保存在 [`legacy/c-reference`](https://github.com/Mess1on/Soc-Freqcap/tree/legacy/c-reference)，用于历史复核，不属于 main 生产构建。
-- FAS 由同一个 Rust 守护采样和执行，不引入独立帧探针。高级选项提供目标帧率微调、余量偏移、实时修正、1% Low 保护和仅观察。
+- FAS 由同一个 Rust 守护采样和执行，不引入独立帧探针。高级选项只有目标帧率微调（‰）、实时修正、余量偏移（MHz）。
 - AI 调节先核对 `kin_context`、`kin_prepare`、`kin_fresh`、`kin_tune_axes`、配置加载戳、双 CPU 簇、GPU 回读和温电保护，再允许预览和写入。
 - [预览 CI](.github/workflows/soc-rust.yml)只验证模块候选包。此前迁移检查仍有 29 项未覆盖，`app lift` 未通过；完整的[发布前验收](docs/development/build.md#发布前验收)需另行核对。
 

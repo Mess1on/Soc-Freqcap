@@ -365,8 +365,8 @@ impl Engine {
         self.patrol_cpu(id, target_khz, false, None)
     }
 
-    /// A frame trial may tighten the original maximum or our own confirmed
-    /// request. Never inherit an external ceiling as the restoration baseline.
+    /// A frame trial may tighten a ceiling or return one owned step. Never
+    /// inherit an external ceiling as the restoration baseline.
     pub fn frame_step(&mut self, expected: &Policy, identity: (u64, u64), previous: i64,
                       target: i64, permit: impl Fn() -> bool) -> io::Result<Option<Outcome>> {
         let id = expected.id;
@@ -378,7 +378,7 @@ impl Engine {
         if node.id != Id(identity.0, identity.1) || node.raw != previous || !node.writable()
             || p.hw_max != expected.hw_max || p.hw_min != expected.hw_min || p.members != expected.members
             || p.frequencies != expected.frequencies || p.boost != expected.boost
-            || p.snap(target) != Some(target) || p.boost.contains(&target) || target >= previous {
+            || p.snap(target) != Some(target) || p.boost.contains(&target) || target == previous || target >= p.hw_max {
             return Ok(None);
         }
         let owned = self.journal.get(&path).is_some_and(|r| r.valid() && r.until == 0
@@ -389,10 +389,22 @@ impl Engine {
         let root = &self.root;
         let validate = || {
             if !permit() || policy(root, id)? != p { return Err(invalid()); }
-            floor(root, &p, node, target, target, false)
+            if target > previous {
+                if p.frequencies.iter().copied().find(|v| *v>previous && !p.boost.contains(v))!=Some(target) {
+                    return Err(invalid());
+                }
+                release_check(root, id, target)
+            } else {
+                floor(root, &p, node, target, target, false)
+            }
         };
         if validate().is_err() { return Ok(None); }
-        let submitted = self.journal.submit(root, &path, node, target, validate)?;
+        let submitted = if target > previous {
+            let Some(row) = self.journal.get(&path).cloned() else {return Ok(None)};
+            self.journal.withdraw_cpu(root,node,row,target,validate)?
+        } else {
+            self.journal.submit(root,&path,node,target,validate)?
+        };
         self.outcome(&path, node, target, submitted, Some).map(Some)
     }
 

@@ -7,6 +7,7 @@ use std::fmt::Write;
 fn retired(key: &str, value: &str) -> bool {
     match key {
         "FAS_MODE" => matches!(value, "0" | "1" | "2"),
+        "FAS_MARGIN_60_X10" | "FAS_LOW_FPS" => true,
         "FAS_MARGIN_X10" | "FAS_TRIM_PM" | "FAS_LOW_PCT" | "FAS_COOLDOWN_S" |
         "GPU_MOD_PCT" | "GMU_MIN_PWRLVL" | "GMU_MAX_PWRLVL" | "KT_UM0" | "KT_UM1" | "KT_UM2" => true,
         _ => false,
@@ -65,7 +66,7 @@ pub(super) fn plan(text: &str, cmd: &str, args: &[&str]) -> Result<(usize, Strin
         if import && retired(key, value) { continue; }
         if import && key == "DEEP_SLEEP_FREQ" { continue; }
         if !public.contains(key) { return Err(error("BAD_KEY")); }
-        if edits.contains_key(key) && (schema::opt_in(key) || key.starts_with("THREAD_") ||
+        if edits.contains_key(key) && (schema::opt_in(key) || key.starts_with("THREAD_") || key.starts_with("FAS_") ||
             matches!(key, "CPUMAX_RANDOM_EVIDENCE" | "STRATEGY" | "FAS_ENABLED")) {
             return Err(error("BAD_KV"));
         }
