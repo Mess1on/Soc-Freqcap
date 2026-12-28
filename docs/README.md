@@ -2,7 +2,7 @@
 
 [项目首页](../README.md) · [安装与升级](../README.md#安装与升级) · [Android 控制端](https://github.com/Mess1on/Soc-Freqcap-APP) · [更新日志](../CHANGELOG.md)
 
-**当前版本：R4 Preview 5 / 2601224。** 使用时以设备上 `socfreqd version` 的输出和 `module.prop` 校验为准。旧版 WebUI 入口和实验参数不一定适用于原生 App。
+**当前版本：R4 Preview 6 / 2601225。** 使用时以设备上 `socfreqd version` 的输出和 `module.prop` 校验为准。旧版 WebUI 入口和实验参数不一定适用于原生 App。
 
 ## 使用指南
 
@@ -18,7 +18,7 @@
 
 - [配置项速查](reference/configuration.md)：[芯片预设](reference/configuration.md#按芯片套的预设)、[前台检测](reference/configuration.md#前台检测)、[线程高级调节](reference/configuration.md#线程高级调节默认收起)。
 - [芯片适配](reference/adaptation.md)：自动探测不到 CPU 簇或 GPU 节点时，如何导出适配信息。
-- [FAS 帧率策略](reference/fas.md) · [内核调优参数](reference/kernel-tune.md)：对照旧版本的控制条件。R4 的 FAS 只观察帧率，不主动降频。
+- [FAS 帧感调频](reference/fas.md)：一键开启、游戏线程让位、保护线与调频回读。另见[内核调优参数](reference/kernel-tune.md)。
 - [限频设计与行为](reference/design.md) · [界面设计规范](reference/design-language.md)：了解早期设计取舍与界面约定。
 
 ## 开发与验证

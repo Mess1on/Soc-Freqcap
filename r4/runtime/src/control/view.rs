@@ -68,7 +68,11 @@ pub(super) fn render(text: &str, export: bool) -> String {
             let opt = format!("R4_OPT_{k}");
             if invalid.contains(opt.as_str()) || values.get(opt.as_str()) != Some(&"1")
                 || (scene && (invalid.contains(k) || !schema::scene_value(k, value.unwrap_or_default()))) {
-                value = Some(if k == "FAS_OBSERVE" { "1" } else { "0" });
+                // Preview the first manual activation accurately without granting a write.
+                let first = k=="FAS_OBSERVE" && values.get("STRATEGY")==Some(&"cap")
+                    && values.get("FAS_ENABLED")==Some(&"0") && !invalid.contains("FAS_ENABLED")
+                    && !invalid.contains(k) && !values.contains_key(opt.as_str()) && value==Some("0");
+                value = Some(if k == "FAS_OBSERVE" && !first { "1" } else { "0" });
             }
         }
         if export && (value.is_none() || (value == Some("") && !matches!(k,

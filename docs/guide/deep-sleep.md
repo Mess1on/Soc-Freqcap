@@ -1,4 +1,4 @@
-# 深度睡眠与频率上限（R4 Preview 5）
+# 深度睡眠与频率上限（R4 Preview 6）
 
 [文档目录](../README.md) · [项目首页](../../README.md)
 

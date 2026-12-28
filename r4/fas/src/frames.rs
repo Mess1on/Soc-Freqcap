@@ -99,6 +99,17 @@ fn band(dt: &[i64], span: i64, period: i64) -> i32 {
             if error < best { (best, fps) = (error, rate); }
         }
     }
+    // Non-standard panels can expose an integer divisor not in the common bands.
+    // Require measured throughput AND the panel's own period, not just a rounded FPS.
+    if fps == 0 {
+        let divider = (SECOND / (period as f64 * measured)).round();
+        let panel_rate = SECOND / (period as f64 * divider);
+        let candidate = panel_rate.round() as i32;
+        if (1.0..=10.0).contains(&divider) && (24..=240).contains(&candidate)
+            && (panel_rate - candidate as f64).abs() < 0.25 && (measured / panel_rate - 1.0).abs() < 0.01 {
+            fps = candidate;
+        }
+    }
     if fps == 0 { return 0; }
     let ideal = SECOND / fps as f64;
     let turns = ideal / period as f64;
@@ -241,6 +252,9 @@ pub(crate) struct Frames {
 impl Frames {
     pub fn fps(&self) -> i32 { self.cadence.fps }
     pub fn period(&self) -> i64 { self.ring.period }
+    pub fn fresh(&self, ns: i64) -> bool {
+        self.ring.anchor > 0 && (0..=250 * MS).contains(&ns.saturating_sub(self.ring.anchor))
+    }
     pub fn stats(&self) -> Stats {
         self.last.unwrap_or_else(|| self.epoch.measure(self.fps(), self.period()))
     }
@@ -320,6 +334,15 @@ mod tests {
         assert_eq!((stats.jank, stats.lost), (0, 0));
         assert!(c.learn(&[period; 48], period));
         assert!(!c.learn(&[period; 48], period));
+    }
+
+    #[test]
+    fn panel_derived_cadence_is_not_arbitrary_throughput() {
+        for hz in [84, 108, 144, 185, 240] {
+            let period = 1_000_000_000 / hz;
+            assert_eq!(band(&[period; 84], 84 * period, period), hz as i32);
+        }
+        assert_eq!(band(&[11_900_000; 40], 476_000_000, 8_333_333), 0);
     }
 
     #[test]

@@ -95,3 +95,22 @@ fn sleep_caps_are_local_and_not_an_independent_switch() {
     assert_eq!(call(&["sleep-edit","enable","1"],"enable=0\nwhite=a.b\n"),"white=a.b\nenable=1\nsleep_caps=auto\n");
     assert!(execute(&["sleep-edit","caps","gpu:101"], &b"enable=1\n"[..]).is_err());
 }
+
+#[test]
+fn one_tap_control_preserves_observe_and_import_never_grants_it() {
+    let raw="STRATEGY=cap\nFAS_ENABLED=0\nFAS_OBSERVE=0\nTHREAD_ALLOC_GAME=1\n";
+    let enable=|s:&str|call(&["conf_set_many","FAS_ENABLED=1"],s);
+    let body=enable(raw);
+    assert!(body.contains("FAS_OBSERVE=0\nR4_OPT_FAS_OBSERVE=1\n"));
+    assert!(body.contains("THREAD_ALLOC_GAME=1\n"));
+    for extra in ["FAS_ENABLED=0", "FAS_ENABLED=1", "R4_OPT_FAS_OBSERVE=0", "STRATEGY=cap"] {
+        assert!(!enable(&format!("{raw}{extra}\n")).contains("R4_OPT_FAS_OBSERVE=1"));
+    }
+    assert!(!enable(&raw.replace("=0\nFAS_OBSERVE", "=bad\nFAS_OBSERVE")).contains("R4_OPT_FAS_OBSERVE=1"));
+    assert!(call(&["conf_sync"],raw).contains("\nFAS_OBSERVE=0\n"));
+    let chosen=call(&["conf_set","FAS_OBSERVE","1"],raw);
+    assert!(enable(&chosen).contains("\nFAS_OBSERVE=1\n"));
+    let imported=call(&["conf_import_many","FAS_ENABLED=1"],&body);
+    assert!(imported.contains("\nFAS_OBSERVE=1\nR4_OPT_FAS_OBSERVE=0\n"));
+    assert!(!enable("STRATEGY=cap\nFAS_ENABLED=0\nFAS_OBSERVE=0\nFAS_OBSERVE=1\n").contains("R4_OPT_FAS_OBSERVE=1"));
+}

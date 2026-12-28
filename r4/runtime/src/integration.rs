@@ -1315,3 +1315,93 @@ fn standby_requires_fresh_doze_and_releases_before_foreground_lookup() -> io::Re
     }
     Ok(())
 }
+
+#[test]
+fn game_feedback_uses_real_steps_and_releases_on_debt_or_external_cap() -> io::Result<()> {
+    for exit in ["burst", "queue", "external", "excluded", "observe", "screen", "thermal", "focus", "charge", "vendor", "reuse", "unreadable", "reset", "pending"] {
+        let m=Mirror::new()?;
+        let cfg=CONF.replace("FAS_ENABLED=0", &format!("FAS_ENABLED=1\nFAS_OBSERVE={}\nR4_OPT_FAS_OBSERVE=1",u8::from(exit=="observe")));
+        fs::write(m.0.config(),cfg)?;
+        m.put("dev/soc_freqcap/soc","sm8750")?;
+        m.put("dev/cpuset/top-app/cgroup.procs","765\n")?;
+        m.put("proc/765/cmdline","dev.game\0")?;
+        m.put("proc/765/status","Uid:\t10042 10042 10042 10042\n")?;
+        let stat=format!("765 (GameThread) S {}42 0 0\n", "0 ".repeat(18));
+        m.put("proc/765/stat",&stat)?;
+        m.put("proc/765/task/765/stat",&stat)?;
+        m.put("sys/class/power_supply/battery/status","Discharging\n")?;
+        m.put("sys/class/power_supply/battery/temp","310\n")?;
+        m.put("proc/pressure/cpu","some avg10=0.30 avg60=0.10 total=7\n")?;
+        m.put("sys/devices/system/cpu/online","0-7\n")?;
+        m.put(&format!("{C}/policy6/scaling_available_frequencies"),"883200 1632000 2112000 2841600 3993600 4396800 4608000\n")?;
+        for id in [0,6] {m.put(&format!("{C}/policy{id}/scaling_cur_freq"),"1497600\n")?;}
+        m.put("dev/soc_freqcap/thermalservice","IsStatusOverride: false\nThermal Status: 0\nHAL Ready: true\n")?;
+        m.put("dev/soc_freqcap/window_displays", "Display: mDisplayId=0\nmCurrentFocus=Window{a3 u0 dev.game/dev.game.Draw}\nmFocusedApp=ActivityRecord{b2 u0 dev.game/.Draw t71}\nmTopFullscreenOpaqueWindowState=Window{a3 u0 dev.game/.Draw}\nmAwake=true mScreenOnFully=true isKeyguardShowing=false\n")?;
+        m.put("dev/soc_freqcap/window_visible", "  Window #0 Window{a3 u0 dev.game/dev.game.Draw}:\n    mDisplayId=0 mSession=Session{fa 765:u0a42}\n    mOwnerUid=10042 package=dev.game\n    mAttrs={(0,0)(fillxfill) ty=BASE_APPLICATION fmt=OPAQUE}\n    mActivityRecord=ActivityRecord{b2 u0 dev.game/.Draw t71}\n    mViewVisibility=0x0 mHaveFrame=true mObscured=false\n    Frames: parent=[0,0][720,960] display=[0,0][720,960] frame=[0,0][720,960]\n    isOnScreen=true isVisible=true\n")?;
+        m.put("dev/soc_freqcap/surface_list","SurfaceView[dev.game/.Draw](BLAST)#88\n")?;
+        let mut d=Daemon::claim(&m.0)?;
+        let mut input=Input{screen:Some(true),confirmed:true,package:Some("dev.game".into()),source:"window".into(),..Default::default()};
+        input.sample.stat_power="handback"; input.sample.capacity=70;input.sample.temperature_milli=45000;
+        input.sample.vendor=Some([0;16]);
+        let node=m.0.root.join(format!("{C}/policy6/scaling_max_freq"));
+        let mut seen=Vec::new();
+        for k in 0..=48_i64 {
+            input.now=50000+400*k;
+            let mut text=String::from("10000000\n");
+            for n in (0..=60).rev() {
+                if exit=="burst" && k==48 && (1..=4).contains(&n) {continue;}
+                text.push_str(&format!("1 {} 3\n",(input.now-10*n)*1_000_000));
+            }
+            m.put("dev/soc_freqcap/surface_latency",&text)?;
+            m.put("proc/765/task/765/time_in_state",&format!("cpu0\n1497600 0\ncpu6\n1497600 {}\n",k*10))?;
+            let wait=if k==48 && exit=="queue" {180_000_000} else {0};
+            m.put("proc/765/task/765/schedstat",&format!("{} {wait} 7\n",k*100_000_000))?;
+            if k==48 {match exit {
+                "screen"=>input.screen=Some(false),
+                "pending"=>fs::rename(&node,node.with_extension("hidden"))?,
+                "focus"=>input.confirmed=false,
+                "charge"=>input.sample.charging=true,
+                "vendor"=>input.sample.vendor.as_mut().unwrap()[7]=2_112_000,
+                "reuse"=>m.put("proc/765/stat",&stat.replace("42 0 0", "43 0 0"))?,
+                "unreadable"=>m.put("proc/765/task/766/stat", "invalid")?,
+                "reset"=>m.put("proc/765/task/765/time_in_state","cpu0\n1497600 0\ncpu6\n1497600 0\n")?,
+                "thermal"=>input.sample.temperature_milli=99000,
+                "external"=>m.put(&format!("{C}/policy6/scaling_max_freq"),"2112000")?,
+                "excluded"=>m.put("data/adb/soc_freqcap/fas_excluded.txt","dev.game\n")?,
+                _=>{}
+            }}
+            let valid=d.prepare(&m.0).is_some();
+            let status=d.sampled(&m.0,&input,valid)?;
+            let value=|key:&str|status.lines().find_map(|s|s.strip_prefix(key)).unwrap_or("-");
+            if exit=="observe" {assert_eq!(value("fas_exclusive="),"0");}
+            if value("fas_effective=")=="1" {
+                assert_eq!(value("fas_exclusive="),"1");
+                assert_eq!(value("fas_actual="),value("cpu_max_khz_6="));
+                let target=value("fas_target=").to_owned();
+                if seen.last()!=Some(&target) {seen.push(target);}
+            }
+            if k==47 && exit!="observe" {assert_eq!(seen,["4396800","3993600"],"{exit} {} {}",value("fas_state="),value("fas_reason="));}
+            if k==48 {
+                assert_eq!(value("fas_effective="),"0","{exit}");
+                assert_eq!(value("fas_exclusive="),value("fas_pending="),"{exit}");
+                if exit=="pending" {
+                    assert_eq!(value("fas_state="),"pending");
+                    assert_eq!(value("fas_pending="),"1");
+                    assert_eq!(value("handoff_pending="),"1");
+                    fs::rename(node.with_extension("hidden"),&node)?;
+                    input.now+=400;
+                    input.confirmed=false;
+                    let restored=d.sampled(&m.0,&input,true)?;
+                    contains_all(&restored,&["fas_pending=0","fas_exclusive=0","handoff_pending=0","cpu_max_khz_6=4608000"]);
+                }
+                if matches!(exit,"focus"|"charge"|"screen"|"excluded"|"reuse") {
+                    assert_eq!(value("fas_last_applied="),"1","{exit}");
+                }
+            }
+        }
+        if exit=="observe" {assert!(seen.is_empty());}
+        m.check("3628800",if exit=="external" {"2112000"} else {"4608000"},"900000000");
+        assert!(d.finish()?.is_empty());
+    }
+    Ok(())
+}

@@ -75,6 +75,19 @@ pub(super) fn plan(text: &str, cmd: &str, args: &[&str]) -> Result<(usize, Strin
     }
     if count == 0 { return Ok((0, String::new())); }
     pairs(text, &edits, single)?;
+    // Only a local off -> on action can opt a new installation into automatic
+    // control. Imports never activate it or inherit a stale local grant.
+    if edits.get("FAS_ENABLED")==Some(&"1") && !edits.contains_key("FAS_OBSERVE") {
+        let old=crate::config::Fields::parse(text);
+        let pristine=old.get("STRATEGY")==Some("cap") && !edits.contains_key("STRATEGY")
+            && (!old.contains("FAS_OBSERVE") || old.get("FAS_OBSERVE")==Some("0"))
+            && !old.contains("R4_OPT_FAS_OBSERVE")
+            && (!old.contains("FAS_ENABLED") || old.get("FAS_ENABLED")==Some("0"));
+        if import || pristine {
+            edits.insert("FAS_OBSERVE",if import {"1"} else {"0"});
+            order.push("FAS_OBSERVE");
+        }
+    }
     let manual = order.iter().any(|k| schema::cap(k));
     if manual && !edits.contains_key("PERF_STRENGTH") && text.split('\n').any(|l| {
         l.split_once('=').is_some_and(|(k,v)| k.trim_ascii()=="PERF_STRENGTH" && !matches!(plain(v), "" | "0"))

@@ -1,7 +1,7 @@
 id=soc_freqcap
 name=Soc智能限频
-version=V2.6 R4 Preview 5
-versionCode=2601224
+version=V2.6 R4 Preview 6
+versionCode=2601225
 author=梦笙Mess1on & Ktwo
-description=深睡与 SoC 限频合并，按本机 CPU 簇与 GPU 频表选档，仅在深度空闲时下压，亮屏交还。
+description=游戏帧感调频：结合呈现帧与线程负载逐档试降 CPU 上限，掉帧或失焦时交还系统。
 updateJson=https://gh-proxy.com/https://raw.githubusercontent.com/Mess1on/Soc-Freqcap/main/update.json

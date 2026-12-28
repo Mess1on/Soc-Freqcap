@@ -163,6 +163,19 @@ impl Monitor {
         self.category = Some(classified);
     }
 
+    /// Handback normally caches temperature and skips vendor ceilings. An
+    /// authorized game needs fresh readings without activating daily controls.
+    pub fn game_guards(&mut self, root: &Path, now_ms: i64, s: &mut Sample) {
+        s.temperature_milli = 0;
+        s.vendor = None;
+        if self.path != root || self.last != now_ms || self.off || s.stat_power != "handback" { return; }
+        let Some(fs) = Root::new(root) else { return };
+        s.temperature_milli = self.thermal.hottest(&fs, now_ms / 1000, true);
+        self.thermal_ms = Some(now_ms);
+        self.last_c = s.temperature_milli / 1000;
+        s.vendor = fs.vendor_caps();
+    }
+
     /// `now_ms` is monotonic elapsed time (include suspend for standby stats).
     /// `daily=false` is game/full/handback, not an inference from GPU load.
     pub fn step(&mut self, root: &Path, cfg: &str, now_ms: i64, screen_off: bool,

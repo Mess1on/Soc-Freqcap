@@ -13,6 +13,7 @@ mod drift;
 mod plan;
 mod report;
 mod standby;
+mod game;
 use control::ControlAction;
 use history::History;
 use plan::{CpuPlan, Gate, Proposal};
@@ -246,7 +247,8 @@ pub struct Daemon {
     temporary:[Option<i64>;16],
     min_state:&'static str,
     trial:crate::frame_control::Controller,
-    game_cap:Option<(u32,i64,i64)>,
+    game_cap:Option<crate::frame_control::Request>,
+    game_pending:bool,
     session:Option<String>,
     topology:Vec<Policy>,
     stamp:Option<[u64;9]>,
@@ -283,7 +285,7 @@ impl Daemon {
         let started=mono_ms();
         Ok(Self {owner,controls,threads,topology,limiter:Default::default(),random:[None;16],temporary:[None;16],
             quiet:Default::default(),random_reason:"inactive",
-            min_state:"off",trial:Default::default(),game_cap:None,session:None,selector:Selector::default(),scene:Scene::Recovery,e:engine,
+            min_state:"off",trial:Default::default(),game_cap:None,game_pending:false,session:None,selector:Selector::default(),scene:Scene::Recovery,e:engine,
             events:Watch::new(paths.root==std::path::Path::new("/")),fas:sf_fas::Observer::default(),stamp:None,cfg,started,tick:0,drift:Default::default(),submitted:[false;17],gpu_before:None,gpu_path:None,
             retry_handoff:!pending.is_empty(),gpu:Report::default(),gpu_request:0,cpu:[Report::default();16],
             failures:0,last_daily:None,plans:[CpuPlan::default();16],
@@ -331,8 +333,9 @@ impl Daemon {
         self.events.suspend();self.cpu=[Report::default();16];self.gpu=Report::default();self.gpu_request=0;
         self.plans=[CpuPlan::default();16];self.random=[None;16];
         self.retry_handoff=true;
-        self.temporary=[None;16];self.game_cap=None;
+        self.temporary=[None;16];self.game_pending |= self.game_cap.take().is_some();
         let left=self.e.handoff()?;
+        self.game_pending &= !left.is_empty();
         self.retry_handoff=!left.is_empty() && !left.only_masked();Ok(left)
     }
     pub fn finish(mut self)->io::Result<Pending>{
@@ -359,6 +362,7 @@ impl Daemon {
     }
     pub(crate) fn stopping(&self)->bool {self.owner.should_stop()}
     pub(crate) fn current_scene(&self)->Scene {self.scene}
+    pub(crate) fn game_interval(&self)->Option<i32> { self.fas.interval_ms() }
     pub(crate) fn device(&self)->&Engine {&self.e}
     pub(crate) fn sampled(&mut self,p:&Paths,input:&Input,valid:bool)->io::Result<String>{
         if !self.owner.alive(){return Err(io::ErrorKind::AlreadyExists.into());}
@@ -454,61 +458,20 @@ impl Daemon {
             input.package.as_deref()
         } else {None};
         let mut frame=self.fas.step_prepared(&p.root,&self.cfg.fas,game,input.now);
-        if let Some(summary)=frame.history {
+        if let Some(summary)=frame.history.as_ref() {
             self.history.record(&self.owner,&p.runtime,input.now,summary.as_bytes())?;
         }
-        let active=game.filter(|_|self.cfg.opted("FAS_OBSERVE") && self.cfg.fields.get("FAS_OBSERVE")==Some("0")
-            && self.cfg.fields.get("FAS_ENABLED")==Some("1") && self.permitted(p));
-        // Acquire exclusivity before collecting the baseline. Excluded games,
-        // observation-only sessions and cooldowns do not claim affinity.
-        let active=active.filter(|_|frame.status.lines().any(|line|line=="fas_state=observe"));
-        let plan=if let Some(pkg)=active {
-            if self.trial.ready(pkg,input.now) {self.threads.yield_tasks(p)?;}
-            if self.threads.has_pending() { None } else {
-                self.trial.decide(p,&self.cfg,input,&frame.status,&self.e,&self.fas)
-            }
-        } else {self.trial=Default::default();None};
-        if self.game_cap.is_some() && (plan!=self.game_cap || !self.permitted(p)) {self.release()?;}
-        let exclusive=active.is_some_and(|pkg|self.trial.ready(pkg,input.now));
-        if let Some((id,base,target))=plan {
-            let expected=if self.game_cap.is_some(){target}else{base};
-            if self.e.cpu(id)?.max_khz==Some(expected) && self.permitted(p) && !self.retry_handoff {
-                if self.game_cap.is_none() {
-                    let got=self.e.apply_cpu(id,target)?;
-                    if got.status==Status::Applied && got.actual==Some(target) && self.e.owns_cpu_request(id) {
-                        self.game_cap=plan;
-                    } else {self.release()?;}
-                }
-                if self.game_cap.is_some() && self.e.cpu(id)?.max_khz==Some(target) && self.permitted(p) {
-                    let tier=self.topology.iter().find(|pol|pol.id==id).ok_or(io::ErrorKind::InvalidData)?.tier;
-                    let mut status=String::new();
-                    for line in frame.status.lines() {
-                        if let Some((key,_))=line.split_once('=') {
-                            if matches!(key,"fas_effective"|"fas_exclusive"|"fas_state"|"fas_policy"|"fas_actual"|"fas_target"|"fas_base"|"fas_reason") {continue;}
-                        }
-                        let _=writeln!(status,"{line}");
-                    }
-                    let _=writeln!(status,"fas_effective=1\nfas_exclusive=1\nfas_state=trial\nfas_reason=trial\nfas_policy=policy{id}\nfas_actual={target}\nfas_base={base}\nfas_target={target}\ncpu_cap0={tier},{target},{target},{target},fas,0,{base}");
-                    frame.status=status;
-                } else if self.game_cap.is_some(){self.release()?;}
-            } else if self.game_cap.is_some(){self.release()?;}
-        }
+        self.game_step(p,input,game,&mut frame)?;
         self.threads.refresh_rules(p)?;
         let binding=self.cfg.enabled("THREAD_ALLOC") || self.cfg.enabled("THREAD_ALLOC_GAME");
-        if active.is_some() && self.game_cap.is_none() {
-            frame.status=if exclusive {
-                frame.status.replace("fas_state=observe\n","fas_state=baseline\n")
-                    .replace("fas_exclusive=0\n","fas_exclusive=1\n")
-            } else {frame.status.replace("fas_state=observe\n","fas_state=cooldown\n")};
-        }
-        if loaded && binding && !exclusive && !self.retry_handoff && !input.boot
+        if loaded && binding && (!self.retry_handoff || self.game_pending) && !input.boot
             && self.controls.offline()==0 && self.permitted(p) {
             if let Some(generation)=self.stamp {
                 let (owner,cfg)=(&self.owner,&self.cfg);
                 self.threads.step(p,cfg,input,generation,
                     || Self::authorized(owner,cfg,Some(generation),p))?;
             } else {self.threads.yield_tasks(p)?;}
-        }else if !exclusive {self.threads.yield_tasks(p)?;}
+        }else {self.threads.yield_tasks(p)?;}
         let text=self.status(p,input,&frame.status)?;
         self.owner.publish(&text)?;Ok(text)
     }

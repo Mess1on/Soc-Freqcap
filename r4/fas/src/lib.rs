@@ -32,6 +32,17 @@ impl Prepared {
     pub fn raw(&self) -> &str { &self.raw }
 }
 
+/// Typed evidence; only the presentation clock and verified owner can drive the loop.
+#[derive(Clone, Copy)]
+pub struct Evidence<'a> {
+    pub pid: i32,
+    pub birth: u64,
+    pub at_ms: i64,
+    pub period_ns: i64,
+    pub fps: i32,
+    pub intervals: &'a [i64],
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Report {
     /// R3 API v2 status fragment. Append verbatim, without another newline.
@@ -42,6 +53,7 @@ pub struct Report {
     pub fps_milli: i32,
     /// Estimated long intervals in the current reported window, not a control signal.
     pub jank: i32,
+    pub observing: bool,
 }
 
 struct Summary {
@@ -50,6 +62,7 @@ struct Summary {
     fps: i32,
     period: i64,
     stats: Stats,
+    applied: bool,
 }
 
 struct Session {
@@ -62,13 +75,14 @@ struct Session {
     frames: Frames,
     at: i64,
     checked: Option<i64>,
+    applied: bool,
 }
 
 impl Session {
     fn new(config: &str, gate: Gate) -> Self {
         Self {
             config: config.to_owned(), gate, leader: None, owner: None, focus: None,
-            layer: String::new(), frames: Frames::default(), at: 0, checked: None,
+            layer: String::new(), frames: Frames::default(), at: 0, checked: None, applied: false,
         }
     }
 
@@ -127,9 +141,29 @@ fn rate(fps: f64) -> String {
 }
 
 impl Observer {
-    /// Private evidence for an explicitly requested trial. Raw frame timings
-    /// and process identity are never sent over the public status protocol.
-    pub fn evidence(&self) -> Option<(i32,u64,i64,&[i64])> {
+    pub fn cadence(&self) -> Option<(i64, i32)> {
+        self.session.as_ref().map(|s| (s.at, s.frames.fps()))
+    }
+
+    pub fn interval_ms(&self) -> Option<i32> {
+        let period = self.session.as_ref()?.frames.period();
+        // Leave room for window queries before the presentation ring wraps.
+        Some((period * 68 / 1_000_000).clamp(250, 410) as i32)
+    }
+
+    pub fn confirm_applied(&mut self) {
+        if let Some(session) = &mut self.session { session.applied = true; }
+    }
+
+    /// Revalidate at the actual write boundary, not only when the frame was collected.
+    pub fn valid_owner(&self) -> bool {
+        let (Some(s), Some(game), Some(src)) = (&self.session, &self.game, Source::new(&self.root)) else { return false; };
+        s.leader.is_some() && src.identity(game) == Some(s.leader)
+            && gate(&src, &s.config, game).ok().as_ref() == Some(&s.gate)
+            && src.times(s.at).is_some_and(|(ns, boot)| s.frames.fresh(ns) && (0..=500).contains(&(boot - s.at)))
+    }
+
+    pub fn evidence(&self) -> Option<Evidence<'_>> {
         let s = self.session.as_ref()?;
         let (leader, birth) = s.leader?;
         if s.frames.fps() == 0 {return None;}
@@ -141,7 +175,9 @@ impl Observer {
         }
         let game=self.game.as_deref()?;
         if source.identity(game)? != s.leader || gate(&source,&s.config,game).ok()? != s.gate {return None;}
-        Some((leader.pid,birth,s.frames.period(),&s.frames.batch))
+        if !s.frames.fresh(source.times(s.at)?.0) { return None; }
+        Some(Evidence { pid: leader.pid, birth, at_ms: s.at, fps: s.frames.fps(),
+            period_ns: s.frames.period(), intervals: &s.frames.batch })
     }
 
     fn finish(&mut self, reason: &'static str) {
@@ -150,7 +186,7 @@ impl Observer {
         if let Some(pkg) = &self.game {
             self.last = Some(Summary {
                 pkg: pkg.clone(), reason, fps: s.frames.fps(), period: s.frames.period(),
-                stats: s.frames.stats(),
+                stats: s.frames.stats(), applied: s.applied,
             });
             self.pending_history = true;
         }
@@ -163,8 +199,8 @@ impl Observer {
             (s.stats.jank.to_string(), s.stats.lost.to_string())
         } else { ("-".into(), "-".into()) };
         Some(format!(
-            "fas_last_pkg={} fas_last_reason={} fas_last_fps={} fas_last_frames={} fas_last_avg={} fas_last_low={} fas_last_applied=0 period_ns={} jank_est={jank} lost_est={lost}\n",
-            s.pkg, s.reason, s.fps, s.stats.count, rate(s.stats.avg), rate(s.stats.low), s.period,
+            "fas_last_pkg={} fas_last_reason={} fas_last_fps={} fas_last_frames={} fas_last_avg={} fas_last_low={} fas_last_applied={} period_ns={} jank_est={jank} lost_est={lost}\n",
+            s.pkg, s.reason, s.fps, s.stats.count, rate(s.stats.avg), rate(s.stats.low), u8::from(s.applied), s.period,
         ))
     }
 
@@ -181,10 +217,11 @@ impl Observer {
              fas_mode={enabled}\nfas_state={state}\nfas_reason={reason}\nfas_at={at}\n\
              fas_frames={}\nfas_avg={}\nfas_low={}\nfas_policy=-\nfas_base=0\nfas_target=0\nfas_actual=0\n\
              fas_effective=0\nfas_pending=0\nfas_exclusive=0\nfas_last_pkg={pkg}\nfas_last_avg={}\n\
-             fas_last_low={}\nfas_last_frames={}\nfas_last_reason={last_reason}\nfas_last_applied=0\n",
+             fas_last_low={}\nfas_last_frames={}\nfas_last_reason={last_reason}\nfas_last_applied={}\n",
             stats.count, rate(stats.avg), rate(stats.low), rate(prev.avg), rate(prev.low), prev.count,
+            u8::from(self.last.as_ref().is_some_and(|s| s.applied)),
         );
-        Report { status, history, fps_milli: (stats.avg * 1000.0).round() as i32, jank: stats.jank as i32 }
+        Report { status, history, fps_milli: (stats.avg * 1000.0).round() as i32, jank: stats.jank as i32, observing: state == "observe" }
     }
 
     fn poll(&mut self, pkg: &str, config: &str, now: i64) -> (&'static str, &'static str) {
@@ -208,10 +245,8 @@ impl Observer {
         if self.session.as_ref().is_some_and(|s| s.gate != current || s.config != config) {
             self.finish("config");
         }
+        let interval = if src.live { i64::from(self.interval_ms().unwrap_or(410)) } else { 1 };
         let s = self.session.get_or_insert_with(|| Session::new(config, current));
-        // Use R3's start-to-start cadence. Never consume a duplicate dump
-        // just because the parent wakes for some other event.
-        let interval = if !src.live { 1 } else if s.frames.period() < 6_000_000 { 300 } else { 410 };
         if s.checked.is_some_and(|prev| now >= prev && now - prev < interval) {
             return ("observe", "observe");
         }

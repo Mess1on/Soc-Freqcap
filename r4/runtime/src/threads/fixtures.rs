@@ -345,3 +345,31 @@ fn system_and_empty_intersection_never_replace_a_thread() {
     let info = inspect(&r.p, b"dev.example|all|7\n").unwrap();
     assert!(info.contains("peak=6-7\n"));
 }
+
+#[test]
+fn game_reservation_only_yields_matching_threads_and_invalidates_scans() {
+    let mut r = Rig::new();
+    r.cfg=Config::parse(crate::config::Fields::parse("STRATEGY=cap\nTHREAD_ALLOC=1\nR4_OPT_THREAD_ALLOC=1\nTHREAD_ALLOC_GAME=1\nR4_OPT_THREAD_ALLOC_GAME=1\n"));
+    r.cfg.games = vec![Box::<str>::from("dev.example")].into_boxed_slice();
+    r.put("data/system/packages.list", "dev.example 10046 0\ndev.other 10047 0\n");
+    for (pid,pkg,uid) in [(600,"dev.example:game",10046),(700,"dev.other",10047)] {
+        r.put(&format!("proc/{pid}/cmdline"), &format!("{pkg}\0"));
+        r.put(&format!("proc/{pid}/task/{pid}/cpuset"), "/top-app");
+        r.put(&format!("proc/{pid}/status"), &format!("Tgid: {pid}\nUid: {uid} {uid} {uid} {uid}\n"));
+        let st=fs::read_to_string(r.p.root.join("proc/500/stat")).unwrap().replacen("500 (",&format!("{pid} ("),1);
+        r.put(&format!("proc/{pid}/stat"), &st);
+        external(pid,255);
+    }
+    r.profile("dev.example{Render*}=peak\n[6+2]\ndev.example:game=7\ndev.other=0-2\n");
+    r.tick(1000);
+    let masks=||[502,600,700].map(|id|affinity_get(id).unwrap().unwrap());
+    assert_eq!(masks(),[192,128,7]);
+    let count=writes().len();
+    assert!(r.worker.reserve_game(&r.p, Some("dev.example")).unwrap());
+    r.tick(1100);
+    assert_eq!(masks(),[255,255,7]);
+    assert!(r.worker.reserve_game(&r.p, None).unwrap());
+    r.tick(1200);
+    assert_eq!(masks(),[192,128,7]);
+    assert!(!writes()[count..].iter().any(|&(id,_)|id==700));
+}

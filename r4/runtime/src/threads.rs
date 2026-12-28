@@ -14,6 +14,7 @@ pub(crate) fn profile_inspect(raw: &[u8]) -> Option<String> {
     profile::Profile::inspect(raw)
 }
 mod topology;
+pub(crate) mod pressure;
 use journal::Restore;
 use std::{fmt::Write as FmtWrite, fs, io, path::Path};
 use topology::{cpulist, online_mask, topology, Mask, Plan};
@@ -100,6 +101,7 @@ pub(crate) struct Threads {
     state: &'static str,
     why: &'static str,
     enabled: bool,
+    reserved_game: Option<String>,
 }
 
 fn err(s: &'static str) -> io::Error {
@@ -434,6 +436,7 @@ impl Threads {
             .retain(|k, _| sessions.iter().any(|s| *k == (s.pid, s.start)));
         self.pass = Pass::default();
         for app in sessions {
+            if self.reserved_game.as_deref()==Some(crate::config::package(&app.package)) { continue; }
             let start = *self.starts.entry((app.pid, app.start)).or_insert(input.now);
             if input.now.saturating_sub(start) >= delay {
                 self.pass.queue.push_back(app);
@@ -614,6 +617,30 @@ impl Threads {
     pub(crate) fn has_pending(&self) -> bool {
         self.owned.values().any(|r| r.pending)
     }
+    /// Stop only the selected package's affinity writes. Invalidate partially
+    /// scanned batches on both edges; other applications retain their leases.
+    pub(crate) fn reserve_game(&mut self, p: &Paths, game: Option<&str>) -> io::Result<bool> {
+        if self.reserved_game.as_deref()==game && !self.has_pending() { return Ok(true); }
+        if self.reserved_game.as_deref() != game {
+            self.pass = Pass::default();
+            self.next_scan = 0;
+            self.reserved_game = game.map(str::to_owned);
+        }
+        let Some(name) = game else { return Ok(true) };
+        self.load(p)?;
+        let mut owners = BTreeMap::new();
+        let mut release = Vec::new();
+        for row in self.owned.values() {
+            let matches = owners.entry(row.pid).or_insert_with(|| {
+                read_cmdline(p, row.pid).ok().flatten().is_none_or(|cmd| crate::config::package(&cmd) == name)
+            });
+            if *matches { release.push(row.tid); }
+        }
+        for tid in release { self.restore_one(p, tid)?; }
+        self.flush_if_dirty(p)?;
+        Ok(!self.has_pending())
+    }
+
     pub(crate) fn yield_tasks(&mut self, p: &Paths) -> io::Result<()> {
         self.load(p)?;
         self.pass = Pass::default();

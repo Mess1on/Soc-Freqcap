@@ -365,6 +365,37 @@ impl Engine {
         self.patrol_cpu(id, target_khz, false, None)
     }
 
+    /// A frame trial may tighten the original maximum or our own confirmed
+    /// request. Never inherit an external ceiling as the restoration baseline.
+    pub fn frame_step(&mut self, expected: &Policy, identity: (u64, u64), previous: i64,
+                      target: i64, permit: impl Fn() -> bool) -> io::Result<Option<Outcome>> {
+        let id = expected.id;
+        if id >= 16 || self.screen_off || now_ms() < self.resume_at || !self.can_apply()? {
+            return Ok(None);
+        }
+        let path = max_path(id);
+        let (Ok(node), Ok(p)) = (self.root.node(&path), policy(&self.root, id)) else { return Ok(None) };
+        if node.id != Id(identity.0, identity.1) || node.raw != previous || !node.writable()
+            || p.hw_max != expected.hw_max || p.hw_min != expected.hw_min || p.members != expected.members
+            || p.frequencies != expected.frequencies || p.boost != expected.boost
+            || p.snap(target) != Some(target) || p.boost.contains(&target) || target >= previous {
+            return Ok(None);
+        }
+        let owned = self.journal.get(&path).is_some_and(|r| r.valid() && r.until == 0
+            && r.id == node.id && r.before == p.hw_max && r.wanted == previous);
+        if (previous == p.hw_max && self.has_records()) || (previous != p.hw_max && !owned) {
+            return Ok(None);
+        }
+        let root = &self.root;
+        let validate = || {
+            if !permit() || policy(root, id)? != p { return Err(invalid()); }
+            floor(root, &p, node, target, target, false)
+        };
+        if validate().is_err() { return Ok(None); }
+        let submitted = self.journal.submit(root, &path, node, target, validate)?;
+        self.outcome(&path, node, target, submitted, Some).map(Some)
+    }
+
     /// Tighten only an owned, visible cap. A higher selection is not a request to raise it.
     pub fn sleep_cpu(&mut self, expected: &Policy, goal: i64, permit: impl Fn() -> bool) -> io::Result<Option<Outcome>> {
         let id = expected.id;

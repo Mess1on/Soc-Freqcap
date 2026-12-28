@@ -81,7 +81,11 @@ impl Sampler {
         let category=if daily {c.category(name)} else {None};
         self.sensors.set_classified(category.is_some());
         // Monitor 已按配置和场景计算过 PSI、电量与温控，不能用另一套历史算法覆盖。
-        let sample=self.sensors.step_prepared(&p.root,self.parsed.as_ref(),ts,off,daily,changed);
+        let mut sample=self.sensors.step_prepared(&p.root,self.parsed.as_ref(),ts,off,daily,changed);
+        if game && confirmed && !has_app_mode && !off && !boot && sample.stat_power=="handback" && c.enabled("FAS_ENABLED")
+            && c.opted("FAS_OBSERVE") && c.fields.get("FAS_OBSERVE")==Some("0") {
+            self.sensors.game_guards(&p.root,ts,&mut sample);
+        }
         let mut ai=[0;3];
         if daily && mode!=Mode::Full && !camera && !focus.overlay {
             let row=self.overrides.limits(name);
@@ -118,7 +122,15 @@ impl Sampler {
         }else{None};
         d.watch_panel(panel);
         d.sampled(p,&input,valid)?;
-        Ok(if d.current_scene()==Scene::Recovery {500}else{delay})
+        if d.current_scene()==Scene::Recovery {return Ok(500);}
+        // Budget from start to start, not a full sleep after several window queries.
+        if game {
+            if let Some(interval)=d.game_interval() {
+                let spent=mono_ms().saturating_sub(input.now).clamp(0,1000) as i32;
+                return Ok((interval-spent).max(80));
+            }
+        }
+        Ok(delay)
     }
 }
 
