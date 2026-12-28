@@ -15,7 +15,6 @@ pub(crate) struct Demand {
     pub prime: i32,
     pub pressure: u32,
     pub fallback: i32,
-    pub again: i32,
     pub below: bool,
 }
 
@@ -47,16 +46,17 @@ struct Fsm {
     streak: i32,
     estimate: i32,
     wait: i32,
-    tick: i64,
-    session: i64,
-    entered: i64,
+    // BOOTTIME, not observation counts. Foreground notifications and sampler
+    // cadence must not stretch or shorten Kin's real-time safety windows.
+    now_ms: i64,
+    session_ms: Option<i64>,
+    entered_ms: i64,
 }
 
 #[derive(Default)]
 struct Load {
     busy: i32,
     fallback: i32,
-    again: i32,
     below: bool,
     disputed: bool,
 }
@@ -68,21 +68,24 @@ impl Fsm {
         self.count = 0;
         self.fast = 0;
         self.wait = 0;
-        self.entered = self.tick;
+        self.entered_ms = self.now_ms;
     }
 
     fn desired(&mut self, c: &Config, x: Context, v: &Load, s: &Sample) -> i32 {
         if x.fg_changed { self.streak = 0; }
         let high = self.state >= HEAVY;
         let (heavy, moderate, some) = if v.busy < 0 {
-            (v.fallback >= 2200, v.fallback >= 1600, v.again >= 1600)
+            (v.fallback >= 2200, v.fallback >= 1600, v.fallback >= 1600)
         } else {
             self.estimate = if v.busy >= self.estimate { v.busy } else { (self.estimate + v.busy) / 2 };
             (self.estimate >= if high { 70 } else { 80 },
              self.estimate >= if self.state >= MOD { 45 } else { 60 }, self.estimate >= 50)
         };
-        let heavy = heavy || (c.psi_hi > 0 && s.psi_pct >= c.psi_hi);
-        let moderate = moderate || (c.psi_mod > 0 && s.psi_pct >= c.psi_mod);
+        // PSI measures relative contention, not absolute CPU demand. A single
+        // saturated thread still gets MOD via peak; it must not fake this floor.
+        let queued = v.busy >= 45;
+        let heavy = heavy || (queued && c.psi_hi > 0 && s.psi_pct >= c.psi_hi);
+        let moderate = moderate || (queued && c.psi_mod > 0 && s.psi_pct >= c.psi_mod);
         let gpu_heavy = s.gpu_busy >= if high { 65 } else { 80 };
         let by_gpu = !x.classified && s.gpu_busy >= 90;
         if by_gpu {
@@ -92,7 +95,8 @@ impl Fsm {
         }
         if by_gpu && self.streak >= 6 { return GAME; }
         if by_gpu || heavy || (gpu_heavy && some) {
-            let warm = self.tick - self.session < 23 && s.smart_temp < 60;
+            let warm = self.session_ms.is_some_and(|start| (0..45_000).contains(&(x.now_ms - start)))
+                && s.smart_temp < 60 && s.smart_temp < c.veto;
             if !warm && s.smart_temp >= c.temp_in { SUSTAIN } else { HEAVY }
         } else if moderate || gpu_heavy || (v.busy >= 0 && s.peak >= 85) {
             MOD
@@ -100,8 +104,8 @@ impl Fsm {
     }
 
     fn step(&mut self, c: &Config, x: Context, v: Load, s: &Sample) {
-        self.tick = self.tick.saturating_add(1);
-        if self.session == 0 { self.session = self.tick; }
+        self.now_ms = x.now_ms;
+        self.session_ms.get_or_insert(x.now_ms);
         self.wait = 0;
         let want = self.desired(c, x, &v, s);
         let exit = x.classified && self.state == GAME;
@@ -119,7 +123,7 @@ impl Fsm {
         }
         if want <= LIGHT && (MOD..SUSTAIN).contains(&self.state) && v.below {
             self.fast += 1;
-            if self.fast >= 2 {
+            if self.fast >= 2 && (self.state != HEAVY || self.now_ms - self.entered_ms >= 8_000) {
                 self.enter(want);
                 return;
             }
@@ -142,13 +146,13 @@ impl Fsm {
             window += i32::from(v.disputed);
         }
         let dwell = match self.state {
-            HEAVY => 4,
-            GAME => 13,
-            SUSTAIN if s.smart_temp >= c.temp_out => 90,
-            SUSTAIN => 12,
+            HEAVY => 8_000,
+            GAME => 25_000,
+            SUSTAIN if s.smart_temp >= c.temp_out => 180_000,
+            SUSTAIN => 24_000,
             _ => 0,
         };
-        if (!up && self.tick - self.entered < dwell) || self.count < window {
+        if (!up && self.now_ms - self.entered_ms < dwell) || self.count < window {
             self.wait = (window - self.count).max(1);
         } else {
             self.enter(want);
@@ -161,11 +165,19 @@ fn effective_temp(s: &Sample) -> i32 {
     if junction < 80 && s.skin_c > 5 { s.skin_c + 13 } else { junction }
 }
 
-fn safe_relief(c: &Config, s: &Sample) -> bool {
-    s.cpu_busy >= 0 && matches!(s.stat_power, "on" | "sensor")
-        && (0..c.temp_in).contains(&s.smart_temp) && s.adpf < 85
+// Kin scheduler: distinguish a queue from an isolated utilization spike.
+// Without PSI, require BOTH high weighted load and load1 >= 4.00.
+fn contended(s: &Sample, load1: i32) -> bool {
+    if s.psi_pct < 0 { return s.cpu_weighted >= 85 && load1 >= 400; }
+    s.psi_pct >= 20 && if s.cpu_weighted >= 0 { s.cpu_weighted >= 45 } else { load1 >= 400 }
+}
+
+fn safe_relief(c: &Config, s: &Sample, model: &Model) -> bool {
+    s.cpu_busy >= 0 && s.stat_power == "on" && (1..7_500).contains(&s.power_mw)
+        && (0..c.temp_in.min(c.veto)).contains(&s.smart_temp) && s.adpf < 85
         && s.temperature_milli < c.th_high * 1000 && s.capacity >= 0
-        && (!c.auto_batt || s.capacity > c.low)
+        && (c.th_protect == 0 || s.temperature_milli < c.th_protect * 1000)
+        && model.battery_floor(c, s) == 0
 }
 
 fn prime_step(previous: i32, busy: i32) -> i32 {
@@ -220,18 +232,21 @@ impl Smart {
         let load = Load {
             busy,
             fallback: d.fallback,
-            again: d.again,
             below: d.below,
             disputed: junction >= 100 && (6..47).contains(&s.skin_c),
         };
         self.fsm.step(c, x, load, s);
-        let pressure = d.pressure;
-        let safe = safe_relief(c, s);
-        if safe && (preheat || pressure != 0) && now >= self.cooldown {
+        let pressure = if contended(s, d.fallback) { d.pressure } else { 0 };
+        let request = if preheat { u32::MAX } else { pressure };
+        let safe = matches!(self.fsm.state, MOD | HEAVY) && safe_relief(c, s, &self.model);
+        // Expired, unsafe or previous-foreground relief cannot re-arm inside
+        // cooldown, migrate to a new domain or bypass thermal hold.
+        if !safe || x.fg_changed || now >= self.until { self.mask = 0; }
+        if safe && request != 0 && now >= self.cooldown {
             self.until = now.saturating_add(1500);
             self.cooldown = now.saturating_add(5000);
-        }
-        self.mask = if !safe || now >= self.until { 0 } else if preheat { u32::MAX } else { pressure };
+            self.mask = request;
+        } else { self.mask &= request; }
         self.previous = *s;
         self.last = Some(now);
         self.model.observe(c, x, s, self.fsm.state, pressure != 0);
@@ -252,12 +267,24 @@ impl Smart {
         if !x.daily {
             self.invalidate();
             self.model.cancel();
+            // Handback breaks a load streak, not the ongoing screen session.
+            // Never carry GAME or HEAVY evidence through a camera/listed game.
+            if !x.screen_off {
+                let session_ms = Some(self.fsm.session_ms.unwrap_or(x.now_ms));
+                let mut next = Fsm { now_ms: x.now_ms, session_ms, ..Fsm::default() };
+                if self.fsm.state == SUSTAIN {
+                    next.enter(SUSTAIN);
+                    next.entered_ms = self.fsm.entered_ms;
+                } else { next.enter(LIGHT); }
+                self.fsm = next;
+            }
             return;
         }
         if x.waking {
             self.invalidate();
+            self.fsm.now_ms = x.now_ms;
             self.fsm.enter(MOD);
-            self.fsm.session = self.fsm.tick;
+            self.fsm.session_ms = Some(x.now_ms);
         }
     }
 
@@ -280,7 +307,7 @@ impl Smart {
             s.peak = old.peak;
             s.gpu_busy = old.gpu_busy;
             s.smart_temp = effective_temp(s);
-            if !safe_relief(c, s) { self.mask = 0; }
+            if x.now_ms >= self.until || !safe_relief(c, s, &self.model) { self.mask = 0; }
         }
         s.fsm = self.fsm.state;
         s.prime = self.prime.unwrap_or(-1);
@@ -313,7 +340,7 @@ mod tests {
         let topology = || Topology { policies: &[], clusters: 0 };
         smart.begin(&c, x, &s);
         assert!(smart.needs_sample(x));
-        let d = Demand { busy: 20, prime: 20, pressure: 0, fallback: -1, again: -1, below: false };
+        let d = Demand { busy: 20, prime: 20, pressure: 0, fallback: -1, below: false };
         smart.project(&c, x, &mut s, topology(), Some(d), None);
         let initial = s.alpha;
         for (dt, avg, delta) in [(100, 499, 0), (200, 500, 50), (350, 2000, 100)] {
@@ -348,10 +375,92 @@ mod tests {
         let hot = Sample { smart_temp: 60, ..s };
         for _ in 0..3 { f.step(&c, x, Load { busy: 90, ..Load::default() }, &hot); }
         assert_eq!(f.state, SUSTAIN);
-        for _ in 0..89 { f.step(&c, x, Load::default(), &hot); }
+        for t in 1..=179 {
+            f.step(&c, Context { now_ms: t * 1000, ..x }, Load::default(), &hot);
+        }
         assert_eq!(f.state, SUSTAIN);
-        f.step(&c, x, Load::default(), &hot);
+        f.step(&c, Context { now_ms: 180_000, ..x }, Load::default(), &hot);
         assert_eq!(f.state, LIGHT);
+    }
+
+    #[test]
+    fn warmup_uses_elapsed_time_and_heat_bypasses_it() {
+        let c = Config::parse("STRATEGY=smart").unwrap();
+        let s = Sample { smart_temp: 55, ..Sample::default() };
+        let busy = || Load { busy: 90, ..Load::default() };
+        for dt in [1_500, 5_000] {
+            let mut f = Fsm::default();
+            for now_ms in (0..45_000).step_by(dt as usize) {
+                f.step(&c, Context { now_ms, ..Context::default() }, busy(), &s);
+                assert_ne!(f.state, SUSTAIN);
+            }
+            for (index, state) in [HEAVY, HEAVY, SUSTAIN].into_iter().enumerate() {
+                f.step(&c, Context { now_ms: 45_000 + index as i64 * dt, ..Context::default() }, busy(), &s);
+                assert_eq!(f.state, state);
+            }
+        }
+        let mut f = Fsm::default();
+        for now_ms in [100, 1500, 3000] {
+            f.step(&c, Context { now_ms, ..Context::default() }, busy(), &Sample { smart_temp: 60, ..s });
+        }
+        assert_eq!(f.state, SUSTAIN);
+    }
+
+    #[test]
+    fn queue_is_not_utilization_and_fallback_requires_evidence() {
+        let c = Config::parse("STRATEGY=smart").unwrap();
+        let mut f = Fsm::default();
+        let x = Context::default();
+        let mut s = Sample { psi_pct: 85, cpu_weighted: 44, ..Sample::default() };
+        for busy in [-1, 0, 12, 44] {
+            assert_eq!(f.desired(&c, x, &Load { busy, ..Load::default() }, &s), LIGHT);
+        }
+        assert_eq!(f.desired(&c, x, &Load { busy: 45, ..Load::default() }, &s), HEAVY);
+        assert!(!contended(&s, 700));
+        s.cpu_weighted = 45; s.psi_pct = 20;
+        assert!(contended(&s, -1));
+        s.cpu_weighted = -1;
+        assert!(!contended(&s, 399));
+        assert!(contended(&s, 400));
+        s.psi_pct = -1;
+        assert!(!contended(&s, 400));
+        s.cpu_weighted = 85;
+        assert!(!contended(&s, 399));
+        assert!(contended(&s, 400));
+        s.psi_pct = 19;
+        assert!(!contended(&s, 400));
+    }
+
+    #[test]
+    fn relief_vetoes_on_cached_frames_and_handback_breaks_streaks() {
+        let c = Config::parse("STRATEGY=smart").unwrap();
+        let mut smart = Smart::default();
+        smart.fsm.enter(MOD);
+        let mut x = Context { now_ms: 1000, daily: true, ..Context::default() };
+        let mut s = Sample { temperature_milli: 40_000, stat_power: "on", capacity: 70,
+            power_mw: 7499, psi_pct: 30, cpu_weighted: 70, cpu_busy: 55, ..Sample::default() };
+        let d = || Demand { busy: 70, prime: 70, pressure: 16, fallback: -1, below: false };
+        let topology = || Topology { policies: &[], clusters: 0 };
+        smart.project(&c, x, &mut s, topology(), Some(d()), None);
+        assert_eq!(s.relief_mask, 16);
+        x.now_ms += 100;
+        s.power_mw = 7500;
+        smart.project(&c, x, &mut s, topology(), None, None);
+        assert_eq!((s.relief_mask, smart.last_measurement()), (0, Some(1000)));
+        s.power_mw = 3000;
+        x.now_ms += 100;
+        smart.project(&c, x, &mut s, topology(), Some(d()), None);
+        assert_eq!(s.relief_mask, 0);
+        smart.fsm.enter(GAME);
+        smart.fsm.streak = 6;
+        smart.begin(&c, Context { daily: false, ..x }, &s);
+        assert_eq!((smart.fsm.state, smart.fsm.streak, smart.fsm.session_ms), (LIGHT, 0, Some(1000)));
+        smart.fsm.enter(SUSTAIN);
+        smart.begin(&c, Context { daily: false, now_ms: 6000, ..x }, &s);
+        assert_eq!((smart.fsm.state, smart.fsm.entered_ms), (SUSTAIN, 1200));
+        smart.begin(&c, Context { screen_off: true, ..x }, &s);
+        smart.begin(&c, Context { waking: true, now_ms: 9000, ..x }, &s);
+        assert_eq!((smart.fsm.state, smart.fsm.session_ms), (MOD, Some(9000)));
     }
 
     #[test]

@@ -198,7 +198,9 @@ impl Monitor {
         let now = now_ms / 1000;
         let active = daily && !screen_off;
         let changed = self.config.as_ref() != Some(c);
-        let edge = self.config.as_ref().is_some_and(|prev| prev.smart != c.smart);
+        // Startup with the screen on is not DEEP_IDLE. Initialize the same
+        // LIGHT baseline as an explicit cap -> smart transition.
+        let edge = self.config.as_ref().is_some_and(|prev| prev.smart) != c.smart;
         if changed && self.config.as_ref().is_some_and(|old| !old.same_environment(c)) {
             self.smart.model.adopt();
         }

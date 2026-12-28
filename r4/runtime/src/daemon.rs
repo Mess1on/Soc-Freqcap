@@ -75,6 +75,7 @@ fn metrics(out:&mut String, s:&sf_sensors::Sample) {
         s.stat_power,s.meter,s.covered_ms,s.off_ms,s.off_uah,s.energy_mj,s.covered_ms/1000);
     let _=writeln!(out,"smart_cpu={}\nsmart_gpu={}\nsmart_temp={}\nprime={}\nfsmw={}\nrelief={}",
         s.cpu_busy,s.gpu_busy,s.smart_temp,s.prime,s.wait,s.relief_mask);
+    let _=writeln!(out,"smart_cpu_weighted={}\nsmart_cpu_peak={}",s.cpu_weighted,s.peak);
     if let Some(t)=s.tuning {
         let _=writeln!(out,"fsm_bounds={}\nfsm_learn={}\nlearn_gen={}\nlearn_origin={}\nlearn_sessions={}\nlearn_observations={}\nlearn_note={}\nacnf={}\nconf_model={}",
             u8::from(t.bounds),u8::from(t.learn),t.generation,t.origin,t.sessions,t.observations,t.note,t.confidence,t.confidence);

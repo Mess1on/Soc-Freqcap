@@ -18,13 +18,14 @@ impl Sampler {
 
     fn collect(&mut self, root: &Root<'_>, c: &Config, x: Context, s: &mut Sample,
                check_half: bool) -> Demand {
-        let busy = self.cpu.sample(root, x.now_ms, c.interval, c.psi_mod, s);
+        let busy = self.cpu.sample(root, x.now_ms, c.interval, s);
         s.gpu_busy = root.gpu_busy();
-        // Preserve the two fallback observations used by the legacy FSM.
+        // load1 is a fallback (hundredths), never an extra read on the normal path.
+        let need_load = busy < 0 || (self.cpu.pressure != 0 &&
+            ((s.cpu_weighted < 0 && s.psi_pct >= 20) || (s.psi_pct < 0 && s.cpu_weighted >= 85)));
         Demand {
             busy, prime: self.cpu.prime, pressure: self.cpu.pressure,
-            fallback: if busy < 0 { root.load() } else { -1 },
-            again: if busy < 0 { root.load() } else { -1 },
+            fallback: if need_load { root.load() } else { -1 },
             below: busy >= 0 && s.peak < 70 && check_half && self.cpu.below_half(root),
         }
     }

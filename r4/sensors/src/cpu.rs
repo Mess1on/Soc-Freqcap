@@ -61,6 +61,7 @@ pub(crate) struct Cpu {
     prev: [Counter; N],
     at: Option<i64>,
     weight: [i32; N],
+    retry_weights_ms: i64,
     pub policies: Vec<Policy>,
     pub clusters: usize,
     pub prime: i32,
@@ -107,7 +108,7 @@ impl Cpu {
         })
     }
 
-    pub fn sample(&mut self, root: &Root<'_>, now: i64, interval: i64, psi_mod: i32, s: &mut Sample) -> i32 {
+    pub fn sample(&mut self, root: &Root<'_>, now: i64, interval: i64, s: &mut Sample) -> i32 {
         self.pressure = 0;
         self.prime = -1;
         let Some(text) = root.read("proc/stat", 1024 * 1024) else { self.at = None; return -1 };
@@ -116,19 +117,29 @@ impl Cpu {
         let old = std::mem::replace(&mut self.prev, values);
         let Some(last) = self.at.replace(now) else { return -1 };
         if !(1..=interval.max(5) * 2000).contains(&(now - last)) { return -1; }
+        if now >= self.retry_weights_ms {
+            self.retry_weights_ms = now.saturating_add(60_000);
+            for w in &mut self.weight { *w = (*w).max(0); }
+        }
         let mut sums = [0; N];
         let mut counts = [0; N];
         let (mut weighted, mut weights, mut complete) = (0, 0, true);
         for (id, val) in values.iter().enumerate() {
-            let Some(load) = val.load(old[id]) else { continue };
+            let Some(load) = val.load(old[id]) else {
+                // Do not claim an all-core weighted sample on a hotplug edge.
+                if val.total != 0 || old[id].total != 0 { complete = false; }
+                continue;
+            };
             let pol = root.policy_link(id).or_else(|| {
                 self.policies.iter().find(|p| p.members & (1 << id) != 0).map(|p| p.id)
             });
-            let Some(pol) = pol else { continue };
+            let Some(pol) = pol else { complete = false; continue };
             sums[pol] += load;
             counts[pol] += 1;
             s.peak = s.peak.max(load);
-            if load >= 90 || (load >= 65 && psi_mod > 0 && s.psi_pct >= psi_mod) {
+            // Candidate domains only; the policy still needs absolute demand,
+            // a real stall, safe power and thermal headroom before relief.
+            if load >= 65 {
                 self.pressure |= 1 << pol;
             }
             if self.weight[id] == 0 {
@@ -145,13 +156,46 @@ impl Cpu {
         if let Some(p) = self.policies.iter().find(|p| p.tier == 0 && counts[p.id] > 0) {
             self.prime = sums[p.id] / counts[p.id];
         }
-        s.cpu_busy.max(s.cpu_weighted).max(if s.peak >= 85 { 60 } else { 0 })
+        // Kin uses capacity × busy, not frequency and not max(avg, weighted).
+        // A single hot thread is handled separately by the moderate-state guard.
+        if s.cpu_weighted >= 0 { s.cpu_weighted } else { s.cpu_busy }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capacity_is_primary_and_partial_samples_revert_to_mean() {
+        use std::fs;
+        let dir = std::env::temp_dir().canonicalize().unwrap().join(format!("sf-capacity-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        fs::create_dir(dir.join("proc")).unwrap();
+        for id in [0, 4] {
+            fs::create_dir_all(dir.join(format!("{BASE}/cpu{id}"))).unwrap();
+            let policy = dir.join(format!("{BASE}/cpufreq/policy{id}"));
+            fs::create_dir_all(&policy).unwrap();
+            fs::write(policy.join("cpuinfo_max_freq"), if id == 0 { "2000000" } else { "3302400" }).unwrap();
+        }
+        fs::write(dir.join(format!("{BASE}/cpu0/cpu_capacity")), "256").unwrap();
+        let root = Root::new(&dir).unwrap();
+        let mut cpu = Cpu::default();
+        cpu.discover(&root);
+        let mut read = |n: i32, lines: &str| {
+            fs::write(dir.join("proc/stat"), lines).unwrap();
+            let mut s = Sample::default();
+            let demand = cpu.sample(&root, i64::from(n) * 2000, 60, &mut s);
+            (demand, s.cpu_busy, s.cpu_weighted)
+        };
+        assert_eq!(read(0, "cpu0 10 0 0 10\ncpu4 10 0 0 10"), (-1, -1, -1));
+        assert_eq!(read(1, "cpu0 90 0 0 30\ncpu4 30 0 0 90"), (50, 50, -1));
+        fs::write(dir.join(format!("{BASE}/cpu4/cpu_capacity")), "1024").unwrap();
+        assert_eq!(read(31, "cpu0 170 0 0 50\ncpu4 50 0 0 170"), (32, 50, 32));
+        assert_eq!(read(32, "cpu0 190 0 0 130\ncpu4 130 0 0 190"), (68, 50, 68));
+        assert_eq!(read(33, "cpu0 210 0 0 210"), (20, 20, -1));
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn differential_excludes_iowait_offline_and_counter_reset() {

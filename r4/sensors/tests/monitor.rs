@@ -37,7 +37,9 @@ fn smart_keeps_hard_percentages_and_rearms_on_wake() {
         assert_eq!((s.smart_temp, s.gpu_busy, s.psi_steps), (50, 90, 0));
         assert!(s.smart_gpu <= 21 && s.smart_cpu[0] <= 33);
         if at == 5000 {
-            assert_eq!((s.fsm, s.smart_gpu, s.smart_cpu[0]), (3, 21, 33));
+            // No CPU counters in this mirror. High PSI plus GPU-only work on
+            // a classified non-game is MOD, not evidence of whole-chip HEAVY.
+            assert_eq!((s.fsm, s.smart_gpu, s.smart_cpu[0]), (2, 21, 33));
             assert_eq!(s.smart_max_khz[4], 3_302_400 * 33 / 100);
         }
     }
@@ -69,7 +71,9 @@ fn topology_and_percentage_curves() {
     let root = mirror();
     let cfg = "STRATEGY=smart\nFSM_BOUNDS=0\nCPU_PCT_BIG=46\nCPU_PCT_LITTLE=51";
     let s = Monitor::default().step(&root, cfg, 1000, false, true, false);
-    assert_eq!((s.fsm, s.smart_cpu[0], s.smart_cpu[3]), (0, 18, 28));
+    assert_eq!((s.fsm, s.smart_cpu[0], s.smart_cpu[3]), (1, 27, 38));
+    let sleep = Monitor::default().step(&root, cfg, 1000, true, true, false);
+    assert_eq!((sleep.fsm, sleep.smart_cpu[0], sleep.smart_cpu[3]), (0, 18, 28));
 }
 
 #[test]

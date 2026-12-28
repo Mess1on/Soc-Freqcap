@@ -76,11 +76,18 @@ impl Model {
     }
 
     pub fn battery(&mut self, c: &Config, s: &Sample) {
-        if s.charging || (self.low && s.capacity >= 40) {
+        // Unlike upstream, the local UI accepts a low threshold up to 95.
+        // Never toggle the latch every sample inside overlapping thresholds.
+        if s.charging || s.capacity >= 40.max(c.low + 1) {
             self.low = false;
         } else if (0..=c.low).contains(&s.capacity) {
             self.low = true;
         }
+    }
+
+    pub fn battery_floor(&self, c: &Config, s: &Sample) -> i32 {
+        if !c.auto_batt || !self.low || s.charging { 0 }
+        else if (0..=c.crit).contains(&s.capacity) { 900 } else { 800 }
     }
 
     pub fn snapshot(&self, c: &Config, s: &Sample) -> Tuning {
@@ -195,9 +202,7 @@ impl Model {
         let junction = s.temperature_milli / 1000;
         if c.learn {
             a = 500 + self.offset * self.weight(c) / 1000 + c.bias;
-            if self.low {
-                a = a.max(if (0..=c.crit).contains(&s.capacity) { 900 } else { 800 });
-            }
+            a = a.max(self.battery_floor(c, s));
             let td = if s.skin_c < 6 { junction } else if junction >= 100 { (s.skin_c + 13).max(60) }
                 else { s.skin_c + 13 };
             let veto = td >= c.veto;
@@ -217,7 +222,10 @@ impl Model {
             }
         }
         if c.charge_saver && s.charging { a += 100; }
-        if c.cool_perf && (1..=42).contains(&junction) && s.fsm <= 1 { a -= 50; }
+        // A cool junction must not undo low-battery or hot-skin floors.
+        if c.cool_perf && (1..=42).contains(&junction) && s.fsm <= 1
+            && self.battery_floor(c, s) == 0 && !s.charging_hot() && s.smart_temp < c.veto
+        { a -= 50; }
         a.clamp(0, 1000)
     }
 
@@ -267,6 +275,41 @@ impl Model {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cool_perf_cannot_undo_low_battery_or_thermal_floors() {
+        let c = Config::parse("STRATEGY=smart\nCOOL_PERF=1").unwrap();
+        let mut m = Model::default();
+        let mut s = Sample { temperature_milli: 39_000, smart_temp: 39, fsm: 1, ..Sample::default() };
+        let x = Context::default();
+        for (capacity, alpha) in [(20, 800), (10, 900), (-1, 800), (39, 800), (40, 450)] {
+            s.capacity = capacity;
+            m.battery(&c, &s);
+            assert_eq!(m.alpha(None, &c, x, &s), alpha);
+        }
+        s.capacity = 8;
+        m.battery(&c, &s);
+        let off = Config::parse("AUTO_BATT=0").unwrap();
+        assert_eq!(m.alpha(None, &off, x, &s), 450);
+        s.charging = true;
+        s.capacity = -1;
+        s.battery_temp_deci_c = 415;
+        m.battery(&c, &s);
+        assert_eq!(m.alpha(None, &c, x, &s), 800);
+        s.charging = false;
+        s.skin_c = 47;
+        s.smart_temp = 60;
+        assert_eq!(m.alpha(None, &c, x, &s), 700);
+        let custom = Config::parse("BATT_LOW=55").unwrap();
+        s.capacity = 50;
+        for _ in 0..5 {
+            m.battery(&custom, &s);
+            assert_eq!(m.battery_floor(&custom, &s), 800);
+        }
+        s.capacity = 56;
+        m.battery(&custom, &s);
+        assert_eq!(m.battery_floor(&custom, &s), 0);
+    }
 
     #[test]
     fn provenance_counts_completed_sessions_and_decays_evidence() {
