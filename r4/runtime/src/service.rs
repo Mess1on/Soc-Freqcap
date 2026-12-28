@@ -34,6 +34,8 @@ pub(crate) struct Sampler {
 }
 impl Sampler {
     pub(crate) fn observe(&mut self,p:&Paths,d:&mut Daemon)->io::Result<i32> {
+        if !d.sleep_valid(p) { d.end_sleep(p,"before_sample")?; }
+        let verify_idle=d.idle_changed(p);
         let now=mono_ms();
         let gaming=d.current_scene()==Scene::Game;
         // During the short no-write gap, bypass negative look-up caching.
@@ -53,7 +55,7 @@ impl Sampler {
         }
         let acc=c.fields.on("FG_ACC",true);
         self.foreground.set_acc(acc);
-        let focus=self.foreground.sample_with_game(&p.root,now,held,|name|c.is_game(name));
+        let focus=self.foreground.sample_with_game(&p.root,now,held || verify_idle,|name|c.is_game(name));
         let changed=self.previous.0!=focus.package || self.previous.1!=focus.screen_on;
         if changed {self.previous=(focus.package.clone(),focus.screen_on);}
         let name=focus.package.as_deref().unwrap_or_default();
@@ -110,7 +112,12 @@ impl Sampler {
         }else{self.idle_cycles=0;if game {410}else{350}};
         // Keep the existing failure-count semantics when the config changes
         // while slow foreground/sensor reads are in progress.
-        d.sampled(p,&input,Config::identity(p)==identity)?;
+        let valid=Config::identity(p)==identity;
+        let panel=if valid && c.fields.on("DEEP_SLEEP_FREQ",false) && input.screen==Some(false) && input.sample.stat_power=="off" {
+            self.foreground.dark_panel(&p.root)
+        }else{None};
+        d.watch_panel(panel);
+        d.sampled(p,&input,valid)?;
         Ok(if d.current_scene()==Scene::Recovery {500}else{delay})
     }
 }
@@ -147,14 +154,25 @@ pub(crate) fn run(p:&Paths)->io::Result<()> {
             let mut left=delay;
             while !daemon.stopping() {
                 let part=left.min(1600);
+                let sleeping=daemon.sleeping();
                 daemon.idle_once(p,part)?;
+                if sleeping && !daemon.sleeping() {
+                    sampler.sleep_events.observe(p,None,false);
+                    break;
+                }
                 if delay<=1600 || daemon.stopping() {break;}
                 // Deep sleep must exit on power even with CHG_UNCAP disabled.
                 // Reuse this sample for the cap patrol rather than probing twice.
                 let plugged=sf_sensors::charging_now(&p.root);
                 if plugged==Some(true) {sampler.sleep_events.observe(p,Some(false),true);}
-                if daemon.patrol_due(p,plugged) {break;}
+                if daemon.patrol_due(p,plugged) || daemon.idle_changed(p) {break;}
                 if !sampler.foreground.still_dark(&p.root,mono_ms()) {
+                    daemon.end_sleep(p,"screen")?;
+                    sampler.sleep_events.observe(p,None,false);
+                    break;
+                }
+                if daemon.sleeping() && !sampler.foreground.deep_idle() {
+                    daemon.end_sleep(p,"idle_exit_or_busy")?;
                     sampler.sleep_events.observe(p,None,false);
                     break;
                 }

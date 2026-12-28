@@ -56,14 +56,14 @@ case "$(getprop ro.build.version.sdk 2>/dev/null)" in
   *) [ "$(getprop ro.build.version.sdk)" -ge 29 ] || abort '需要 Android 10 或更新系统' ;;
 esac
 set_perm "$MODPATH/socfreqd" 0 0 0755
-[ "$("$MODPATH/socfreqd" version 2>/dev/null)" = 'socfreqd 2.6 R3 Down Only' ] || abort 'ARM64 守护无法启动；原有配置未变更'
+[ "$("$MODPATH/socfreqd" version 2>/dev/null)" = 'socfreqd 2.6 R4 Preview 4' ] || abort 'ARM64 守护无法启动；原有配置未变更'
 for _root in /data/adb/modules /data/adb/ap/modules /data/adb/ksu/modules /data/adb/modules_update /data/adb/ap/modules_update; do
   _ktu=$_root/powerd_freqcap
   if [ -d "$_ktu" ] && [ ! -f "$_ktu/disable" ] && [ ! -f "$_ktu/remove" ]; then
     abort '请先在管理器停用 KTU 动态智能限频，再安装本模块，避免两套守护同时写频率'
   fi
 done
-ui_print '  预览版 App 2.6.12 · CPU/GPU 超限下压 · 请重启生效'
+ui_print '  预览版 App 2.6.12 · CPU/GPU 超限下压 · 受控热更新可用，管理器刷入按提示重启'
 # 提示
 MODEL="$(getprop ro.product.model 2>/dev/null)"
 . "$MODPATH/scripts/soc_preset.sh"
@@ -81,7 +81,7 @@ ui_print ""
 ui_print "  配置：/data/adb/soc_freqcap/socfreq.conf"
 ui_print "  名单：/data/adb/soc_freqcap/games.txt"
 ui_print "  日志：/data/adb/soc_freqcap/socfreqd.log"
-ui_print "  深度睡眠新装默认开启，可在独立 App 的「睡眠」页关闭"
+ui_print "  深度睡眠新装默认开启；Standby 深睡 SoC 降频默认关闭，可在 App 的「应用 → 休眠」选择"
 ui_print "  （都在模块目录之外，升级模块不会覆盖你的改动）"
 ui_print ""
 ui_print "  请在模块管理器中安装并重启，勿与其他限频守护同时运行"
@@ -619,4 +619,4 @@ ui_print "  $install_msg"
 
 # A disable marker does not stop a legacy KTU process until reboot.
 unset MODULE_HOT_INSTALL_REQUEST MODULE_HOT_RUN_SCRIPT
-ui_print "  安装完成：请重启后打开 Soc智能限频，点连接本机模块。"
+ui_print "  安装完成：同系列受控热更新可不重启；首次安装/管理器要求待生效目录请按提示重启。"

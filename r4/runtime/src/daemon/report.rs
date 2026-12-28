@@ -71,7 +71,7 @@ impl Report {
         let (plan, device, submitted, progress) = match action {
             ControlAction::Hold => (0, "inactive", false, "hold"),
             ControlAction::Handoff => (0, "inactive", false, "inactive"),
-            ControlAction::Apply => (self.plan, self.device.map_or("skipped", label),
+            ControlAction::Apply | ControlAction::Standby => (self.plan, self.device.map_or("skipped", label),
                                      self.submitted, self.progress(max, result)),
         };
         let sent = u8::from(submitted);

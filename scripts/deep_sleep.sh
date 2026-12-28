@@ -53,7 +53,7 @@ DS_SCAN_META=$CONF_DIR/run/freeze.meta
 DS_SCAN_CAND=$CONF_DIR/run/freeze.cand
 DS_EVENT_TMP=$CONF_DIR/run/ds_event.tmp
 DS_EVENT_FIFO=$CONF_DIR/run/ds_event.fifo
-# 深睡只做 Doze，不碰 CPU 频率/调度。
+# 脚本只发布本轮 IDLE 的核验结果，频率写入和恢复只由主守护执行。
 # nice= 不碰；push= 只放行指定进程（pkg[:proc]）并注入 Doze 白名单。
 DS_OPS_LEDGER=$CONF_DIR/run/ops.saved
 # 白名单应用的 appops 账本：格式 pkg|op|old。
@@ -155,10 +155,12 @@ log_ds() {
 
 atomic_write() {
     local f="$1" perm="$2"
-    cat >"$f.tmp" 2>/dev/null || return 1
-    mv -f "$f.tmp" "$f" 2>/dev/null || return 1
-    chmod "$perm" "$f" 2>/dev/null
-    return 0
+    # 管理器可能继承 umask 000；在发布前收紧权限，避免守护读到可写的租约。
+    (umask 077; cat >"$f.tmp") 2>/dev/null &&
+        chmod "$perm" "$f.tmp" 2>/dev/null &&
+        mv -f "$f.tmp" "$f" 2>/dev/null && return 0
+    rm -f "$f.tmp" 2>/dev/null
+    return 1
 }
 
 # ============================ 基础检测 ========================================
@@ -204,7 +206,7 @@ ds_dumpsys_awake() {
             /Permission Denial|SecurityException|DUMP TIMEOUT/ { bad=1 }
             # 只认当前唤醒锁，不匹配历史日志。通话、导航和共享任务交给系统。
             s ~ /^mproximitypositive[:=]true$/ || s ~ /^proximity_screen_off_wake_lock/ ||
-              (s ~ /^partial_wake_lock/ && s ~ /telecom|incall|voip|navigation|navigat|gnss|gpsprovider|tether|hotspot|mediaprojection/) { busy=1 }
+              (s ~ /^partial_wake_lock/ && s ~ /telecom|incall|voip|navigation|navigat|gnss|gpsprovider|tether|hotspot|mediaprojection|wifidisplay|miracast|screencast/) { busy=1 }
             s ~ /^(mwakefulness|minteractive|mscreenon|mscreenstate|displaypower:state)[:=]/ {
                 wake=(s ~ /^mwakefulness[:=]/)
                 sub(/^[^=]+=/,"",s); sub(/^[^:]+:/,"",s); sub(/[,;].*/,"",s)
@@ -784,14 +786,16 @@ ds_idle_clear() {
 
 # 仅在本轮验证通过后原子替换；不用墙钟，也不在正常续期之间删除信号。
 ds_idle_publish() {
-    local up rest
+    local up rest start boot
     if [ "$ds_active:$ds_verified:$ds_unforce_pending" = 1:1:0 ] &&
        { [ "$ds_alarm_status" = clear ] || [ "$ds_alarm_status" = future ]; } &&
        read -r up rest < /proc/uptime; then
         up=${up%%.*}
         case "$up" in
             ''|*[!0-9]*) ;;
-            *) if printf '%s %s\n' "$$" "$up" | atomic_write "$DS_IDLE_FILE" 0644; then
+            *) start=$(ds_proc_start "$$"); boot=$(ds_boot_id)
+               if [ -n "$start" ] && [ -n "$boot" ] &&
+                  printf 'idle-v1 %s %s %s %s %s %s\n' "$$" "$start" "$boot" "$up" "$ds_doze_sent" "$ds_alarm_status" | atomic_write "$DS_IDLE_FILE" 0600; then
                    ds_idle=1
                    return 0
                fi ;;
@@ -1013,17 +1017,34 @@ ds_media_playing() {
             if (ambiguous) exit 7
         }'
     rc=$?
-    [ "$rc" = 7 ] || return "$rc"
-    # 部分系统保留无状态媒体会话。只认活动播放器清单，不扫描历史 started 事件。
+    # 无媒体会话不代表没有通话、音频导航或直接播放的播放器。
+    case "$rc" in 0|7) ;; *) return "$rc" ;; esac
     ds_probe_stream dumpsys audio | LC_ALL=C awk '
         /Permission Denial|SecurityException|DUMP TIMEOUT/ { bad=1 }
-        /^[ \t]*-? *(Actual|Requested) mode *= *MODE_(IN_CALL|IN_COMMUNICATION|RINGTONE|CALL_SCREENING|COMMUNICATION_REDIRECT|CALL_REDIRECT)/ { bad=1 }
+        { s=tolower($0); gsub(/[ \t\r]/,"",s) }
+        s ~ /^-?((actual|requested)mode|mmode)[:=](mode_(in_call|in_communication|ringtone|call_screening|communication_redirect|call_redirect)|[1-6])$/ { bad=1 }
         /^[ \t]*players:[ \t]*$/ { if (started) bad=1; started=1; next }
         started && !done && /ducked players piids:/ { done=1; next }
         started && !done && /[^ \t]/ {
             if ($0 !~ /AudioPlaybackConfiguration piid:/ || $0 !~ / state:(idle|stopped|paused|released)([ \t]|$)/) bad=1
         }
         END { if ($0!="__ds_probe_rc=0" || !done || bad) exit 1 }'
+}
+
+# 只查看服务当前的共享/投屏状态，不匹配历史。读不全就让系统自行 Doze。
+ds_sharing_clear() {
+    ds_probe_stream dumpsys tethering | LC_ALL=C awk '
+        /Permission Denial|SecurityException|DUMP TIMEOUT/ { bad=1 }
+        /^[ \t]*Tether state:/ { state=1; next }
+        state && /^[ \t]*[^ \t]+ - (Available|Unavailable)State - / { next }
+        state && /^[ \t]*Upstream wanted: *false[ \t]*$/ { state=0; done=1; next }
+        state && /[^ \t]/ { bad=1 }
+        END { if ($0!="__ds_probe_rc=0" || !done || bad) exit 1 }' || return 1
+    ds_probe_stream dumpsys media_projection | LC_ALL=C awk '
+        { s=tolower($0); gsub(/[ \t\r]/,"",s) }
+        s ~ /^mediaprojection[:=]/ { sub(/^mediaprojection[:=]/,"",s); pending=1 }
+        pending && length(s) { if (s=="null" || s=="none") empty=1; else bad=1; pending=0 }
+        END { if ($0!="__ds_probe_rc=0" || !empty || bad || pending) exit 1 }'
 }
 
 # ============================ 后台冻结 ========================================
@@ -1349,7 +1370,7 @@ ds_doze_check() {
         *) ds_doze_yield system; return $? ;;
     esac
     media_read=1
-    if ! media=$(ds_media_playing) || ds_game_active; then ds_doze_yield busy; return $?; fi
+    if ! media=$(ds_media_playing) || ds_game_active || ! ds_sharing_clear; then ds_doze_yield busy; return $?; fi
     if ds_screen_on verify || { ds_charging; [ $? != 1 ]; }; then
         ds_exit "亮屏、充电或状态未知"; ds_screen_off_ts=0; return 1
     fi
@@ -1374,8 +1395,10 @@ ds_doze_check() {
         [ "$ds_doze_step" -ge 3 ] || ds_doze_step=$((ds_doze_step + 1))
     fi
     ds_phase=idle; ds_verified=1
-    if [ "$previous" != idle ]; then log_ds "已确认深度空闲（模块请求=$ds_doze_sent，闹钟=$ds_alarm_status）"; fi
     ds_idle_publish
+    if [ "$previous" != idle ] || [ "$due" = 1 ]; then
+        log_ds "已确认深度空闲（deep=IDLE，dsidle=$ds_idle，模块请求=$ds_doze_sent，闹钟=$ds_alarm_status）"
+    fi
     return 0
 }
 
@@ -1635,6 +1658,7 @@ dsactive=$ds_active
 dsidle=$ds_idle
 dsalarm=$ds_alarm_status
 dsphase=$ds_phase
+dsforce=$ds_doze_sent
 wcsince=$ds_wcsince
 dsw=$dsw
 dswc=$dswc"

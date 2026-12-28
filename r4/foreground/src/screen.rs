@@ -29,12 +29,27 @@ fn wakefulness(s: &str) -> Option<bool> {
     }
 }
 
-fn power(root: &Root) -> Option<bool> {
-    let mut state = None;
-    let success = Query::Power.run(root, |s| {
-        if state.is_none() { state = wakefulness(s); }
-    });
-    state.filter(|_| success)
+fn power(root: &Root, panel: Option<&DarkPanel>) -> (Option<bool>, bool) {
+    let (mut state, mut idle, mut veto) = (None, false, false);
+    let success = Query::Power.guarded(root, |s| {
+        if let Some(lit) = wakefulness(s) { state = Some(lit || state == Some(true)); }
+        if let Some((key, val)) = s.split_once(['=', ':']) {
+            match (key.trim(), val.trim()) {
+                ("mDeviceIdleMode", "true" | "1") => idle = true,
+                ("mDeviceIdleMode", "false" | "0") => {},
+                ("mDeviceIdleMode", _) => veto = true,
+                ("mIsPowered" | "mProximityPositive" | "mInteractive", "true" | "1") => veto = true,
+                _ => {}
+            }
+        }
+        if s.starts_with("PROXIMITY_SCREEN_OFF_WAKE_LOCK") { veto = true; }
+        if s.starts_with("PARTIAL_WAKE_LOCK") {
+            let lock = s.to_ascii_lowercase();
+            veto |= ["telecom", "incall", "voip", "navigat", "gnss", "gpsprovider", "tether", "hotspot",
+                     "mediaprojection", "wifidisplay", "miracast", "screencast"].iter().any(|tag| lock.contains(tag));
+        }
+    }, || panel.is_none_or(DarkPanel::dark));
+    (state.filter(|_| success), success && idle && !veto && state == Some(false))
 }
 
 #[derive(Default)]
@@ -45,6 +60,7 @@ pub(crate) struct Screen {
     ticks: u8,
     last_raw: Option<bool>,
     pub on: Option<bool>,
+    pub deep: bool,
 }
 
 impl Screen {
@@ -52,6 +68,7 @@ impl Screen {
         self.checked = None;
         self.selected = None;
         self.on = None;
+        self.deep = false;
     }
 
     fn signal(&mut self, root: &Root) -> Option<bool> {
@@ -75,6 +92,15 @@ impl Screen {
         }
         None
     }
+
+    pub fn dark_panel(&self, root: &Root) -> Option<DarkPanel> {
+        if self.on != Some(false) || self.last_raw != Some(false) || self.mismatch != 0 { return None; }
+        let path = self.selected.as_deref()?;
+        let panel = DarkPanel { file: root.file(path).ok()?, blank: path.ends_with("/blank") };
+        panel.dark().then_some(panel)
+    }
+
+    pub fn deep_idle(&self) -> bool { self.deep && self.on == Some(false) }
 
     pub fn changed(&self, root: &Root) -> bool {
         self.selected.as_ref().is_some_and(|path| read(root, path) != self.last_raw)
@@ -104,8 +130,6 @@ impl Screen {
         let (period, max_ticks) = match (raw, self.on) {
             (Some(true), Some(true)) => (60_000, 60),
             (Some(false), Some(false)) => (10_000, 6),
-            // When a source disappears, query immediately once. Repeated
-            // ticks lacking a panel must not start a power RPC per tick.
             (None, _) => (1_000, 6),
             _ => (1_000, 1),
         };
@@ -113,7 +137,9 @@ impl Screen {
         if force || due || raw != self.last_raw || self.ticks >= max_ticks {
             self.checked = Some(now);
             self.ticks = 0;
-            let answer = power(root);
+            let panel = self.dark_panel(root);
+            let (answer, deep) = power(root, panel.as_ref());
+            self.deep = deep;
             // A transition while the service was answering cannot certify
             // darkness. Let the next sample re-read both sources.
             if self.selected.as_ref().is_some_and(|path| read(root, path) != raw) {
@@ -131,6 +157,32 @@ impl Screen {
         }
         self.last_raw = raw;
         self.on
+    }
+}
+
+/// A verified, already-open panel. Wake hints can only revoke a lease. On
+/// kernels without sysfs_notify, pread is the bounded, RPC-free fallback.
+pub struct DarkPanel { file: std::fs::File, blank: bool }
+impl DarkPanel {
+    pub fn dark(&self) -> bool {
+        use std::os::unix::fs::FileExt;
+        let mut bytes = [0; 32];
+        let Ok(n) = self.file.read_at(&mut bytes, 0) else { return false };
+        let Ok(s) = std::str::from_utf8(&bytes[..n]) else { return false };
+        if self.blank { matches!(s.trim(), "1" | "2" | "3" | "4") } else { s.trim() == "0" }
+    }
+
+    pub fn wait_dark(&self, delay: i32) -> bool {
+        use std::os::fd::AsRawFd;
+        let mut fd = libc::pollfd { fd: self.file.as_raw_fd(), events: libc::POLLPRI, revents: 0 };
+        let mut left = delay.max(0);
+        while left > 0 {
+            let part = left.min(120);
+            // SAFETY: fd is initialized and the panel file remains open throughout poll.
+            if unsafe { libc::poll(&mut fd, 1, part) } != 0 || !self.dark() { return false; }
+            left -= part;
+        }
+        self.dark()
     }
 }
 

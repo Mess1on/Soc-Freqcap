@@ -1230,3 +1230,77 @@ fn stale_boot_rows_are_audited_without_writing_on_claim() -> io::Result<()> {
 }
 
 include!("integration_app_priority.rs");
+
+// Run the coordinator and its real ledger against isolated sysfs/proc fixtures.
+#[test]
+fn standby_requires_fresh_doze_and_releases_before_foreground_lookup() -> io::Result<()> {
+    const BL: &str = "sys/class/backlight/panel0-backlight/brightness";
+    const POWER: &str = "dev/soc_freqcap/dumpsys_power";
+    const LEASE: &str = "data/adb/soc_freqcap/run/ds_idle";
+    const BOOT: &str = "11111111-2222-3333-4444-555555555555";
+    for exit in ["wake", "disabled", "worker", "external", "plugged", "off_by_default"] {
+        let m = Mirror::kin()?;
+        let enabled = exit != "off_by_default";
+        let raw = format!("{CONF}SCREEN_POLICY=cap\n");
+        if enabled { fs::write(m.0.config(), format!("{raw}DEEP_SLEEP_FREQ=1\n"))?; }
+        m.put(&G.replace("max_gpuclk", "gpu_available_frequencies"), "900000000 600000000 500000000 300000000")?;
+        m.put(&G.replace("max_gpuclk", "gpuclk"), "300000000")?;
+        m.put("data/adb/soc_freqcap/dsleep.conf", "enable=1\n")?;
+        m.put("data/adb/soc_freqcap/run/dsleep.pid", "92299\n")?;
+        m.put("proc/92299/stat", &format!("92299 (sh) S {}234\n", "0 ".repeat(18)))?;
+        m.put("proc/92299/cmdline", "sh\0/data/adb/modules/soc_freqcap/scripts/deep_sleep.sh\0")?;
+        m.put(WM, "mCurrentFocus=Window{a u0 dev.daily/.Main}\n")?;
+        let mut d = Daemon::claim(&m.0)?;
+        let mut s = crate::service::Sampler::default();
+        let lit = m.observe(&mut d, &mut s)?;
+        contains_all(&lit, &[if enabled {"standby_enabled=1"} else {"standby_enabled=0"}]);
+        m.put(BL, "0\n")?;
+        m.put(POWER, "mWakefulness=Dozing\nmLightDeviceIdleMode=true\nmDeviceIdleMode=false\n")?;
+        contains_all(&m.observe(&mut d, &mut s)?, &["soff_keep=1", "standby_active=0"]);
+        m.check("1900800", "2112000", "600000000");
+        // Worker timestamps are whole BOOTTIME seconds, strictly after screen-off.
+        std::thread::sleep(std::time::Duration::from_millis(1020));
+        let now = crate::service::elapsed_ms()/1000;
+        let publish = |start, alarm: &str| m.put(LEASE, &format!("idle-v1 92299 {start} {BOOT} {now} 0 {alarm}\n"));
+        publish(234, "future")?;
+        assert_eq!(d.idle_changed(&m.0), enabled);
+        contains_all(&m.observe(&mut d, &mut s)?, &["standby_active=0"]);
+        m.put(POWER, "mWakefulness=Asleep\nmDeviceIdleMode=true\n")?;
+        for (start, alarm) in [(233,"future"), (234,"soon"), (234,"unknown")] {
+            publish(start, alarm)?;
+            assert!(!m.observe(&mut d, &mut s)?.contains("standby_active=1"));
+        }
+        publish(234, "clear")?;
+        let deep = m.observe(&mut d, &mut s)?;
+        if !enabled {
+            contains_all(&deep, &["standby_active=0", "control_action=hold"]);
+            m.check("1900800", "2112000", "600000000");
+            assert!(!m.0.runtime.join("sleep.log").exists());
+            d.finish()?;
+            continue;
+        }
+        contains_all(&deep, &["standby_active=1", "control_action=standby", "cap_cpu_writes=4", "cap_gpu_writes=2"]);
+        m.check("1536000", "1632000", "500000000");
+        publish(234, "future")?;
+        contains_all(&m.observe(&mut d, &mut s)?, &["standby_active=1", "control_action=hold", "cap_cpu_writes=4"]);
+        match exit {
+            "wake" => m.put(BL, "120\n")?,
+            "disabled" => fs::write(m.0.config(), &raw)?,
+            "worker" => fs::remove_file(m.0.root.join("proc/92299/stat"))?,
+            "plugged" => m.put("sys/class/power_supply/usb/online", "1\n")?,
+            _ => {
+                m.put(&format!("{C}/policy0/scaling_max_freq"), "1000000")?;
+                m.put(G, "300000000")?;
+                fs::create_dir_all(m.0.root.join("data/adb/modules/NoActive"))?;
+            }
+        }
+        d.idle_once(&m.0, 0)?;
+        assert!(!d.sleeping() && d.device().pending().is_empty());
+        if exit == "external" { m.check("1000000", "4608000", "300000000"); }
+        else { m.check("3628800", "4608000", "900000000"); }
+        let log = fs::read_to_string(m.0.runtime.join("sleep.log"))?;
+        assert!(log.contains("confirmed_axes=3") && log.contains("handoff_ms=") && log.contains("ledger=0"));
+        assert!(d.finish()?.is_empty());
+    }
+    Ok(())
+}

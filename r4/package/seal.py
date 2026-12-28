@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""Seal only a Preview 3. Run at the checkout root; the private signing key is not needed."""
+"""Seal only a Preview 4. Run at the checkout root; the private signing key is not needed."""
 from pathlib import Path as P
 import json, sys, zlib
 sys.path[:0]=[str(P('rust/ci').resolve()),str(P('rust/signing').resolve())]
@@ -38,7 +38,7 @@ def seal(payload,flash,apk,sdk,dest):
         assert {k.rsplit('/',1)[-1] for k in native} <= {'libandroidx.graphics.path.so'}
         assert all(k in ('lib/arm64-v8a/libandroidx.graphics.path.so','lib/armeabi-v7a/libandroidx.graphics.path.so','lib/x86/libandroidx.graphics.path.so','lib/x86_64/libandroidx.graphics.path.so') for k in native)
         dex=b''.join(z.read(k) for k in z.namelist() if k.endswith('.dex'))
-        assert all(k in dex for k in (b'kin_tune_axes',b'kin_fresh',b'kin_apply',b'/ai/kin-tune'))
+        assert all(k in dex for k in (b'kin_tune_axes',b'kin_fresh',b'kin_apply',b'/ai/kin-tune',b'DEEP_SLEEP_FREQ'))
         assert all(k not in dex.lower() for k in (b'ktufps',b'fps_probe',b'framesubmithz'))
     audit=json.loads((flash/'link-audit.json').read_text())
     assert not audit['forbidden_symbols'] and not audit['forbidden_objects'] and len(audit['local'])==9

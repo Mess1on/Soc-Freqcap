@@ -51,10 +51,11 @@ impl Fields {
             let line=l.trim_start_matches(|c:char|c.is_ascii_whitespace());
             if line.is_empty() || line.starts_with('#'){continue;}
             let Some((key,val))=line.split_once('=') else {continue;};
-            // A damaged safety switch must never silently enable timer-only drops.
-            if key.trim_end()=="CPUMAX_RANDOM_EVIDENCE" {
-                let valid=key=="CPUMAX_RANDOM_EVIDENCE" && matches!(val,"0"|"1") && !fields.contains_key(key);
-                fields.insert("CPUMAX_RANDOM_EVIDENCE".into(),valid.then(||val.into()));
+            // Safety switches require a unique, exact value. No truthy aliases.
+            let name=key.trim_ascii_end();
+            if matches!(name,"CPUMAX_RANDOM_EVIDENCE"|"DEEP_SLEEP_FREQ") {
+                let valid=key==name && matches!(val,"0"|"1") && !fields.contains_key(name);
+                fields.insert(name.into(),valid.then(||val.into()));
                 continue;
             }
             let auth=key.starts_with("KIN_PROFILE_") || key.starts_with("R4_OPT_") || key.starts_with("KT_") ||

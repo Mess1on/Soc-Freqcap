@@ -12,6 +12,7 @@ mod history;
 mod drift;
 mod plan;
 mod report;
+mod standby;
 use control::ControlAction;
 use history::History;
 use plan::{CpuPlan, Gate, Proposal};
@@ -265,6 +266,7 @@ pub struct Daemon {
     plans:[CpuPlan;16],
     action:ControlAction,
     history:History,
+    standby:standby::Standby,
 }
 impl Daemon {
     pub fn claim(paths:&Paths)->io::Result<Self>{
@@ -285,7 +287,7 @@ impl Daemon {
             events:Watch::new(paths.root==std::path::Path::new("/")),fas:sf_fas::Observer::default(),stamp:None,cfg,started,tick:0,drift:Default::default(),submitted:[false;17],gpu_before:None,gpu_path:None,
             retry_handoff:!pending.is_empty(),gpu:Report::default(),gpu_request:0,cpu:[Report::default();16],
             failures:0,last_daily:None,plans:[CpuPlan::default();16],
-            action:ControlAction::Handoff,history:History::default()})
+            action:ControlAction::Handoff,history:History::default(),standby:Default::default()})
     }
     /// A partial read cannot unlock the previous scene or reset pending state.
     fn reload(&mut self,p:&Paths)->bool {
@@ -427,8 +429,10 @@ impl Daemon {
         // Only a confirmed continuation may hold the separate, opt-in FAS lease.
         // The normal coordinator cannot Apply on a game frame.
         if continuing && self.game_cap.is_some() {self.action=ControlAction::Hold;}
+        self.standby_action(p,input)?;
         match self.action {
             ControlAction::Hold => self.events.suspend(),
+            ControlAction::Standby => self.tighten_sleep(p)?,
             ControlAction::Handoff => {
                 self.release()?;
                 if self.retry_handoff && self.scene.applies(){self.scene=Scene::Recovery;}
@@ -906,6 +910,7 @@ impl Daemon {
         // extension, never a partial receipt, if the protocol budget is tight.
         let legacy_len=out.len();
         let _=writeln!(out,"control_action={}\nhistory_dropped={}",self.action.label(),self.history.dropped);
+        let _=writeln!(out,"standby_enabled={}\nstandby_active={}",u8::from(self.cfg.fields.on("DEEP_SLEEP_FREQ",false)),u8::from(self.sleeping()));
         for row in &rows {
             let id=row.policy.id;
             self.cpu[id as usize].append(&mut out,Some(id),self.action,
@@ -918,7 +923,11 @@ impl Daemon {
     pub fn idle_once(&mut self,p:&Paths,delay:i32)->io::Result<()>{
         if self.owner.should_stop(){self.release_all(p)?;return Ok(());}
         let now=mono_ms();self.owner.heartbeat(now)?;
-        let _=self.events.wait(delay.clamp(0,1600))?;
+        if self.sleeping() {
+            if !self.standby.panel.as_ref().is_some_and(|panel|panel.wait_dark(delay.clamp(0,1600))) {
+                self.end_sleep(p,"panel")?;
+            } else if !self.sleep_valid(p) { self.end_sleep(p,"lease_or_power")?; }
+        } else { let _=self.events.wait(delay.clamp(0,1600))?; }
         // Pause/disable/signal require release; a lost lock must never restore.
         if !self.owner.alive(){return Err(io::ErrorKind::AlreadyExists.into());}
         if self.owner.should_stop(){self.release_all(p)?;}

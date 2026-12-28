@@ -9,16 +9,16 @@ fn call(args: &[&str], text: &str) -> String {
 #[test]
 fn ordered_wire_keys_and_export_exceptions() {
     let keys = call(&["conf_keys"], "");
-    assert_eq!(keys.lines().collect::<BTreeSet<_>>().len(), 249);
-    assert_eq!(keys.lines().count(), 249);
+    assert_eq!(keys.lines().collect::<BTreeSet<_>>().len(), 250);
+    assert_eq!(keys.lines().count(), 250);
     assert!(keys.starts_with("STRATEGY\nAPP_SWITCH_TIER\nINTERVAL\n"));
     assert!(keys.ends_with("SCENE_GAME_GPU\nSCENE_GAME_CORE\n"));
     assert!(!keys.contains("CPU_GOVERNOR"));
     let raw = "#GPU_PCT=23\nGPU_PCT=\"45\"  # note\nCPU_GOVERNOR=''\nSCREEN_STATE_PATH=\n";
     let ui = call(&["conf_get"], raw);
-    assert_eq!(ui.lines().count(), 250);
+    assert_eq!(ui.lines().count(), 251);
     assert_eq!(ui, call(&["conf_sync"], raw));
-    for entry in ["GPU_PCT=45", "CPU_GOVERNOR=", "CHG_UNCAP=1", "CPUMAX_RANDOM_EVIDENCE=0", "FAS_OBSERVE=1"] {
+    for entry in ["GPU_PCT=45", "CPU_GOVERNOR=", "CHG_UNCAP=1", "DEEP_SLEEP_FREQ=0", "CPUMAX_RANDOM_EVIDENCE=0", "FAS_OBSERVE=1"] {
         assert!(ui.lines().any(|s| s == entry), "{entry}");
     }
     let backup = call(&["conf_export"], raw);
@@ -82,4 +82,23 @@ fn thresholds_are_order_independent_and_bounds_are_strict() {
         assert!(schema::validate(k,v).is_err(), "{k}={v}");
     }
     assert_eq!(execute(&["conf_set", "TH_LOW", "60"], &b"TH_HIGH=60\n"[..]),Err(Error(1,"TH_ORDER".into())));
+}
+
+#[test]
+fn standby_requires_a_local_explicit_switch() {
+    let key = "DEEP_SLEEP_FREQ";
+    for raw in ["", "DEEP_SLEEP_FREQ=true\n", "DEEP_SLEEP_FREQ=1\nDEEP_SLEEP_FREQ =0\n", "DEEP_SLEEP_FREQ=1\nDEEP_SLEEP_FREQ=1\n"] {
+        assert!(!crate::config::Fields::parse(raw).on(key, false));
+        assert!(call(&["conf_get"], raw).contains("DEEP_SLEEP_FREQ=0\n"));
+    }
+    let raw = "STRATEGY=smart\nSCREEN_POLICY=cap\n";
+    let set = call(&["conf_set_many", "DEEP_SLEEP_FREQ=1"], raw);
+    let body = set.strip_prefix("OK 1\n").unwrap();
+    assert!(crate::config::Fields::parse(body).on(key, false));
+    assert!(call(&["conf_sync"], body).contains("DEEP_SLEEP_FREQ=1\n"));
+    assert!(!call(&["conf_export"], body).contains(key));
+    assert_eq!(call(&["conf_import_many", "DEEP_SLEEP_FREQ=1"], raw), "OK 0\n");
+    assert_eq!(call(&["conf_set", key, "0"], body), format!("OK 1\n{raw}DEEP_SLEEP_FREQ=0\n"));
+    assert!(execute(&["conf_set_many", "DEEP_SLEEP_FREQ=0", "DEEP_SLEEP_FREQ=1"], raw.as_bytes()).is_err());
+    for bad in ["2", "01", "true", "", "1 "] { assert!(schema::validate(key,bad).is_err()); }
 }

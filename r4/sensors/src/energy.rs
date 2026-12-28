@@ -10,8 +10,14 @@ fn is_charging(status: &str) -> bool {
 
 /// 长巡检间隔中只检查电源边沿，不唤起整套前台和负载采样。
 pub fn charging_now(root: &std::path::Path) -> Option<bool> {
-    let status = Root::new(root)?.read(&format!("{BAT}/status"), 47)?;
-    Some(is_charging(status.trim_end()))
+    let root = Root::new(root)?;
+    let status = root.read(&format!("{BAT}/status"), 47)?;
+    let status = status.trim_end();
+    if is_charging(status) || status.eq_ignore_ascii_case("not charging") { return Some(true); }
+    if !status.eq_ignore_ascii_case("discharging") { return None; }
+    Some(["usb", "wireless", "ac", "dock"].iter().any(|name| {
+        root.num(&format!("sys/class/power_supply/{name}/online")) == Some(1)
+    }))
 }
 
 fn current(raw: i64, microamps: bool) -> Option<i64> {

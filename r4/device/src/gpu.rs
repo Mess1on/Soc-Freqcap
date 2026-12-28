@@ -346,21 +346,45 @@ impl Engine {
         Ok(self.probe_gpu()?.map(|d| d.gpu))
     }
 
+    /// Diagnostics only. Never substitute the selected ceiling for Cur.
+    pub fn gpu_cur_hz(&self, g: &GpuSnapshot) -> Option<i64> {
+        let path = if let Some(dir) = g.path.strip_suffix("/max_freq") {
+            format!("{dir}/cur_freq")
+        } else if g.path.starts_with("/sys/class/kgsl/") {
+            "/sys/class/kgsl/kgsl-3d0/gpuclk".to_owned()
+        } else { return None };
+        self.root.number(&path).ok().filter(|v| (0..=LIMIT).contains(v))
+    }
+
+    /// Use the pinned axis and its native units. A missing floor, foreign
+    /// limit, read-only backend or large OPP gap is not permission to write.
+    pub fn sleep_gpu(&mut self, permit: impl Fn() -> bool) -> io::Result<Option<Outcome>> {
+        if !self.screen_off || !self.owns_gpu_request() { return Ok(None); }
+        let Ok(Some(device)) = self.probe_gpu() else { return Ok(None) };
+        let g = &device.gpu;
+        let (Some(node), Some(current), Some(min)) = (device.node, g.max_hz, g.min_hz) else { return Ok(None) };
+        if !self.journal.get(g.path).is_some_and(|r| r.id == node.id && r.wanted == node.raw && r.valid() && r.until == 0)
+            || device.other.is_some_and(|(_, hz)| hz < current) || g.snap(current) != Some(current) { return Ok(None); }
+        let Some(goal) = g.snap(current - 1) else { return Ok(None) };
+        if goal <= min || goal * 4 < current * 3 || !permit() { return Ok(None); }
+        self.apply_probed(device, goal, permit).map(Some)
+    }
+
     pub fn apply_gpu(&mut self, target_hz: i64) -> io::Result<Outcome> {
         let Some(device) = self.probe_gpu()? else {
             return Ok(Outcome::new(Status::Unsupported, 0, None));
         };
-        self.apply_probed(device, target_hz)
+        self.apply_probed(device, target_hz, || true)
     }
 
     /// Plan and act on one private read. A potential write still probes both
     /// axes, table, floor and node identity again inside journal.submit().
     pub fn plan_gpu(&mut self, plan: impl FnOnce(&GpuSnapshot) -> Option<i64>) -> io::Result<Option<Outcome>> {
         let Ok(Some(device)) = self.probe_gpu() else { return Ok(None) };
-        plan(&device.gpu).map(|hz| self.apply_probed(device, hz)).transpose()
+        plan(&device.gpu).map(|hz| self.apply_probed(device, hz, || true)).transpose()
     }
 
-    fn apply_probed(&mut self, device: Device, target_hz: i64) -> io::Result<Outcome> {
+    fn apply_probed(&mut self, device: Device, target_hz: i64, permit: impl Fn() -> bool) -> io::Result<Outcome> {
         let g = device.gpu;
         let target = g.snap(target_hz).unwrap_or(0);
         let result = |s| Ok(Outcome::new(s, target, g.max_hz));
@@ -388,7 +412,7 @@ impl Engine {
         let root = &self.root;
         let submitted = self.journal.submit(root, g.path, node, raw, || {
             let check = probe(root, Some(g.path))?.ok_or_else(invalid)?;
-            if check.node != Some(node) || check.gpu != g || check.other != device.other {
+            if check.node != Some(node) || check.gpu != g || check.other != device.other || !permit() {
                 return Err(invalid());
             }
             Ok(())

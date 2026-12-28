@@ -7,11 +7,56 @@ trap 'rm -rf "$lab"' EXIT
 mkdir -p "$lab/run" || exit 1
 SOCFREQ_DATA_DIR=$lab
 . ./scripts/deep_sleep.sh || exit 1
+# Replay the real parsers before replacing Android services with state machines.
+(
+    fail() { echo "FAIL $*" >&2; exit 1; }
+    timeout() { cat "$lab/reply"; }
+    scan() {
+        printf '%b\n' "$2" > "$lab/reply"
+        got=$(ds_alarm_scan 1800000000)
+        [ "$got" = "$1" ] || fail "alarm: expected $1, got $got"
+    }
+    scan soon 'Next alarm clock information:\n user:0 pendingSend:false time:1800000060000'
+    scan future 'mNextAlarmClockForUser={0=AlarmClockInfo{triggerTime=1800003600000}}'
+    scan unknown 'Next alarm clock information:\n user:0 pendingSend:true time:1800003600000'
+    scan soon 'Next alarm clock information: none\nScheduled user wakeups:\n 1 user wakeups scheduled:\n userId: 10, userStartTime: +15m0s0ms'
+    scan unknown 'Next alarm clock information: none\nScheduled user wakeups:\n 1 user wakeups scheduled:'
+    scan clear 'Next alarm clock information: none\nRTC_WAKEUP #1: Alarm{a type 0 origWhen 1800000060000 whenElapsed 123 dev.sync} flags 0x8'
+    for clock in com.bbk.clock com.miui.alarm com.android.deskclock com.coloros.alarmclock; do
+        scan soon "Next alarm clock information: none\nRTC_WAKEUP #1: Alarm{a type 0 origWhen 1800000060000 whenElapsed 123 $clock} flags 0x8"
+    done
+    scan unknown 'Next alarm clock information: none\nPermission Denial: alarm'
+    timeout() {
+        case "$3" in
+            power) printf 'mWakefulness=Dozing\n%s\n' "$lock" ;;
+            media_session) echo 'Sessions Stack - have 0 sessions:' ;;
+            audio) printf '  players:\n  ducked players piids:\n- Actual mode = %s\n' "$mode" ;;
+            tethering) printf ' Tether state:\n wlan0 - %s - lastError = 0\n Upstream wanted: false\n' "$tether" ;;
+            media_projection) printf 'Media Projection:\n%s\n' "$cast" ;;
+            deviceidle) [ "$3" = deviceidle ] || return 1; echo "mDeepState=$deep mLightState=IDLE mForceIdle=false" ;;
+            cmd) case "$4" in deep) echo "$deep" ;; force) echo false ;; enabled) echo 1 ;; *) return 1 ;; esac ;;
+            *) return 1 ;;
+        esac
+    }
+    deep=INACTIVE; [ "$(ds_idle_get deep)" = INACTIVE ] || fail light-is-not-deep
+    deep=IDLE; [ "$(ds_idle_get deep)" = IDLE ] || fail dumpsys-deep
+    for lock in 'PARTIAL_WAKE_LOCK GPSProvider' 'PARTIAL_WAKE_LOCK Navigation' 'PROXIMITY_SCREEN_OFF_WAKE_LOCK'; do
+        ds_dumpsys_awake; [ "$ds_scene_busy" = 1 ] || fail "$lock"
+    done
+    mode=MODE_NORMAL; ds_media_playing || fail audio-normal
+    mode=MODE_IN_COMMUNICATION; ds_media_playing && fail audio-call
+    tether=AvailableState; cast=null; ds_sharing_clear || fail sharing-off
+    tether=TetheredState; ds_sharing_clear && fail hotspot
+    tether=AvailableState; cast=active; ds_sharing_clear && fail projection
+    exit 0
+) || exit 1
 printf 'enable=1\nwhite=dev.keep\n' > "$DSLEEP_CONF"
 wall=1800000000; screen=off; power=1; alarm=clear; busy=0; game=0; stuck=0; behave=ok
 now() { echo "$wall"; }
 # Git Bash has neither a Linux boot ID nor the Android boot identity.
 ds_boot_id() { echo 11111111-2222-3333-4444-555555555555; }
+ds_proc_start() { echo 123; }
+ds_sharing_clear() { return 0; }
 ds_screen_on() { [ "$screen" = on ]; }
 ds_charging() { return "$power"; }
 ds_game_active() { [ "$game" = 1 ]; }
@@ -58,6 +103,10 @@ enter() {
     advance 39; check "$(state)" 1:0:0:false before-60
 }
 enter; advance 1; check "$(state)" 1:1:1:true at-60
+grep -Eq "^idle-v1 $$ 123 [0-9a-f-]+ [0-9]+ 1 clear$" "$DS_IDLE_FILE" || fail idle-lease
+# A failed permission change must not replace the last valid lease.
+if (chmod() { return 1; }; printf 'bad\n' | atomic_write "$DS_IDLE_FILE" 0600); then fail idle-chmod; fi
+grep -q '^idle-v1 ' "$DS_IDLE_FILE" && [ ! -e "$DS_IDLE_FILE.tmp" ] || fail idle-atomic
 for wait in 60 300 1800 3600 3600; do
     check "$((ds_doze_next-wall))" "$wait" retry-ladder
     advance "$wait"; check "$(state)" 1:1:1:true idle-maintained

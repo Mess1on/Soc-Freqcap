@@ -41,7 +41,7 @@ pub(crate) fn runtime_identity(dir:&Path)->io::Result<(u64,u64)> {
     Ok((info.dev(), info.ino()))
 }
 pub fn write_atomic(dir:&Path,name:&str,data:&[u8])->io::Result<()> {
-    if !matches!(name,"heartbeat"|"status"|"topology.saved"|"state"|"pause"|"cores.state"|"fas.last"|"controls.saved"|"affinity.saved") {
+    if !matches!(name,"heartbeat"|"status"|"topology.saved"|"state"|"pause"|"cores.state"|"fas.last"|"controls.saved"|"affinity.saved"|"sleep.log") {
         return Err(fail("unsupported output"));
     }
     let tmp=dir.join(format!(".{name}.{}.{}",std::process::id(),mono_ms()));

@@ -1,7 +1,7 @@
 id=soc_freqcap
 name=Soc智能限频
-version=V2.6 R3
-versionCode=2601219
+version=V2.6 R4 Preview 4
+versionCode=2601223
 author=梦笙Mess1on & Ktwo
-description=CPU/GPU 超限才压回，低于目标不抬高；CPU Min、WALT 由系统管理，游戏和满血应用交还系统。
+description=Rust 深睡可选降频：仅 Deep Doze 后追加真实 OPP，下压与唤醒恢复均走本模块账本。
 updateJson=https://gh-proxy.com/https://raw.githubusercontent.com/Mess1on/Soc-Freqcap/main/update.json

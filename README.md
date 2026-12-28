@@ -17,7 +17,7 @@
 Soc-Freqcap 可分别限制各 CPU 簇和 GPU 的最高频率。当名单内的游戏或标记为「满血」的应用进入前台时，模块撤回自己设置的上限，将调度交还系统。
 
 > [!IMPORTANT]
-> 本页介绍 `main` 分支的 [V2.6 R3](module.prop)（`2601219`），该版本尚未在 GitHub Releases 发布。安装 [V2.6 Beta5 预发布版](https://github.com/Mess1on/Soc-Freqcap/releases/tag/v2.6-beta5) 时，请按其发布说明分别下载模块 ZIP 和控制端 APK。
+> 本页介绍 `main` 分支的 **R4 Preview 4 / 2601223**，详细 Standby 开关规则见[深度睡眠与 Standby](docs/guide/deep-sleep.md)。
 
 ## 主要功能
 
@@ -26,23 +26,25 @@ Soc-Freqcap 可分别限制各 CPU 簇和 GPU 的最高频率。当名单内的�
 | 分簇限频 | 按百分比设置各 CPU 簇的上限，模块根据硬件最高频率和可用频点选档。GPU 上限可单独设置。 |
 | 调度模式 | 在「功能 → 调度模式」选择固定限频或智能调度。 |
 | 应用策略 | 在「应用」中为应用指定场景，在「功能 → 分类上限」设置各类应用的上限。 |
-| 状态监测 | 查看频率、负载、温度和能耗。R3 的 FAS 仅观察帧率，不接管游戏调频。 |
-| 深度睡眠 | 在「功能 → 后台与休眠」管理深度睡眠和白名单。 |
+| 状态监测 | 查看频率、负载、温度和能耗。R4 Preview 4 的 FAS 仅观察帧率，不接管游戏调频。 |
+| 深度睡眠 | 在「应用 → 休眠」管理深睡和白名单。[深睡 SoC 降频（Standby）](docs/guide/deep-sleep.md)默认关闭。使用墓碑、冻结、其他休眠或调频工具，或不确定谁在接管时，必须关闭 Standby。 |
 
 ## 安装与升级
 
-R3 需要 **Android 10 或更高版本、ARM64（`arm64-v8a`）和 Root 权限**。内核须提供 `cpufreq` 调频接口，GPU 限频能力取决于设备驱动开放的接口与权限。
+R4 Preview 4 需要 **Android 10 或更高版本、ARM64（`arm64-v8a`）和 Root 权限**。内核须提供 `cpufreq` 调频接口，GPU 限频能力取决于设备驱动开放的接口与权限。
 
 1. **准备设备**：备份配置和名单。如果启用了 KTU 动态智能限频（`powerd_freqcap`）等同类模块，请先停用并重启，确保旧守护进程已停止。
 2. **安装模块**：在 KernelSU、Magisk 或 APatch 管理器中选择完整的模块 ZIP。不要解压，也不要刷入 GitHub 自动生成的 `Source code` 压缩包。
-3. **重启设备**：R3 完整包内含配套 APK，安装脚本会尝试自动安装。仅安装 APK 不会安装或更新模块。
+3. **重启设备**：完整包内含配套 APK，安装脚本会尝试自动安装。仅安装 APK 不会安装或更新模块。
 4. **连接控制端**：打开「Soc智能限频」，按提示授权 Root 并连接本机模块。在「功能 → 上限明细」核对目标与实际读数。
 
-升级时保留 `/data/adb/soc_freqcap/` 下的配置和名单。卸载 R3 时，请在管理器中移除模块并重启；独立 App、配置和名单会保留。仅卸载 App 不会停用模块。
+升级时保留 `/data/adb/soc_freqcap/` 下的配置和名单。卸载模块时，请在管理器中移除模块并重启；独立 App、配置和名单会保留。仅卸载 App 不会停用模块。
+
+**R4 同系列热更新**可以不重启手机，但不能直接覆盖运行中的守护。先核验机型、版本和 App 签名，备份模块、配置、名单、暂停状态与原 APK；停止旧守护和深睡进程并确认已交还频率，再切换校验过的文件，同签名覆盖安装 App，恢复原运行状态并核验新进程。出现交权失败、版本冲突或未知接管时停止更新。管理器仅写入待生效目录、首次安装或跨系列升级时，仍按管理器提示重启。
 
 ## 如何判断限频是否生效
 
-判断是否生效时，请比较 **目标上限** 和 **实际上限**，不要用实时频率判断。只有实际上限高于目标时，R3 才尝试下调并重新读取结果。CPU 最低频率、调速器和 WALT CAP 由系统管理。
+判断是否生效时，请比较 **目标上限** 和 **实际上限**，不要用实时频率判断。只有实际上限高于目标时，R4 Preview 4 才尝试下调并重新读取结果。CPU 最低频率、调速器和 WALT CAP 由系统管理。
 
 例如，某个 CPU 簇的目标上限为 **2.4 GHz**：
 
@@ -51,7 +53,7 @@ R3 需要 **Android 10 或更高版本、ARM64（`arm64-v8a`）和 Root 权限**
 - 显示 `unconfirmed`：尚未确认实际结果，不能把目标值当作已生效的上限。
 
 <details>
-<summary>命令行诊断（R3，只读）</summary>
+<summary>命令行诊断（R4 Preview 4，只读）</summary>
 
 在 Root 终端中执行。若模块安装在其他目录，请按实际路径调整 `D`。
 
@@ -90,7 +92,7 @@ sh gradlew --no-daemon \
 
 ## Rust R4 预览版
 
-预览版本以 [R4 打包配置](r4/package/preview.py)为准，守护和控制端可以独立验证。**仓库的 [module.prop](module.prop) 仍是 R3 / 2601219，未进行生产切换**。预览构建使用 JDK 21、Android SDK 37、Gradle 9.6.1、AGP 9.3.1、Kotlin 2.4.10 和 Compose Multiplatform 1.11.1；控制端保留 COUI 17 与液态玻璃两种渲染器，共用同一套配置和 Kin 授权逻辑。
+[模块描述](module.prop)和[预览打包配置](rust/ci/bundle.py)对应 **R4 Preview 4 / 2601223**。安装后用 `socfreqd version` 核对实际版本。预览构建使用 JDK 21、Android SDK 37、Gradle 9.6.1、AGP 9.3.1、Kotlin 2.4.10 和 Compose Multiplatform 1.11.1；控制端保留 COUI 17 与液态玻璃两种渲染器，共用同一套配置和 Kin 授权逻辑。
 
 - R4 守护从白名单 Rust 源码直接构建，不链接项目自有 C。冻结的 C 对照实现和迁移台架保存在 [`legacy/c-reference`](https://github.com/Mess1on/Soc-Freqcap/tree/legacy/c-reference)，用于历史复核，不属于 main 生产构建。
 - 独立 `ktufps` / FPS probe 已移除；FAS 仍是观察接口，不负责独立帧提交探针或游戏调频接管。

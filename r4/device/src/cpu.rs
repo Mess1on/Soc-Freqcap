@@ -365,6 +365,27 @@ impl Engine {
         self.patrol_cpu(id, target_khz, false, None)
     }
 
+    /// One additional regular OPP on an existing, *visible* request. Never
+    /// acquire a new axis while dark, even if firmware has restored hw_max.
+    pub fn sleep_cpu(&mut self, id: u32, permit: impl Fn() -> bool) -> io::Result<Option<Outcome>> {
+        if !self.screen_off || !self.owns_cpu_request(id) || !self.can_apply()? { return Ok(None); }
+        let path = max_path(id);
+        let (Ok(node), Ok(p)) = (self.root.node(&path), policy(&self.root, id)) else { return Ok(None) };
+        if !node.writable() || p.snap(node.raw) != Some(node.raw) || !self.journal.get(&path)
+            .is_some_and(|r| r.id == node.id && r.wanted == node.raw && r.until == 0 && r.valid()) {
+            return Ok(None);
+        }
+        let Some(goal) = p.snap(node.raw - 1) else { return Ok(None) };
+        if p.boost.contains(&goal) || goal * 4 < node.raw * 3 || now_ms() < self.resume_at
+            || floor(&self.root, &p, node, goal, goal, false).is_err() || !permit() { return Ok(None); }
+        let root = &self.root;
+        let sent = self.journal.submit(root, &path, node, goal, || {
+            if policy(root, id)? != p || !permit() { return Err(invalid()); }
+            floor(root, &p, node, goal, goal, false)
+        })?;
+        self.outcome(&path, node, goal, sent, Some).map(Some)
+    }
+
     // Explicit BIG_MIN only: never write scaling_min_freq. An exact hardware
     // minimum is allowed only if it is also the current, verified floor.
     pub fn park_peak(&mut self, id: u32) -> io::Result<Outcome> {

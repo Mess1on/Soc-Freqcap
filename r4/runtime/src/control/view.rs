@@ -27,9 +27,9 @@ pub(super) fn render(text: &str, export: bool) -> String {
         if let Some(target) = key.strip_prefix("R4_OPT_") {
             if !public.contains(target) || !schema::opt_in(target) { continue; }
         } else if !public.contains(key) { continue; }
-        let switch = matches!(key, EVIDENCE | "FAS_ENABLED" | "FAS_OBSERVE" | "THREAD_ALLOC" | "THREAD_ALLOC_GAME");
+        let switch = matches!(key, EVIDENCE | "DEEP_SLEEP_FREQ" | "FAS_ENABLED" | "FAS_OBSERVE" | "THREAD_ALLOC" | "THREAD_ALLOC_GAME");
         if key.starts_with("SCENE_") || key.starts_with("R4_OPT_") || switch || key == "STRATEGY" {
-            if key != name && !matches!(key, EVIDENCE | "FAS_OBSERVE") && !key.contains("SCENE_") { continue; }
+            if key != name && !matches!(key, EVIDENCE | "DEEP_SLEEP_FREQ" | "FAS_OBSERVE") && !key.contains("SCENE_") { continue; }
             if values.contains_key(key) || key != name || (switch && !matches!(value, "0" | "1"))
                 || (key == "STRATEGY" && !matches!(value, "cap" | "smart")) {
                 invalid.insert(key);
@@ -54,6 +54,11 @@ pub(super) fn render(text: &str, export: bool) -> String {
     if invalid.contains(EVIDENCE) { values.remove(EVIDENCE); }
     else if !export { values.entry(EVIDENCE).or_insert("0"); }
     if !export { values.entry("CHG_UNCAP").or_insert("1"); }
+    // Device-local choice: don't transfer consent to another phone via backups.
+    if export { values.remove("DEEP_SLEEP_FREQ"); }
+    else if invalid.contains("DEEP_SLEEP_FREQ") || !values.contains_key("DEEP_SLEEP_FREQ") {
+        values.insert("DEEP_SLEEP_FREQ", "0");
+    }
 
     let mut output = String::new();
     for key in &keys {

@@ -2,10 +2,10 @@
 """Run the actual installer with isolated data, fake PM, and the Android ELF under qemu."""
 from pathlib import Path
 import os, tempfile, subprocess, zipfile, shutil, hashlib
-from bundle import digest, elf
+from bundle import digest, elf, check_prop, VERSION_GUARD
 import sys, json
 
-# This fixture is only for the explicitly identified Preview 3 build.
+# This fixture is only for the explicitly identified Preview 4 build.
 assert sys.argv[1:] == ['--preview']
 assert os.environ.get('GITHUB_ACTIONS') == 'true' and os.geteuid() != 0 and __debug__
 lab = Path('out/r4/flash')
@@ -45,8 +45,8 @@ with tempfile.TemporaryDirectory() as tmp:
             z.extractall(mod)
         # Only the disposable copy is rewritten. No device or production path is run.
         assert (mod/'socfreqd').read_bytes()==tested
-        assert 'versionCode=2601222' in (mod/'module.prop').read_text().splitlines()
-        assert 'socfreqd 2.6 R4 Preview 3' in (mod/'customize.sh').read_text()
+        check_prop((mod/'module.prop').read_bytes())
+        assert VERSION_GUARD in (mod/'customize.sh').read_text()
         (mod/'socfreqd').rename(mod/'arm.elf');(mod/'arm.elf').chmod(0o755)
         assert (mod/'arm.elf').read_bytes() == tested
         (mod/'socfreqd').write_text('#!/bin/sh\n[ "$1" = version ] || exit 80\nexec qemu-aarch64 "${0%/*}/arm.elf" version\n')
@@ -62,6 +62,11 @@ with tempfile.TemporaryDirectory() as tmp:
         assert proc.returncode==rc,(entry,proc.returncode,proc.stdout[-600:],proc.stderr[-300:])
         assert (mod/'arm.elf').read_bytes()==tested, 'ELF identity changed in installer'
         return proc.stdout
+    prepare();(mod/'module.prop').write_bytes((mod/'module.prop').read_bytes()+b'versionCode=0\n')
+    assert '预览版模块标识不匹配' in run(1,rc=9) and not data.exists()
+    prepare();(mod/'socfreqd').write_text('#!/bin/sh\necho wrong-version\n')
+    (mod/'payload.sha256').write_text(''.join(f'{digest(p.read_bytes())}  {p.relative_to(mod)}\n' for p in sorted(mod.rglob('*')) if p.is_file() and p.name!='payload.sha256'))
+    assert 'ARM64 守护无法启动' in run(1,rc=9) and not data.exists()
     prepare();(mod/'soc_freqcap.apk').write_bytes(apk+b'bad');run(1,rc=9);assert not data.exists()
     prepare();other=root/'data/adb/modules/powerd_freqcap';other.mkdir(parents=True);run(1,rc=9);assert not data.exists()
     (other/'disable').touch();run(0);assert (mod/'.apk_pending').is_file() and (data/'socfreq.conf').is_file()

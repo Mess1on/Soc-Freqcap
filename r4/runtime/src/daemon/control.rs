@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-//! No I/O. A scene is evidence, not a command. Only a loaded Normal frame
-//! can enter the writer, and the coordinator still checks ownership and the
-//! configuration generation immediately before each individual submission.
+//! A scene is evidence, not a command. Only Normal selects ordinary Apply.
+//! Standby additionally requires a verified, live lease in the coordinator.
 use super::{Input, Scene};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ControlAction { Hold, Apply, Handoff }
+pub(super) enum ControlAction { Hold, Apply, Standby, Handoff }
 
 impl ControlAction {
     pub(super) fn decide(scene: Scene, loaded: bool, failures: u32, retry: bool) -> Self {
@@ -22,7 +21,7 @@ impl ControlAction {
     }
 
     pub(super) fn label(self) -> &'static str {
-        match self { Self::Hold => "hold", Self::Apply => "apply", Self::Handoff => "handoff" }
+        match self { Self::Hold => "hold", Self::Apply => "apply", Self::Standby => "standby", Self::Handoff => "handoff" }
     }
 }
 

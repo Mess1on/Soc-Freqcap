@@ -6,32 +6,23 @@ This is not rust-anything app lift and must never replace the release job.
 from pathlib import Path as P
 import json, os, subprocess, sys
 sys.path.insert(0,str(P('rust/ci').resolve()))
-from bundle import check, elf, archive, digest, source_items
-
-VERSION='socfreqd 2.6 R4 Preview 3'
-NAME='V2.6 R4 Preview 3'
-CODE='2601222'
-DESC='Rust 守护测试版：CPU/GPU 超限下压，Min、WALT 由系统管理；AI 调节对齐 Kin，已移除独立帧探针。'
+from bundle import check, check_prop, elf, archive, digest, source_items, VERSION, VERSION_GUARD, NAME, CODE, PROP_SHA256
 
 def update(data,before,after):
     assert data.count(before)==1, before
     return data.replace(before,after)
 
 def preview_prop(b):
-    assert digest(b)=='b65579c10049aec81a1a8f7654a3f9b75f5a17eb42902566ed0f4f521d2a9d74'
-    rows=b.decode().splitlines()
-    values={'version':NAME,'versionCode':CODE,'description':DESC}
-    assert len(rows)==7 and {row.split('=',1)[0] for row in rows}==set(values)|{'id','name','author','updateJson'}
-    return (''.join(row.split('=',1)[0]+'='+values[row.split('=',1)[0]]+'\n' if row.split('=',1)[0] in values else row+'\n' for row in rows)).encode()
+    check_prop(b)
+    return b
 
 def preview_installer(b):
-    s=update(b.decode(),'socfreqd 2.6 R3 Down Only',VERSION)
-    s=update(s,'# Validate the payload before touching configuration or installing the APK.', '''# R4: no production cutover. Verify the exact version before any data migration.
-ui_print '  V2.6 R4 Preview 3 / 2601222 · Rust 守护测试版，仅供测试。'
-ui_print '  整应用迁移验收尚未完成；安装后请重启，请勿热替换。'
-grep -Fqx 'versionCode=2601222' "$MODPATH/module.prop" &&
-  grep -Fqx 'version=V2.6 R4 Preview 3' "$MODPATH/module.prop" &&
-  grep -Fqx 'id=soc_freqcap' "$MODPATH/module.prop" || abort '预览版模块标识不匹配'
+    s=b.decode()
+    assert s.count(VERSION_GUARD)==1
+    s=update(s,'# Validate the payload before touching configuration or installing the APK.', f'''# R4: verify the exact version before any data migration.
+ui_print '  {NAME} / {CODE} · Rust 守护测试版，仅供测试。'
+ui_print '  管理器刷入按提示重启；同系列受控热更新须先备份、停止旧守护并确认交权。'
+(cd "$MODPATH" && printf '%s  module.prop\\n' '{PROP_SHA256}' | sha256sum -c - >/dev/null 2>&1) || abort '预览版模块标识不匹配'
 for _legacy in gpu_mtk.saved threads.saved ktune.saved gpu_boost.saved msm.owned.saved soc-walt.saved msm.last uclamp.saved cpuset.saved bigoffline.saved govs.saved nodes.saved; do
   for _old_dir in /data/adb/soc_freqcap/run /dev/soc_freqcap; do
     [ ! -s "$_old_dir/$_legacy" ] || abort '发现旧版待恢复记录，请先用原版完成交权后再安装'
