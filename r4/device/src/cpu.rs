@@ -365,9 +365,9 @@ impl Engine {
         self.patrol_cpu(id, target_khz, false, None)
     }
 
-    /// One additional regular OPP on an existing, *visible* request. Never
-    /// acquire a new axis while dark, even if firmware has restored hw_max.
-    pub fn sleep_cpu(&mut self, id: u32, permit: impl Fn() -> bool) -> io::Result<Option<Outcome>> {
+    /// Tighten only an owned, visible cap. A higher selection is not a request to raise it.
+    pub fn sleep_cpu(&mut self, expected: &Policy, goal: i64, permit: impl Fn() -> bool) -> io::Result<Option<Outcome>> {
+        let id = expected.id;
         if !self.screen_off || !self.owns_cpu_request(id) || !self.can_apply()? { return Ok(None); }
         let path = max_path(id);
         let (Ok(node), Ok(p)) = (self.root.node(&path), policy(&self.root, id)) else { return Ok(None) };
@@ -375,8 +375,8 @@ impl Engine {
             .is_some_and(|r| r.id == node.id && r.wanted == node.raw && r.until == 0 && r.valid()) {
             return Ok(None);
         }
-        let Some(goal) = p.snap(node.raw - 1) else { return Ok(None) };
-        if p.boost.contains(&goal) || goal * 4 < node.raw * 3 || now_ms() < self.resume_at
+        if p.hw_max != expected.hw_max || p.members != expected.members || p.frequencies != expected.frequencies
+            || p.snap(goal) != Some(goal) || p.boost.contains(&goal) || now_ms() < self.resume_at
             || floor(&self.root, &p, node, goal, goal, false).is_err() || !permit() { return Ok(None); }
         let root = &self.root;
         let sent = self.journal.submit(root, &path, node, goal, || {

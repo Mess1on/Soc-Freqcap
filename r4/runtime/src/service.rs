@@ -113,7 +113,7 @@ impl Sampler {
         // Keep the existing failure-count semantics when the config changes
         // while slow foreground/sensor reads are in progress.
         let valid=Config::identity(p)==identity;
-        let panel=if valid && c.fields.on("DEEP_SLEEP_FREQ",false) && input.screen==Some(false) && input.sample.stat_power=="off" {
+        let panel=if valid && input.screen==Some(false) && input.sample.stat_power=="off" && d.refresh_sleep(p) {
             self.foreground.dark_panel(&p.root)
         }else{None};
         d.watch_panel(panel);

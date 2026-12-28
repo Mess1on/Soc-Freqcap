@@ -63,13 +63,13 @@ pub(super) fn plan(text: &str, cmd: &str, args: &[&str]) -> Result<(usize, Strin
         };
         if key.is_empty() { return Err(error("BAD_KV")); }
         if import && retired(key, value) { continue; }
+        if import && key == "DEEP_SLEEP_FREQ" { continue; }
         if !public.contains(key) { return Err(error("BAD_KEY")); }
         if edits.contains_key(key) && (schema::opt_in(key) || key.starts_with("THREAD_") ||
-            matches!(key, "CPUMAX_RANDOM_EVIDENCE" | "DEEP_SLEEP_FREQ" | "STRATEGY" | "FAS_ENABLED")) {
+            matches!(key, "CPUMAX_RANDOM_EVIDENCE" | "STRATEGY" | "FAS_ENABLED")) {
             return Err(error("BAD_KV"));
         }
         schema::validate(key, value).map_err(|why| field_error(single, key, why))?;
-        if import && key == "DEEP_SLEEP_FREQ" { continue; }
         if edits.insert(key, value).is_none() { order.push(key); }
         count += 1;
     }

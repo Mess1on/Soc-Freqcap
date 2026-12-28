@@ -23,6 +23,13 @@ fn execute(args: &[&str], mut input: impl Read) -> Result<String, Error> {
     if cmd == "conf_keys" && rest.is_empty() {
         return Ok(schema::keys(false).join("\n") + "\n");
     }
+    if cmd == "sleep-edit" {
+        let [key, value] = rest else {return Err(error("BAD_ARGS"))};
+        let mut raw = String::new();
+        input.take(65537).read_to_string(&mut raw).map_err(|_| error("NO_CONF"))?;
+        if raw.len()>65536 || raw.contains('\0') {return Err(error("NO_CONF"));}
+        return crate::sleep_caps::edit(&raw, key, value).ok_or_else(||error("BAD_KV"));
+    }
     let read = matches!(cmd, "conf_get" | "conf_sync" | "conf_export");
     if (read && !rest.is_empty()) || (!read && !matches!(cmd, "conf_set" | "conf_set_many" | "conf_import_many")) {
         return Err(error("BAD_ARGS"));

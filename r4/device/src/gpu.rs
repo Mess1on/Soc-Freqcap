@@ -357,16 +357,15 @@ impl Engine {
     }
 
     /// Use the pinned axis and its native units. A missing floor, foreign
-    /// limit, read-only backend or large OPP gap is not permission to write.
-    pub fn sleep_gpu(&mut self, permit: impl Fn() -> bool) -> io::Result<Option<Outcome>> {
+    /// limit, read-only backend or a changed OPP table is not permission to write.
+    pub fn sleep_gpu(&mut self, expected: &GpuSnapshot, goal: i64, permit: impl Fn() -> bool) -> io::Result<Option<Outcome>> {
         if !self.screen_off || !self.owns_gpu_request() { return Ok(None); }
         let Ok(Some(device)) = self.probe_gpu() else { return Ok(None) };
         let g = &device.gpu;
         let (Some(node), Some(current), Some(min)) = (device.node, g.max_hz, g.min_hz) else { return Ok(None) };
         if !self.journal.get(g.path).is_some_and(|r| r.id == node.id && r.wanted == node.raw && r.valid() && r.until == 0)
             || device.other.is_some_and(|(_, hz)| hz < current) || g.snap(current) != Some(current) { return Ok(None); }
-        let Some(goal) = g.snap(current - 1) else { return Ok(None) };
-        if goal <= min || goal * 4 < current * 3 || !permit() { return Ok(None); }
+        if g != expected || g.snap(goal) != Some(goal) || goal >= current || goal <= min || !permit() { return Ok(None); }
         self.apply_probed(device, goal, permit).map(Some)
     }
 

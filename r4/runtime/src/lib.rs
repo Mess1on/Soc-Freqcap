@@ -29,11 +29,12 @@ mod frame_control;
 mod limiter;
 mod service;
 mod sleep;
+mod sleep_caps;
 mod overrides;
 #[cfg(test)]
 mod integration;
 #[cfg(feature = "preview")]
-pub const VERSION: &str = "2.6 R4 Preview 4";
+pub const VERSION: &str = "2.6 R4 Preview 5";
 #[cfg(not(feature = "preview"))]
 pub const VERSION: &str = "2.6 R3 Down Only";
 
@@ -179,6 +180,10 @@ pub fn dispatch(p:&Paths,args:&[OsString])->Option<i32> {
             if args.len()!=1 || io::stdin().take(32769).read_to_end(&mut raw).is_err() || raw.len()>32768 { return Some(2); }
             let Some(result)=threads::profile_inspect(&raw) else {return Some(2)};
             if out.write_all(result.as_bytes()).is_err() { return Some(1); }
+        }
+        b"sleep-plan" => {
+            let Ok(plan)=sleep_caps::report(p) else {return Some(1)};
+            let _=out.write_all(plan.as_bytes());
         }
         b"owner-status" => {let _=writeln!(out,"alive={}",u8::from(current_owner(p).is_some()));}
         b"version" => {let _=writeln!(out,"socfreqd {VERSION}");}

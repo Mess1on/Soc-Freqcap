@@ -587,6 +587,8 @@ ds_conf_write() {
 # 打开后：熄屏放电满 60 秒且保护检查通过时请求系统深度空闲，
 # 并把 push= / 默认短信 / 正在播放的媒体临时加进 Doze 白名单。
 enable=1
+# 各 CPU 簇和 GPU 自动选择低于省电档的真实频点，仅深度空闲时生效。
+sleep_caps=auto
 # 每行一条 white=包名：完全豁免，深睡时也不受 Doze 限制（等同系统的「无限制」）。
 # white=com.tencent.mm
 # nice=包名：深睡不碰它（只是保留项，不影响 Doze）。

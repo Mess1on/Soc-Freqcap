@@ -1238,14 +1238,24 @@ fn standby_requires_fresh_doze_and_releases_before_foreground_lookup() -> io::Re
     const POWER: &str = "dev/soc_freqcap/dumpsys_power";
     const LEASE: &str = "data/adb/soc_freqcap/run/ds_idle";
     const BOOT: &str = "11111111-2222-3333-4444-555555555555";
-    for exit in ["wake", "disabled", "worker", "external", "plugged", "off_by_default"] {
+    for exit in ["wake", "disabled", "worker", "external", "plugged", "off_by_default", "manual", "legacy"] {
         let m = Mirror::kin()?;
         let enabled = exit != "off_by_default";
         let raw = format!("{CONF}SCREEN_POLICY=cap\n");
-        if enabled { fs::write(m.0.config(), format!("{raw}DEEP_SLEEP_FREQ=1\n"))?; }
+        fs::write(m.0.config(), format!("{raw}DEEP_SLEEP_FREQ={}\n",u8::from(exit=="legacy")))?;
+        m.put("data/adb/soc_freqcap/adapt.conf", "preset_sav_big=46\npreset_sav_little=55\npreset_sav_gpu=70\n")?;
         m.put(&G.replace("max_gpuclk", "gpu_available_frequencies"), "900000000 600000000 500000000 300000000")?;
         m.put(&G.replace("max_gpuclk", "gpuclk"), "300000000")?;
-        m.put("data/adb/soc_freqcap/dsleep.conf", "enable=1\n")?;
+        let sleep = match exit {
+            "off_by_default" | "legacy" => "enable=1\n",
+            "manual" => "enable=1\nsleep_caps=0:43,6:36,gpu:56\n",
+            _ => "enable=1\nsleep_caps=auto\n",
+        };
+        m.put("data/adb/soc_freqcap/dsleep.conf",sleep)?;
+        let plan=crate::sleep_caps::report(&m.0)?;
+        assert!(plan.contains("sleep_axis_0=little,3628800,1900800,1536000,"));
+        assert!(plan.contains("sleep_axis_6=big,4608000,2112000,1632000,"));
+        assert!(plan.contains("sleep_axis_gpu=gpu,900000000,600000000,500000000,"));
         m.put("data/adb/soc_freqcap/run/dsleep.pid", "92299\n")?;
         m.put("proc/92299/stat", &format!("92299 (sh) S {}234\n", "0 ".repeat(18)))?;
         m.put("proc/92299/cmdline", "sh\0/data/adb/modules/soc_freqcap/scripts/deep_sleep.sh\0")?;
@@ -1285,7 +1295,8 @@ fn standby_requires_fresh_doze_and_releases_before_foreground_lookup() -> io::Re
         contains_all(&m.observe(&mut d, &mut s)?, &["standby_active=1", "control_action=hold", "cap_cpu_writes=4"]);
         match exit {
             "wake" => m.put(BL, "120\n")?,
-            "disabled" => fs::write(m.0.config(), &raw)?,
+            "disabled" => m.put("data/adb/soc_freqcap/dsleep.conf","enable=0\nsleep_caps=auto\n")?,
+            "manual" | "legacy" => m.put(BL, "120\n")?,
             "worker" => fs::remove_file(m.0.root.join("proc/92299/stat"))?,
             "plugged" => m.put("sys/class/power_supply/usb/online", "1\n")?,
             _ => {

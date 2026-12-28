@@ -1708,6 +1708,7 @@ _ds_conf_init() {
     printf '%s\n' '# 深度睡眠配置'
     printf '%s\n' '# enable=1 打开；0 关闭。新装默认开，升级保留原值。'
     printf '%s\n' 'enable=1'
+    printf '%s\n' 'sleep_caps=auto'
     printf '%s\n' '# 每行一条 white=包名，名单里的应用深睡时也允许被唤醒（等同系统电量设置里的「无限制」）。'
     printf '%s\n' '# white=com.tencent.mm'
   } | write_atomic "$DS_CONF"
@@ -1834,6 +1835,7 @@ _ds_dump() {
   fi
   grep -E '^(wcsince|dsw|dswc)=' "$DS_STATE" 2>/dev/null || printf 'wcsince=0\ndsw=\ndswc=\n'
   [ "${1:-}" = "full" ] || return 0
+  "$BIN" sleep-plan 2>/dev/null || :
   awk '
     /^[[:space:]]*white[[:space:]]*=/ {
       v = $0
@@ -1857,25 +1859,23 @@ cmd_safemode_off() {
 }
 
 cmd_ds_set() {
-  _k=${1:-}; _v=${2:-}
+  local _k=${1:-} _v=${2:-} tmp
+  [ "$#" = 2 ] || die BAD_ARGS
   case "$_k" in
-    enable) ;;
-    *) die "BAD_KEY" ;;
+    enable) is_switch "$_v" || die RANGE ;;
+    caps) [ -f "$DS_CONF" ] && [ "$(_ds_enable)" = 1 ] || die DISABLED 8 ;;
+    *) die BAD_KEY ;;
   esac
-  is_switch "$_v" || die "RANGE"
-  _ds_conf_init || die "WRITE" 5
-  # 三个开关键走同一套写入；只有 enable 需要拉起/停掉守护。
-  if grep -q "^[[:space:]]*$_k[[:space:]]*=" "$DS_CONF" 2>/dev/null; then
-    awk -v k="$_k" -v v="$_v" '
-      $0 ~ "^[[:space:]]*" k "[[:space:]]*=" { print k "=" v; next } { print }' \
-      "$DS_CONF" | write_atomic "$DS_CONF" || die "WRITE" 5
-  else
-    ensure_final_newline "$DS_CONF"
-    { cat "$DS_CONF"; printf '%s=%s\n' "$_k" "$_v"; } | write_atomic "$DS_CONF" \
-      || die "WRITE" 5
+  [ ! -L "$DS_CONF" ] && [ -x "$BIN" ] || die WRITE 5
+  _ds_conf_init || die WRITE 5
+  # One atomic file update for the switch, policy percentages and retained lists.
+  tmp=$(mktemp "$DATA/.ds-edit.XXXXXX") || die WRITE 5
+  if ! "$BIN" control sleep-edit "$_k" "$_v" < "$DS_CONF" > "$tmp" || [ ! -s "$tmp" ]; then
+    rm -f "$tmp"; die BAD_KV 7
   fi
-  [ "$(_ds_switch "$_k")" = "$_v" ] || die "VERIFY" 6
+  chmod 0644 "$tmp" && mv -f "$tmp" "$DS_CONF" || { rm -f "$tmp"; die WRITE 5; }
   if [ "$_k" = "enable" ]; then
+    [ "$(_ds_enable)" = "$_v" ] || die VERIFY 6
     # 打开时立即拉起；关闭时直接停掉，避免"刚关又开"时旧的空转进程和新进程抢 pid。
     if [ "$_v" = "1" ]; then
       _ds_start
@@ -2912,7 +2912,7 @@ case "${1:-}" in
   ds_get)     cmd_ds_get ;;
   safemode_off) cmd_safemode_off ;;
   ds_state)   cmd_ds_state ;;
-  ds_set)     cmd_ds_set "${2:-}" "${3:-}" ;;
+  ds_set)     shift; cmd_ds_set "$@" ;;
   ds_white_add) cmd_ds_white_add "${2:-}" ;;
   ds_seed_builtin) cmd_ds_seed_builtin ;;
   ds_white_del) cmd_ds_white_del "${2:-}" ;;

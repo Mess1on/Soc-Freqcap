@@ -56,7 +56,7 @@ case "$(getprop ro.build.version.sdk 2>/dev/null)" in
   *) [ "$(getprop ro.build.version.sdk)" -ge 29 ] || abort '需要 Android 10 或更新系统' ;;
 esac
 set_perm "$MODPATH/socfreqd" 0 0 0755
-[ "$("$MODPATH/socfreqd" version 2>/dev/null)" = 'socfreqd 2.6 R4 Preview 4' ] || abort 'ARM64 守护无法启动；原有配置未变更'
+[ "$("$MODPATH/socfreqd" version 2>/dev/null)" = 'socfreqd 2.6 R4 Preview 5' ] || abort 'ARM64 守护无法启动；原有配置未变更'
 for _root in /data/adb/modules /data/adb/ap/modules /data/adb/ksu/modules /data/adb/modules_update /data/adb/ap/modules_update; do
   _ktu=$_root/powerd_freqcap
   if [ -d "$_ktu" ] && [ ! -f "$_ktu/disable" ] && [ ! -f "$_ktu/remove" ]; then
@@ -81,7 +81,7 @@ ui_print ""
 ui_print "  配置：/data/adb/soc_freqcap/socfreq.conf"
 ui_print "  名单：/data/adb/soc_freqcap/games.txt"
 ui_print "  日志：/data/adb/soc_freqcap/socfreqd.log"
-ui_print "  深度睡眠新装默认开启；Standby 深睡 SoC 降频默认关闭，可在 App 的「应用 → 休眠」选择"
+ui_print "  应用 → 休眠：深睡开关统一管理 Doze 与频率上限。新装自动选档，升级保留原选择。"
 ui_print "  （都在模块目录之外，升级模块不会覆盖你的改动）"
 ui_print ""
 ui_print "  请在模块管理器中安装并重启，勿与其他限频守护同时运行"

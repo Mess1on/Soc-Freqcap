@@ -5,7 +5,7 @@ import os, tempfile, subprocess, zipfile, shutil, hashlib
 from bundle import digest, elf, check_prop, VERSION_GUARD
 import sys, json
 
-# This fixture is only for the explicitly identified Preview 4 build.
+# Only the preview matching the current pinned module and daemon may run.
 assert sys.argv[1:] == ['--preview']
 assert os.environ.get('GITHUB_ACTIONS') == 'true' and os.geteuid() != 0 and __debug__
 lab = Path('out/r4/flash')

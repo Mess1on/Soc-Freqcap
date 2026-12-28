@@ -17,7 +17,7 @@
 Soc-Freqcap 可分别限制各 CPU 簇和 GPU 的最高频率。当名单内的游戏或标记为「满血」的应用进入前台时，模块撤回自己设置的上限，将调度交还系统。
 
 > [!IMPORTANT]
-> 本页介绍 `main` 分支的 **R4 Preview 4 / 2601223**，详细 Standby 开关规则见[深度睡眠与 Standby](docs/guide/deep-sleep.md)。
+> 本页介绍 **R4 Preview 5 / 2601224**，设置方法见[深度睡眠与频率上限](docs/guide/deep-sleep.md)。
 
 ## 主要功能
 
@@ -26,12 +26,12 @@ Soc-Freqcap 可分别限制各 CPU 簇和 GPU 的最高频率。当名单内的�
 | 分簇限频 | 按百分比设置各 CPU 簇的上限，模块根据硬件最高频率和可用频点选档。GPU 上限可单独设置。 |
 | 调度模式 | 在「功能 → 调度模式」选择固定限频或智能调度。 |
 | 应用策略 | 在「应用」中为应用指定场景，在「功能 → 分类上限」设置各类应用的上限。 |
-| 状态监测 | 查看频率、负载、温度和能耗。R4 Preview 4 的 FAS 仅观察帧率，不接管游戏调频。 |
-| 深度睡眠 | 在「应用 → 休眠」管理深睡和白名单。[深睡 SoC 降频（Standby）](docs/guide/deep-sleep.md)默认关闭。使用墓碑、冻结、其他休眠或调频工具，或不确定谁在接管时，必须关闭 Standby。 |
+| 状态监测 | 查看频率、负载、温度和能耗。FAS 只观察帧率，不接管游戏调频。 |
+| 深度睡眠 | 在「应用 → 休眠」统一管理 Doze 和深睡频率，不冻结应用。各 CPU 簇与 GPU 可分别调节，0% 自动选择比本机省电档低一档的可用频点。 |
 
 ## 安装与升级
 
-R4 Preview 4 需要 **Android 10 或更高版本、ARM64（`arm64-v8a`）和 Root 权限**。内核须提供 `cpufreq` 调频接口，GPU 限频能力取决于设备驱动开放的接口与权限。
+需要 **Android 10 或更高版本、ARM64（`arm64-v8a`）和 Root 权限**。内核须提供 `cpufreq` 调频接口，GPU 限频能力取决于设备驱动开放的接口与权限。
 
 1. **准备设备**：备份配置和名单。如果启用了 KTU 动态智能限频（`powerd_freqcap`）等同类模块，请先停用并重启，确保旧守护进程已停止。
 2. **安装模块**：在 KernelSU、Magisk 或 APatch 管理器中选择完整的模块 ZIP。不要解压，也不要刷入 GitHub 自动生成的 `Source code` 压缩包。
@@ -44,7 +44,7 @@ R4 Preview 4 需要 **Android 10 或更高版本、ARM64（`arm64-v8a`）和 Roo
 
 ## 如何判断限频是否生效
 
-判断是否生效时，请比较 **目标上限** 和 **实际上限**，不要用实时频率判断。只有实际上限高于目标时，R4 Preview 4 才尝试下调并重新读取结果。CPU 最低频率、调速器和 WALT CAP 由系统管理。
+请比较 **目标上限** 和 **实际上限**，不要用实时频率判断。只有实际上限高于目标时，模块才尝试下调并重新读取结果。CPU 最低频率、调速器和 WALT CAP 由系统管理。
 
 例如，某个 CPU 簇的目标上限为 **2.4 GHz**：
 
@@ -53,7 +53,7 @@ R4 Preview 4 需要 **Android 10 或更高版本、ARM64（`arm64-v8a`）和 Roo
 - 显示 `unconfirmed`：尚未确认实际结果，不能把目标值当作已生效的上限。
 
 <details>
-<summary>命令行诊断（R4 Preview 4，只读）</summary>
+<summary>命令行诊断（R4，只读）</summary>
 
 在 Root 终端中执行。若模块安装在其他目录，请按实际路径调整 `D`。
 
@@ -92,7 +92,7 @@ sh gradlew --no-daemon \
 
 ## Rust R4 预览版
 
-[模块描述](module.prop)和[预览打包配置](rust/ci/bundle.py)对应 **R4 Preview 4 / 2601223**。安装后用 `socfreqd version` 核对实际版本。预览构建使用 JDK 21、Android SDK 37、Gradle 9.6.1、AGP 9.3.1、Kotlin 2.4.10 和 Compose Multiplatform 1.11.1；控制端保留 COUI 17 与液态玻璃两种渲染器，共用同一套配置和 Kin 授权逻辑。
+[模块描述](module.prop)和[预览打包配置](rust/ci/bundle.py)对应 **R4 Preview 5 / 2601224**。安装后用 `socfreqd version` 核对实际版本。预览构建使用 JDK 21、Android SDK 37、Gradle 9.6.1、AGP 9.3.1、Kotlin 2.4.10 和 Compose Multiplatform 1.11.1；控制端保留 COUI 17 与液态玻璃两种渲染器，共用同一套配置和 Kin 授权逻辑。
 
 - R4 守护从白名单 Rust 源码直接构建，不链接项目自有 C。冻结的 C 对照实现和迁移台架保存在 [`legacy/c-reference`](https://github.com/Mess1on/Soc-Freqcap/tree/legacy/c-reference)，用于历史复核，不属于 main 生产构建。
 - 独立 `ktufps` / FPS probe 已移除；FAS 仍是观察接口，不负责独立帧提交探针或游戏调频接管。

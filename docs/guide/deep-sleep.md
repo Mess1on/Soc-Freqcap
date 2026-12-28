@@ -1,39 +1,29 @@
-# 深度睡眠与 Standby（R4 Preview 4）
+# 深度睡眠与频率上限（R4 Preview 5）
 
 [文档目录](../README.md) · [项目首页](../../README.md)
 
-打开配套 App 的 **应用 → 休眠**。这里有两个开关：
+打开配套 App 的 **应用 → 休眠**。一个 **深睡开关** 同时管理 Doze 请求和深睡限频，不冻结应用。关闭后停止本模块的深睡流程，保留白名单和滑条设置，不会禁用 Android 自带的 Doze。
 
-- **深睡开关**：管理本模块的 Doze 请求和通知白名单。新装默认开启，升级保留原值。关掉它不等于关闭 Android 自带的 Doze。
-- **深睡 SoC 降频（Standby）**：默认关闭，旧配置没写这个键也算关闭。只有深睡和熄屏保持封顶都开启、系统已进入深度空闲时，才尝试把本模块持有的 CPU/GPU 上限再降一档。关闭 Standby 不改变深睡开关、日常限频或名单。
+新装默认开启并自动选档。升级时保留原选择：如果旧版只开了 Doze，升级不会自动增加频率写入。想联动限频时，重新打开深睡开关，或调整滑条并保存。旧版已启用降频的设备沿用自动选档。
+
+## 调节频率
+
+- 每个可用的 CPU 调频域和 GPU 各有一个滑条。**0% 表示自动**，不是把频率设为零。先按安装时匹配的芯片省电比例向下匹配真实频点，再取严格更低的一档。缺少对应档位时参考通用预设，没有安全的更低频点则跳过。
+- **1%–100%** 按该调频域的硬件最高频率折算，向下选频。页面同时显示预计上限和省电档，二者都不是实时频率。拖动只改草稿，点「保存更改」后写入本机。拖回 0% 可恢复自动。
+- 仅在熄屏保持封顶、放电且已确认 Deep Doze 时，收紧本模块仍持有的上限。不会抬高更低的现有上限，也不改最低频率。设备没有开放完整频表或无法核实下限时，对应项不写入。
 
 ## 我该开还是关？
 
-| 使用情况 | 建议 |
-| --- | --- |
-| 只用本模块限频和系统原生 Doze，没有其他后台接管工具 | 可以试开 Standby。先用一晚测试消息、非关键闹钟、媒体、导航和亮屏恢复，再比较相同条件下的待机耗电。 |
-| 使用墓碑、冻结、冰箱、NoActive 等后台休眠工具，或不确定谁在接管 | **必须关闭 Standby**，避免后台任务恢复时还受到额外限频。 |
-| NoActive 或其他工具已管理强制 Doze、白名单或休眠唤醒 | **两个开关都关**，只留一个工具管理 Doze。仅关 Standby 不会阻止深睡脚本请求 Doze。 |
-| Scene 等调度器或脚本会写同一 CPU/GPU 上限、切换核心分组（cpuset） | **必须关闭 Standby**，并避免让两个工具同时控制同一节点。仅安装了监视工具不等于它在调频。 |
-| 常熄屏导航、听歌、开热点、投屏、下载，或依赖即时消息、重要提醒 | 优先关 Standby。若通知仍延迟，再关深睡开关，检查厂商后台权限。 |
+只用本模块限频和系统 Doze 时可以试用。使用墓碑、冻结、NoActive、其他 Doze 控制器或同一 CPU/GPU 节点的调频工具时，请关闭深睡；不确定时也先关闭。仅安装监视工具不等于正在调频。
 
-检测到 NoActive 或外部强制空闲时，本模块会让路。无法识别所有第三方冻结工具，未提示冲突不代表可以叠加。开启后如遇亮屏卡顿，先关 Standby，再对比一次。
+常用熄屏导航、媒体、热点、投屏或依赖即时消息时，先用非关键闹钟测试一晚，检查提醒、消息、媒体、导航和亮屏恢复，再比较耗电。
 
 ## 设置和核对
 
-开关修改无需重启。固定限频和智能调度共用同一个选择。旧版 App 没有入口时可用以下命令，按需执行其中一条：
+固定限频和智能调度共用本机 `dsleep.conf`。`enable` 是唯一开关，`sleep_caps=auto` 表示自动，手动项按 `policy编号:百分比` 或 `gpu:百分比` 保存，未指定的项仍自动选档。旧键 `DEEP_SLEEP_FREQ` 仅在没有新设置时用于兼容升级，不能再通过通用配置接口写入。以下命令只读：
 
 ```sh
-# 关闭额外降频（默认）
-su -c 'sh /data/adb/modules/soc_freqcap/api.sh conf_set DEEP_SLEEP_FREQ 0'
-# 仅在没有冲突且希望试用时开启
-su -c 'sh /data/adb/modules/soc_freqcap/api.sh conf_set DEEP_SLEEP_FREQ 1'
-```
-
-`DEEP_SLEEP_FREQ` 存在 `/data/adb/soc_freqcap/socfreq.conf`，只接受 `0` 或 `1`。重复、非法或缺失时不启用。配置导入、导出不转移这项选择。关闭深睡总开关时，Standby 偏好保留但不会生效。
-
-```sh
-su -c 'sh /data/adb/modules/soc_freqcap/api.sh conf_get | grep ^DEEP_SLEEP_FREQ='
+su -c 'sh /data/adb/modules/soc_freqcap/api.sh ds_get | grep ^sleep_'
 su -c 'sh /data/adb/modules/soc_freqcap/api.sh status | grep ^standby_'
 su -c 'sh /data/adb/modules/soc_freqcap/api.sh ds_state'
 su -c 'sh /data/adb/modules/soc_freqcap/api.sh logs sleep 40'
@@ -41,6 +31,7 @@ su -c 'cmd deviceidle get deep'
 su -c 'cmd deviceidle get force'
 ```
 
+- `sleep_linked=1` 表示已联动。`sleep_axis_编号` 依次给出簇类型、硬件最高值、省电档、自动档和手动百分比，`sleep_points_编号` 是可选频表。CPU 用 kHz，GPU 用 Hz。
 - `standby_enabled=1` 表示已允许，`standby_active=1` 表示本轮已确认至少一个额外限频请求。启用但未生效时先看 `dsphase`、`dsalarm` 和熄屏策略。
 - `dsactive=1` 表示流程已启动，`dsidle=1` 表示最近一次确认系统 IDLE。两者都不能证明已降频、内核已挂起或实际省电。
 - 深睡日志在 `/data/adb/soc_freqcap/dsleep.log`。频率日志在 `/dev/soc_freqcap/sleep.log`，重启后清空。比较 `screen_off`、`deep=IDLE` 和 `release` 的上限与瞬时频率（CPU 为 kHz，GPU 为 Hz，`-1` 表示未知）。`confirmed_axes` 是确认的降频项数，`external` 是外部改写项数，`pending` 是尚未交还的记录数。`handoff_ms` 只计交还耗时，不是完整亮屏耗时。

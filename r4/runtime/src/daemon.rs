@@ -910,7 +910,7 @@ impl Daemon {
         // extension, never a partial receipt, if the protocol budget is tight.
         let legacy_len=out.len();
         let _=writeln!(out,"control_action={}\nhistory_dropped={}",self.action.label(),self.history.dropped);
-        let _=writeln!(out,"standby_enabled={}\nstandby_active={}",u8::from(self.cfg.fields.on("DEEP_SLEEP_FREQ",false)),u8::from(self.sleeping()));
+        let _=writeln!(out,"standby_enabled={}\nstandby_active={}",u8::from(self.standby.limits.enabled),u8::from(self.sleeping()));
         for row in &rows {
             let id=row.policy.id;
             self.cpu[id as usize].append(&mut out,Some(id),self.action,
