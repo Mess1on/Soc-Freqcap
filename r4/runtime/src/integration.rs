@@ -1318,8 +1318,8 @@ fn standby_requires_fresh_doze_and_releases_before_foreground_lookup() -> io::Re
 
 #[test]
 fn game_feedback_uses_real_steps_and_releases_on_debt_or_external_cap() -> io::Result<()> {
-    for exit in ["burst", "queue", "external", "excluded", "observe", "screen", "thermal", "focus", "charge", "vendor", "reuse", "unreadable", "reset", "pending", "relax"] {
-        let m=Mirror::new()?;
+    for exit in ["burst", "queue", "external", "excluded", "observe", "screen", "thermal", "focus", "charge", "vendor", "reuse", "unreadable", "reset", "pending", "relax", "scan_budget"] {
+        let mut m=Mirror::new()?;
         let cfg=CONF.replace("FAS_ENABLED=0", &format!("FAS_ENABLED=1\nFAS_OBSERVE={}\nR4_OPT_FAS_OBSERVE=1",u8::from(exit=="observe")));
         let cfg=if exit=="relax" {format!("{cfg}FAS_CORRECT=0\n")} else {cfg};
         fs::write(m.0.config(),cfg)?;
@@ -1354,6 +1354,10 @@ fn game_feedback_uses_real_steps_and_releases_on_debt_or_external_cap() -> io::R
         let node=m.0.root.join(format!("{C}/policy6/scaling_max_freq"));
         let mut seen=Vec::new();
         for k in 0..=48_i64 {
+            // The frame tape has synthetic timestamps. Give its pressure scan a
+            // deterministic duration too, including the 24/25 ms boundary.
+            let over = exit == "scan_budget" && k == 48;
+            m.0.scan_elapsed = Some(std::time::Duration::from_millis(if over { 25 } else { 24 }));
             input.now=50000+400*k;
             let mut text=String::from("10000000\n");
             for n in (0..=60).rev() {
@@ -1381,7 +1385,8 @@ fn game_feedback_uses_real_steps_and_releases_on_debt_or_external_cap() -> io::R
                 _=>{}
             }}
             let valid=d.prepare(&m.0).is_some();
-            let status=d.sampled(&m.0,&input,valid)?;
+            let status=d.sampled(&m.0,&input,valid).map_err(|e|
+                io::Error::new(e.kind(),format!("{exit} k={k} sampled: {e}")))?;
             let value=|key:&str|status.lines().find_map(|s|s.strip_prefix(key)).unwrap_or("-");
             if exit=="observe" {assert_eq!(value("fas_exclusive="),"0");}
             if k==47 || k==48 {
@@ -1390,6 +1395,11 @@ fn game_feedback_uses_real_steps_and_releases_on_debt_or_external_cap() -> io::R
                 assert_eq!(api.lines().filter(|l|l.starts_with("fas_effective=")).count(),1,"{exit}: {api}");
                 assert!(api.lines().any(|l|l==format!("fas_effective={}",value("fas_effective="))),"{exit}: {api}");
                 assert!(!m.0.runtime.join("cores.lock").exists());
+                if k==47 && exit=="scan_budget" {
+                    assert_eq!(value("fas_effective="),"1");
+                    assert!(m.0.runtime.join("caps.saved").is_file());
+                    assert_eq!(fs::read(&node)?,b"3993600\n");
+                }
                 if k==47 && exit=="observe" {assert!(api.contains("fas_state=observe\n"));}
                 if k==47 && exit=="burst" {
                     let claim=|now|crate::api_status::report_at(&m.0,&m.0.module,||now);
@@ -1425,7 +1435,10 @@ fn game_feedback_uses_real_steps_and_releases_on_debt_or_external_cap() -> io::R
                 }
                 if k==47 && exit=="pending" {
                     let journal=m.0.runtime.join("caps.saved");
-                    fs::rename(&journal,journal.with_extension("hidden"))?;
+                    assert_eq!(value("fas_effective="),"1","{exit} k={k}: {} {}",
+                        value("fas_state="),value("fas_reason="));
+                    fs::rename(&journal,journal.with_extension("hidden")).map_err(|e|
+                        io::Error::new(e.kind(),format!("{exit} k={k} hide dev/soc_freqcap/caps.saved: {e}")))?;
                     assert!(readback()?.contains("fas_effective=0\n"));
                     fs::rename(journal.with_extension("hidden"),&journal)?;
                     assert!(readback()?.contains("fas_effective=1\n"));
@@ -1448,6 +1461,14 @@ fn game_feedback_uses_real_steps_and_releases_on_debt_or_external_cap() -> io::R
             if k==48 {
                 assert_eq!(value("fas_effective="),"0","{exit}");
                 assert_eq!(value("fas_exclusive="),value("fas_pending="),"{exit}");
+                if exit=="scan_budget" {
+                    assert_eq!(value("fas_reason="),"scan_budget");
+                    assert_eq!(value("fas_state="),"cooldown");
+                    assert_eq!(value("fas_pending="),"0");
+                    assert_eq!(value("handoff_pending="),"0");
+                    assert!(!m.0.runtime.join("caps.saved").try_exists()?);
+                    assert_eq!(fs::read(&node)?,b"4608000\n");
+                }
                 if exit=="pending" {
                     assert_eq!(value("fas_state="),"pending");
                     assert_eq!(value("fas_pending="),"1");

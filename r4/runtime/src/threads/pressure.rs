@@ -142,12 +142,24 @@ pub(crate) struct Meter {
     last: Option<Load>,
 }
 
+// Replay the same budget checks even when the host deschedules a test.
+#[cfg(test)]
+struct ScanClock(Instant, Option<std::time::Duration>);
+#[cfg(test)]
+impl ScanClock {
+    fn elapsed(&self) -> std::time::Duration {
+        self.1.unwrap_or_else(|| self.0.elapsed())
+    }
+}
+
 impl Meter {
     pub fn sample(&mut self, p:&Paths, pid:i32, start:u64, map:&Layout, at:i64) -> Result<Option<Load>, &'static str> {
         let elapsed = at.saturating_sub(self.at);
         if self.at != 0 && !(0..=1600).contains(&elapsed) { return Err("stale"); }
         if self.at != 0 && elapsed < 500 { return Ok(self.last); }
         let begin = Instant::now();
+        #[cfg(test)]
+        let begin = ScanClock(begin, p.scan_elapsed);
         let proc = p.root.join(format!("proc/{pid}"));
         let dir = proc.join("task");
         let leader = snapshot(&dir.join(pid.to_string()),pid,true,map,&mut self.schema).ok_or("threads")?;

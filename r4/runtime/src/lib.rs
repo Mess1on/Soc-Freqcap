@@ -58,11 +58,15 @@ pub struct Paths {
     pub data: PathBuf,
     pub runtime: PathBuf,
     pub module: PathBuf,
+    // Per-mirror replay time, never a system or configuration option.
+    #[cfg(test)]
+    pub(crate) scan_elapsed: Option<std::time::Duration>,
 }
 impl Paths {
     pub fn android() -> Self { Self::at(Path::new("/")) }
     pub fn at(root:&Path) -> Self {
-        Self {root:root.to_owned(), data:root.join("data/adb/soc_freqcap"),
+        Self {#[cfg(test)] scan_elapsed:None,
+              root:root.to_owned(), data:root.join("data/adb/soc_freqcap"),
               runtime:root.join("dev/soc_freqcap"), module:root.join("data/adb/modules/soc_freqcap")}
     }
     pub fn cpus(&self)->PathBuf {self.root.join("sys/devices/system/cpu")}
