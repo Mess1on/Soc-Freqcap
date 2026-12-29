@@ -813,6 +813,11 @@ ds_unforce() {
     local current state src
     ds_idle_clear
     [ "$ds_doze_sent" = 1 ] || return 0
+    # A legacy or damaged record with no unique boot cannot prove ownership.
+    # Keep it for inspection; never unforce another controller's request.
+    if [ -z "$ds_force_boot" ]; then
+        ds_unforce_pending=1; return 1
+    fi
     current=$(ds_boot_id)
     if [ -n "$ds_force_boot" ] && [ -z "$current" ]; then
         ds_unforce_pending=1; return 1
@@ -846,17 +851,23 @@ ds_snap_finish() {
 
 # 快照还在 = 上次没走正常退出。启动时立即还原。
 ds_snap_restore_if_any() {
-    local c="" a added="" dozed="" boot=""
+    local c="" a added="" dozed="" boot="" nd=0 nb=0
     ds_idle_clear
     [ -f "$DS_SNAP" ] || return 0
     while IFS='=' read -r k v; do
         case "$k" in
             constants) c="$v" ;;
             added) [ -n "$v" ] && added="$added $v" ;;
-            dozed) dozed="$v" ;;
-            boot) boot=$v ;;
+            dozed) dozed="$v"; nd=$((nd+1)) ;;
+            boot) boot=$v; nb=$((nb+1)) ;;
         esac
     done <"$DS_SNAP" 2>/dev/null
+    if [ "$nd" -gt 1 ] || [ "$nb" -gt 1 ] || { [ "$dozed" = 1 ] && [ -z "$boot" ]; }; then
+        # Preserve the *original* ambiguous snapshot, including legacy entries.
+        ds_quit=1
+        log_ds "强制空闲归属不明，保留快照，未发起解除请求"
+        return 1
+    fi
     if [ "$dozed" = 1 ]; then
         ds_doze_sent=1; ds_force_boot=$boot
         ds_unforce
@@ -2005,7 +2016,7 @@ ds_main() {
     trap 'ds_shutdown' 0 1 2 3 15
     ds_conf_load
     # 即使开关已关闭或另一模块接管，也先处理本模块崩溃留下的快照。
-    ds_snap_restore_if_any
+    ds_snap_restore_if_any || { [ "$ds_quit" != 1 ] || exit 1; }
     # 外部墓碑（NoActive）接管冻结/Doze 时，本模块不再做任何策略迁移。
     # 必须在同步名单之前拦截，避免两个控制器争用。
     if [ -d "/data/adb/modules/NoActive" ] || [ -d "/data/adb/modules/noactive" ]; then

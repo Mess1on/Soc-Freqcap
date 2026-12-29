@@ -43,8 +43,12 @@ def check(items):
     check_prop(items['module.prop'])
     assert all(k in items['socfreqd'] for k in (NAME.encode(), b'standby_enabled=', b'standby_active=', b'FAS_MARGIN_MHZ'))
     assert all(v in items['socfreqd'] for v in (b'cpu_downonly=1',b'cpu_control=',b'min_control=system',b'cpu_min_khz_',b'cpu_max_khz_',b'cpu_cur_khz_',b'cpu_goal_',b'cap_events=',b'cpu_frequency_limits'))
-    assert b'cpu_system=1' not in items['socfreqd'] and b'cap_event_count' in items['api.sh']
-    assert b'cpu_control' in items['api.sh'] and b'min_control' in items['api.sh']
+    assert b'cpu_system=1' not in items['socfreqd']
+    # A short match arm can compile to immediates. Check actual response strings;
+    # the preview smoke test also dispatches the command under QEMU.
+    assert all(k in items['socfreqd'] for k in (b'gpu_competitor=', b'safemode=', b'state=unknown\nscreen=on\nsoff=30',
+        b'cap_event_count', b'cpu_control', b'min_control', b'fas_tune_api', b'fas_effective'))
+    assert items['api.sh'].count(b'"$BIN" api-status "$ROOT"') == 1
     assert items['META-INF/com/google/android/updater-script'].strip()==b'#MAGISK'
     for p in BIN:elf(items[p])
     assert b'cap_only=1' in items['socfreqd'] and b'sched_high_perf_cluster_freq_cap' not in items['socfreqd']

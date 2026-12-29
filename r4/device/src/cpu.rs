@@ -178,6 +178,14 @@ impl Engine {
         })
     }
 
+    /// App readback only. A historical or pre-boot Max is not a live frame lease.
+    pub fn frame_receipt(&self, id: u32, base: i64, target: i64) -> bool {
+        self.journal.boot.is_some() && self.holding_cpu(id, target)
+            && self.journal.get(&max_path(id)).is_some_and(|r| {
+                r.boot == self.journal.boot && r.before == base
+            })
+    }
+
     pub fn cpu(&self, id: u32) -> io::Result<CpuSnapshot> {
         if id >= 16 {
             return Err(invalid());

@@ -30,6 +30,19 @@ timeout 15 qemu-aarch64 "$out/socfreqd" export >"$out/export.txt"
 grep -Fxq "ver=${version#socfreqd }" "$out/export.txt"
 grep -Fxq 'cpu_downonly=1' "$out/export.txt"
 grep -Fxq 'cpu_min_lock=0' "$out/export.txt"
+# Reject missing/legacy CLI implementations before sealing the paired API.
+# No module path is supplied; the read-only command must reject it before I/O.
+rc=0
+timeout 15 qemu-aarch64 "$out/socfreqd" api-status >"$out/api-status-args.txt" || rc=$?
+[[ $rc == 2 && ! -s "$out/api-status-args.txt" ]]
+# Verify that both transaction commands are present in the shipped ELF.
+# No lock or write arguments are supplied. Never target a real installation.
+rc=0
+timeout 15 qemu-aarch64 "$out/socfreqd" file-tx 8<&- >"$out/file-tx.txt" 2>"$out/file-tx.err" || rc=$?
+[[ $rc == 8 && ! -s "$out/file-tx.txt" ]] && grep -Fxq 'E/BUSY' "$out/file-tx.err" || exit 1
+rc=0
+timeout 15 qemu-aarch64 "$out/socfreqd" scene-tx 8<&- >"$out/scene-tx.txt" 2>"$out/scene-tx.err" || rc=$?
+[[ $rc == 1 && ! -s "$out/scene-tx.txt" ]] && grep -Fxq 'E/BAD_ARGS' "$out/scene-tx.err" || exit 1
 printf '%s\n' "$version" >"$out/version.txt"
 cp "$out/socfreqd" candidate/socfreqd
 python3 r4/package/preview.py

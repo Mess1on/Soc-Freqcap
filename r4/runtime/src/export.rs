@@ -132,19 +132,26 @@ fn gpu_rows(out:&mut String,bytes:&[u8],c:&Config,gpu:Option<GpuSnapshot>,probe:
     let _=writeln!(out,"gpu_ok=1\ngpu_unit=Hz\ngpu_kind={kind}");
 }
 pub fn report(p:&Paths,probe:bool)->std::io::Result<String> {
-    let mut b=String::with_capacity(4096);
     let cfg=Config::cli_snapshot(p)?;let e=Engine::new(&p.root)?;let topo=e.topology()?;
     let status=super::read_small(&p.status(),8192).unwrap_or_default();
+    Ok(render(p, &cfg, &e, &topo, &status, probe, false))
+}
+
+/// Share the same frame and hardware sample with the app protocol verifier.
+pub(crate) fn render(p:&Paths,cfg:&Config,e:&Engine,topo:&[Policy],status:&[u8],probe:bool,app:bool)->String {
+    let mut b=String::with_capacity(4096);
     if probe{b.push_str("=== CPU: down only (kHz); Min and WALT: system ===\n");}
     else {
-        headers(&mut b,p,&cfg,std::str::from_utf8(&status).unwrap_or_default());
-        backend(&mut b);b.push_str(&cores::report(p,false));
+        headers(&mut b,p,cfg,std::str::from_utf8(status).unwrap_or_default());
+        backend(&mut b);
+        let cores=if app { cores::snapshot(p) } else { cores::report(p,false) };
+        b.push_str(&cores);
     }
-    cpu_rows(&mut b,p,&cfg,&e,&topo,probe);
+    cpu_rows(&mut b,p,cfg,e,topo,probe);
     if probe {b.push_str("=== cap backend ===\n");backend(&mut b);b.push_str("=== GPU ===\n");}
     // GPU 探测失败不应吞掉 CPU/进程状态；以不可用行降级，写入端仍会拒绝。
-    gpu_rows(&mut b,&status,&cfg,e.gpu().ok().flatten(),probe);
-    Ok(b)
+    gpu_rows(&mut b,status,cfg,e.gpu().ok().flatten(),probe);
+    b
 }
 
 #[cfg(test)]

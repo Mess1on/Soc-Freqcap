@@ -10,7 +10,10 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub mod config;
+mod api_status;
 mod control;
+mod transaction;
+mod scene_tx;
 // 旧版适配器用于主机时序对照；设备侧只使用 sf_sensors::Monitor。
 #[cfg(not(target_os="android"))]
 pub mod adapt;
@@ -158,6 +161,8 @@ pub fn dispatch(p:&Paths,args:&[OsString])->Option<i32> {
         return Some(match result {Ok(())=>0, Err(e)=>{eprintln!("socfreqd: {e}");1}});
     }
     if cmd==b"control" {return Some(control::run(&args[1..]));}
+    if cmd==b"scene-tx" {return Some(scene_tx::run(p,&args[1..]));}
+    if cmd==b"file-tx" {return Some(transaction::run(p,&args[1..]));}
     if matches!(cmd,b"label"|b"labels"|b"icon"|b"iconpath"|b"score") {return sf_resources::dispatch(args);}
     if matches!(cmd,b"gpu_boost_info"|b"ktune_info") {
         let argv=args.iter().map(|v|String::from_utf8_lossy(v.as_bytes()).into_owned()).collect::<Vec<_>>();
@@ -187,6 +192,11 @@ pub fn dispatch(p:&Paths,args:&[OsString])->Option<i32> {
         }
         b"owner-status" => {let _=writeln!(out,"alive={}",u8::from(current_owner(p).is_some()));}
         b"version" => {let _=writeln!(out,"socfreqd {VERSION}");}
+        b"api-status" => {
+            if args.len()!=2 {return Some(2);}
+            let Ok(text)=api_status::report(p,Path::new(&args[1])) else {return Some(3)};
+            if out.write_all(text.as_bytes()).and_then(|_| out.flush()).is_err() {return Some(3);}
+        }
         b"status" => {
             let bytes=single(&p.status(),8191);
             let _=out.write_all(if bytes.is_empty(){b"state=unknown\n"}else{&bytes});

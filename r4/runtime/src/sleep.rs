@@ -42,6 +42,19 @@ fn notify(p: &Paths) -> io::Result<()> {
     fifo.write_all(b"1\n")
 }
 
+// Offline shadow only. The Shell worker is still the sole executor. None of
+// these parsers, transitions, or proposed actions ship in the daemon.
+#[cfg(test)]
+mod alarm;
+#[cfg(test)]
+mod probes;
+#[cfg(test)]
+mod records;
+#[cfg(test)]
+mod model;
+#[cfg(test)]
+mod replay;
+
 #[cfg(test)]
 mod tests {
     use super::*;

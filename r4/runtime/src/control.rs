@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 //! Pure configuration filter. No paths, device writes or daemon ownership:
-//! api.sh supplies the snapshot and commits a successful response under its lock.
+//! CLI and file transactions use the same pure planner under the API lock.
 mod schema;
 mod update;
 mod view;
@@ -12,13 +12,13 @@ use std::ffi::OsString;
 use std::io::{self, Read, Write};
 
 #[derive(Debug, PartialEq)]
-struct Error(i32, String);
+pub(crate) struct Error(pub(crate) i32, pub(crate) String);
 
 fn error(reason: &str) -> Error {
     Error(1, reason.into())
 }
 
-fn execute(args: &[&str], mut input: impl Read) -> Result<String, Error> {
+pub(crate) fn execute(args: &[&str], mut input: impl Read) -> Result<String, Error> {
     let Some((&cmd, rest)) = args.split_first() else { return Err(error("BAD_ARGS")); };
     if cmd == "conf_keys" && rest.is_empty() {
         return Ok(schema::keys(false).join("\n") + "\n");

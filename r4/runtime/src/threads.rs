@@ -8,6 +8,7 @@ use crate::{
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 mod journal;
 mod profile;
+mod registry;
 mod rules;
 pub(crate) use rules::inspect;
 pub(crate) fn profile_inspect(raw: &[u8]) -> Option<String> {
@@ -16,7 +17,7 @@ pub(crate) fn profile_inspect(raw: &[u8]) -> Option<String> {
 mod topology;
 pub(crate) mod pressure;
 use journal::Restore;
-use std::{fmt::Write as FmtWrite, fs, io, path::Path};
+use std::{fmt::Write as FmtWrite, fs, io, path::Path, time::Instant};
 use topology::{cpulist, online_mask, topology, Mask, Plan};
 
 const MAX_TASKS: usize = 16;
@@ -144,17 +145,13 @@ fn proc_stat(raw: &[u8], wanted: i32) -> Option<Stat> {
     if name.len() >= 32 {
         return None;
     }
-    let rest = std::str::from_utf8(&raw[close + 1..])
+    let mut rest = std::str::from_utf8(&raw[close + 1..])
         .ok()?
-        .split_whitespace()
-        .collect::<Vec<_>>();
+        .split_whitespace();
     // Fields after the closing ')' begin at field 3.
-    if rest.len() <= 38 {
-        return None;
-    }
-    let nice = rest.get(16)?.parse::<i64>().ok()?;
-    let start = rest.get(19)?.parse::<u64>().ok()?;
-    let policy = rest.get(38)?.parse::<u64>().ok()?;
+    let nice = rest.nth(16)?.parse::<i64>().ok()?;
+    let start = rest.nth(2)?.parse::<u64>().ok()?;
+    let policy = rest.nth(18)?.parse::<u64>().ok()?;
     if start == 0 {
         return None;
     }
@@ -178,12 +175,14 @@ fn uid_status(raw: &[u8], pid: i32) -> Option<u32> {
         return None;
     }
     let line = s.lines().find(|l| l.starts_with("Uid:"))?;
-    let v = line
-        .split_whitespace()
-        .skip(1)
-        .map(|x| x.parse::<u32>().ok())
-        .collect::<Option<Vec<_>>>()?;
-    (v.len() == 4 && v.iter().all(|x| *x == v[0]) && app_uid(v[0])).then_some(v[0])
+    let mut values = line.split_whitespace().skip(1);
+    let uid = values.next()?.parse::<u32>().ok()?;
+    for _ in 0..3 {
+        if values.next()?.parse::<u32>().ok()? != uid {
+            return None;
+        }
+    }
+    (values.next().is_none() && app_uid(uid)).then_some(uid)
 }
 
 fn task_gone(e: &io::Error) -> bool {
@@ -343,31 +342,10 @@ fn config_num(cfg: &Config, key: &str, default: i32, low: i32, high: i32) -> i32
         .filter(|n| (*n >= low) && (*n <= high))
         .unwrap_or(default)
 }
-// 只扫描 Android 普通应用。对照平台包表，避免仅凭可修改的进程名给其他 UID 绑核。
-fn package_ids(p: &Paths) -> io::Result<BTreeMap<String, u32>> {
-    let raw = text(&p.root.join("data/system/packages.list"), 4 * 1024 * 1024)?;
-    let mut ids = BTreeMap::new();
-    for line in raw.split(|b| *b == b'\n') {
-        let mut fields = line.split(|b| *b == b' ');
-        let (Some(pkg), Some(id)) = (fields.next(), fields.next()) else {
-            continue;
-        };
-        let (Ok(pkg), Some(uid)) = (
-            std::str::from_utf8(pkg),
-            parse_num(id).and_then(|n| u32::try_from(n).ok()),
-        ) else {
-            continue;
-        };
-        if app_uid(uid) {
-            ids.insert(pkg.to_owned(), uid);
-        }
-    }
-    Ok(ids)
-}
-
 #[derive(Default)]
 struct Pass {
     queue: VecDeque<Session>,
+    registry: Option<registry::Registry>,
     tasks: Option<fs::ReadDir>,
     seen: BTreeSet<i32>,
     matches: usize,
@@ -384,7 +362,6 @@ struct Request {
 
 impl Threads {
     fn discover(&mut self, p: &Paths, cfg: &Config, plan: Plan, input: &Input) -> io::Result<()> {
-        let ids = package_ids(p)?;
         let packages = self
             .profile
             .packages(plan)
@@ -398,6 +375,12 @@ impl Threads {
                 cfg.enabled(key) && cfg.mode(pkg) != Mode::Full
             })
             .collect::<BTreeSet<_>>();
+        if packages.is_empty() {
+            self.starts.clear();
+            self.pass = Pass::default();
+            return Ok(());
+        }
+        let ids = registry::Registry::read(p, &packages)?;
         let mut sessions = Vec::new();
         for entry in fs::read_dir(p.root.join("proc"))?.flatten() {
             let Some(pid) = entry
@@ -414,7 +397,7 @@ impl Threads {
             if !packages.contains(package.as_str()) {
                 continue;
             }
-            let Some(&uid) = ids.get(crate::config::package(&package)) else {
+            let Some(uid) = ids.lookup(&package) else {
                 continue;
             };
             if read_uid(p, pid, pid).ok().flatten() != Some(uid) {
@@ -435,6 +418,7 @@ impl Threads {
         self.starts
             .retain(|k, _| sessions.iter().any(|s| *k == (s.pid, s.start)));
         self.pass = Pass::default();
+        self.pass.registry = Some(ids);
         for app in sessions {
             if self.reserved_game.as_deref()==Some(crate::config::package(&app.package)) { continue; }
             let start = *self.starts.entry((app.pid, app.start)).or_insert(input.now);
@@ -452,7 +436,13 @@ impl Threads {
             return None;
         }
         let mask = affinity_get(tid).ok()??;
-        let live = allowed(p, app.pid, tid, false).ok()??;
+        // Proposal only. The batch checks online again and verified() rereads
+        // both cpuset and online around every individual write.
+        let group = cpuset_group(p, app.pid, tid, false).ok()??;
+        let live = effective_cpuset(p, &group).ok()?? & plan.online;
+        if live == 0 {
+            return None;
+        }
         let target = if let Some(t) = self.rules.lookup(&app.package, st.name()) {
             let result = plan.resolve(t)? & live;
             if result == 0 {
@@ -565,7 +555,9 @@ impl Threads {
         let Some(r) = self.owned.get_mut(&tid) else {
             return Ok(());
         };
-        self.dirty = true;
+        // A failed retry with identical pending bytes needs no new journal.
+        // Keep any earlier dirty bit (including a failed atomic publication).
+        self.dirty |= !r.pending;
         r.pending = true;
         let check = || -> io::Result<Restore> {
             if read_stat(p, r.pid, r.pid)?.map(|s| s.start) != Some(r.process_start)
@@ -587,7 +579,7 @@ impl Threads {
             }
             if cur == r.applied || cur == (r.applied & live) {
                 return Ok(if r.before & live != 0 {
-                    Restore::Write
+                    Restore::Write(r.before & live)
                 } else {
                     Restore::Pending
                 });
@@ -596,9 +588,9 @@ impl Threads {
         };
         match check().unwrap_or(Restore::Pending) {
             Restore::Pending => return Ok(()),
-            Restore::Write => {
-                if check().ok() != Some(Restore::Write)
-                    || !affinity_set(tid, r.before).unwrap_or(false)
+            Restore::Write(mask) => {
+                if check().ok() != Some(Restore::Write(mask))
+                    || !affinity_set(tid, mask).unwrap_or(false)
                 {
                     return Ok(());
                 }
@@ -612,6 +604,7 @@ impl Threads {
             Restore::Done => {}
         }
         self.owned.remove(&tid);
+        self.dirty = true;
         Ok(())
     }
     pub(crate) fn has_pending(&self) -> bool {
@@ -620,14 +613,18 @@ impl Threads {
     /// Stop only the selected package's affinity writes. Invalidate partially
     /// scanned batches on both edges; other applications retain their leases.
     pub(crate) fn reserve_game(&mut self, p: &Paths, game: Option<&str>) -> io::Result<bool> {
-        if self.reserved_game.as_deref()==game && !self.has_pending() { return Ok(true); }
+        if game.is_some() {
+            self.load(p)?;
+        }
+        if self.reserved_game.as_deref() == game && !self.has_pending() && !self.dirty {
+            return Ok(true);
+        }
         if self.reserved_game.as_deref() != game {
             self.pass = Pass::default();
             self.next_scan = 0;
             self.reserved_game = game.map(str::to_owned);
         }
         let Some(name) = game else { return Ok(true) };
-        self.load(p)?;
         let mut owners = BTreeMap::new();
         let mut release = Vec::new();
         for row in self.owned.values() {
@@ -714,11 +711,34 @@ impl Threads {
             return self.stop_reason(p, "handoff");
         }
         let now = input.now;
+        let started = Instant::now();
         let Some(online) = online_mask(p) else {
             return self.stop_reason(p, "topology");
         };
         if self.plan.is_some_and(|a| a.online != online) {
             self.yield_tasks(p)?;
+        }
+        // Do not wait for a full ordinary sweep to retry outstanding returns.
+        // A blocked task cannot be reclaimed, but other apps can still run.
+        if self.has_pending() {
+            let pending: Vec<_> = self
+                .owned
+                .values()
+                .filter(|r| r.pending)
+                .map(|r| r.tid)
+                .collect();
+            for tid in pending {
+                self.restore_one(p, tid)?;
+            }
+            self.flush_if_dirty(p)?;
+            self.state = if self.has_pending() {
+                "pending"
+            } else if self.owned.is_empty() {
+                "wait"
+            } else {
+                "active"
+            };
+            self.why = if self.has_pending() { "restore" } else { "-" };
         }
         self.scene = match (daily, game) {
             (true, true) => "both",
@@ -740,6 +760,9 @@ impl Threads {
                 return Ok(());
             }
             let plan = topology(p).unwrap_or_else(|| Plan::physical(online));
+            if plan.online != online {
+                return self.stop_reason(p, "topology");
+            }
             self.plan = Some(plan);
             self.next_scan =
                 now.saturating_add(i64::from(config_num(cfg, "THREAD_SCAN_SEC", 8, 2, 30)) * 1000);
@@ -748,9 +771,17 @@ impl Threads {
             }
         }
         let plan = self.plan.ok_or_else(|| err("missing CPU topology"))?;
+        let registration = self.pass.registry.as_ref().map(|ids| ids.version);
+        let authorized = || authorized() && registration.is_none_or(|v| v.current(p));
+        // Yield once at the existing scan deadline. A pass already overdue
+        // (or expedited by a focus change) must still make normal progress.
+        let remaining = self.next_scan.saturating_sub(now);
         let mut batch = Vec::new();
         // 逐批推进，避免超多线程进程长时间阻塞同一守护的其他工作。
-        for _ in 0..512 {
+        for index in 0..512 {
+            if index > 0 && remaining > 0 && started.elapsed().as_millis() >= remaining as u128 {
+                break;
+            }
             let Some(app) = self.pass.queue.front() else {
                 break;
             };
@@ -769,7 +800,7 @@ impl Threads {
             else {
                 continue;
             };
-            if self.pass.seen.contains(&tid) {
+            if self.pass.seen.contains(&tid) || self.owned.get(&tid).is_some_and(|r| r.pending) {
                 continue;
             }
             let Some(q) = self.task_request(p, app, tid, plan) else {
@@ -795,6 +826,9 @@ impl Threads {
         if !authorized() || online_mask(p) != Some(online) {
             return self.stop_reason(p, "handoff");
         }
+        if !batch.is_empty() && !self.pass.registry.as_ref().is_some_and(|ids| ids.confirm(p)) {
+            return self.stop_reason(p, "identity");
+        }
         self.apply_batch(p, batch, &authorized)?;
         if !authorized() {
             return self.stop_reason(p, "handoff");
@@ -802,9 +836,9 @@ impl Threads {
         if self.pass.queue.is_empty() {
             let stale = self
                 .owned
-                .keys()
-                .filter(|tid| !self.pass.seen.contains(tid))
-                .copied()
+                .values()
+                .filter(|r| !r.pending && !self.pass.seen.contains(&r.tid))
+                .map(|r| r.tid)
                 .collect::<Vec<_>>();
             for tid in stale {
                 self.restore_one(p, tid)?;

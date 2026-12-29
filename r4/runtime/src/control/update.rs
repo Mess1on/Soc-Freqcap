@@ -76,6 +76,18 @@ pub(super) fn plan(text: &str, cmd: &str, args: &[&str]) -> Result<(usize, Strin
     }
     if count == 0 { return Ok((0, String::new())); }
     pairs(text, &edits, single)?;
+    // A strategy-only import must not reactivate dormant opt-ins from a
+    // previous cap session. Reject the whole import rather than editing keys
+    // that were not in the request. An explicit local change remains separate.
+    if import && edits.get("STRATEGY")==Some(&"cap") {
+        let old=crate::config::Fields::parse(text);
+        if old.get("STRATEGY")!=Some("cap") {
+            let dormant=|k:&str| old.get(k)==Some("1") && old.get(&format!("R4_OPT_{k}"))==Some("1") && !edits.contains_key(k);
+            let active_fas=old.get("FAS_ENABLED")==Some("1") && old.get("FAS_OBSERVE")==Some("0")
+                && old.get("R4_OPT_FAS_OBSERVE")==Some("1") && !edits.contains_key("FAS_ENABLED") && !edits.contains_key("FAS_OBSERVE");
+            if active_fas || dormant("THREAD_ALLOC") || dormant("THREAD_ALLOC_GAME") {return Err(error("BAD_KV"));}
+        }
+    }
     // Only a local off -> on action can opt a new installation into automatic
     // control. Imports never activate it or inherit a stale local grant.
     if edits.get("FAS_ENABLED")==Some(&"1") && !edits.contains_key("FAS_OBSERVE") {

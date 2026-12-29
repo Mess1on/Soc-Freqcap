@@ -347,7 +347,7 @@ ds_start() {
       _suspect=; "$SLEEP" 15; continue
     fi
     if [ "$_svc_state" = paused ]; then svc_log "resumed"; _svc_state=running; fi
-    if [ -d "$DATA/.scene.pending" ]; then
+    if [ -e "$DATA/.scene.pending" ] || [ -L "$DATA/.scene.pending" ]; then
       sh "$MODDIR/api.sh" scene_recover 9<&- || { "$SLEEP" 10; continue; }
     fi
     if alive; then

@@ -4,7 +4,7 @@ use super::*;
 pub(super) enum Restore {
     Done,
     Pending,
-    Write,
+    Write(Mask),
 }
 
 fn valid_boot(s: &str) -> bool {
@@ -76,7 +76,9 @@ impl Threads {
             .into_iter()
             .map(|r| (r.tid, r))
             .collect();
-        self.dirty = self.owned.is_empty();
+        // decode treats even active rows as pending. Persist that transition
+        // on the first incomplete recovery, then skip unchanged retries.
+        self.dirty = true;
         self.loaded = true;
         Ok(())
     }
@@ -89,7 +91,7 @@ impl Threads {
     }
 }
 
-fn decode(raw: &[u8], boot: &str) -> io::Result<Vec<Owned>> {
+pub(super) fn decode(raw: &[u8], boot: &str) -> io::Result<Vec<Owned>> {
     if !raw.ends_with(b"\n") {
         return Err(err("short affinity journal"));
     }

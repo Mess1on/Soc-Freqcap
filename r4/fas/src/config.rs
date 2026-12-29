@@ -40,7 +40,7 @@ impl Mode {
     }
 }
 
-fn excluded(text: &str, pkg: &str) -> Option<bool> {
+pub(super) fn excluded(text: &str, pkg: &str) -> Option<bool> {
     if !text.is_empty() && !text.ends_with('\n') { return None; }
     let mut names = HashSet::new();
     for name in text.split_terminator('\n') {
