@@ -14,7 +14,7 @@ use std::time::Duration;
 static STOP:AtomicBool=AtomicBool::new(false);
 extern "C" fn interrupt(_:libc::c_int){ STOP.store(true,Ordering::Relaxed); }
 pub fn stopping()->bool{STOP.load(Ordering::Relaxed)}
-fn handlers()->io::Result<()> {
+pub(crate) fn handlers()->io::Result<()> {
     // SAFETY: the handler has the C signal ABI, performs only an atomic store,
     // remains valid for the lifetime of the process, and does not unwind.
     unsafe {
@@ -41,7 +41,8 @@ pub(crate) fn runtime_identity(dir:&Path)->io::Result<(u64,u64)> {
     Ok((info.dev(), info.ino()))
 }
 pub fn write_atomic(dir:&Path,name:&str,data:&[u8])->io::Result<()> {
-    if !matches!(name,"heartbeat"|"status"|"topology.saved"|"state"|"pause"|"cores.state"|"fas.last"|"controls.saved"|"affinity.saved"|"sleep.log") {
+    if !matches!(name,"heartbeat"|"status"|"topology.saved"|"state"|"pause"|"cores.state"|"fas.last"|"controls.saved"|"affinity.saved"|"sleep.log"
+        |"dsleep.log"|"dsleep.pid"|"ds_idle"|"ds_state"|"ds_snap.conf"|"ds_stats.conf"|"ds_wakes.conf"|"ds_white_miss"|"owner"|"pid") {
         return Err(fail("unsupported output"));
     }
     let tmp=dir.join(format!(".{name}.{}.{}",std::process::id(),mono_ms()));

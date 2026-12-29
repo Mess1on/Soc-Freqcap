@@ -183,6 +183,7 @@ fn frame(cfg: &Config, delta: u64) -> Frame<'_> {
         observed: FORCED,
     };
     Frame {
+        live: None,
         now,
         end: now,
         event: Event::Timer,
@@ -658,4 +659,71 @@ fn retry_and_crash_recovery() {
             Action::Retire
         ]
     );
+}
+
+#[test]
+fn vendor_wall_clock_annotation_is_not_part_of_epoch() {
+    let sample = "nowRTC=1800000000000=2027-01-15 08:00:00.000 nowELAPSED=123456\nNext alarm clock information: none\n";
+    let scan = |s: &str| classify(Complete(s), NOW, NOW, NOW);
+    assert_eq!(scan(sample), Alarm::Clear);
+    assert_eq!(scan(&sample.replace("none", "1800000060000")), Alarm::Soon);
+    assert_eq!(scan(&sample.replace("1800000000000", "1800000010001")), Alarm::Unknown);
+    assert_eq!(scan(&sample.repeat(2)), Alarm::Unknown);
+}
+
+#[test]
+fn executor_precommit_and_live_readback_are_ordered() {
+    use std::cell::RefCell;
+    struct Mock(RefCell<Vec<&'static str>>, &'static str);
+    impl Effects for Mock {
+        fn persist(&self, s:&str)->bool {
+            let owns = s.contains("dozed=1\n");
+            self.0.borrow_mut().push(if owns {"intent"} else {"saved"});
+            !owns || self.1!="disk"
+        }
+        fn clear(&self) {self.0.borrow_mut().push("clear");}
+        fn release(&self, boot:&str)->bool {
+            assert_eq!(boot,BOOT);self.0.borrow_mut().push("release");self.1!="stuck"
+        }
+        fn preflight(&self,_:Source,_:Readback,_:u64)->bool {
+            self.0.borrow_mut().push("preflight");self.1!="changed"
+        }
+        fn force(&self,_:Source)->(Reply,Readback){
+            assert_eq!(self.0.borrow().last(),Some(&"intent"));
+            self.0.borrow_mut().push("submit");
+            (match self.1 {"timeout"=>Reply::Failure,"revoked"=>Reply::NotSent,_=>Reply::Success},FORCED)
+        }
+        fn final_sample(&self,_:bool)->(Guard,Readback,u64,u64){
+            self.0.borrow_mut().push("readback");
+            let mut g=OFF;
+            if self.1=="screen" {g.screen=Some(Screen::Lit);}
+            (g,FORCED,NOW+if self.1=="late" {76} else {61},987)
+        }
+        fn publish(&self,lease:&str)->bool {
+            assert_eq!(lease,format!("idle-v1 1234 123 {BOOT} 987 1 clear\n"));
+            self.0.borrow_mut().push("publish");self.1!="lease"
+        }
+        fn change_white(&self,_:&str,_:bool)->bool {panic!("unexpected whitelist write")}
+        fn whitelist(&self)->Option<Vec<String>> {None}
+        fn constants(&self,_:&str)->bool {false}
+        fn counters(&self)->Board {Board::default()}
+    }
+    let c=cfg();
+    for fault in ["ok","changed","revoked","disk","timeout","screen","late","lease","stuck"] {
+        let io=Mock(RefCell::default(),fault);
+        let mut m=prepared(&c);let mut f=frame(&c,60);f.live=Some(&io);
+        m.advance(&f);
+        assert_eq!(m.idle,matches!(fault,"ok"|"stuck"),"{fault}");
+        if matches!(fault,"ok"|"stuck") {
+            assert_eq!(*io.0.borrow(),["preflight","intent","submit","readback","publish"]);
+            f.event=Event::Exit;m.advance(&f);
+            assert!(!m.idle);assert_eq!(m.pending,fault=="stuck");
+        }
+        let calls=io.0.borrow();
+        if matches!(fault,"disk"|"changed") {assert!(!calls.contains(&"submit"));}
+        if matches!(fault,"disk"|"changed"|"revoked") {assert!(!calls.contains(&"release"));}
+        if matches!(fault,"timeout"|"late"|"screen"|"ok"|"stuck") {
+            assert!(calls.iter().position(|s|*s=="clear").unwrap()<calls.iter().position(|s|*s=="release").unwrap());
+        }
+    }
 }

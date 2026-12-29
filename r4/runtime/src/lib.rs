@@ -13,6 +13,7 @@ pub mod config;
 mod api_status;
 mod control;
 mod transaction;
+mod reset_tx;
 mod scene_tx;
 // 旧版适配器用于主机时序对照；设备侧只使用 sf_sensors::Monitor。
 #[cfg(not(target_os="android"))]
@@ -151,6 +152,9 @@ fn active(p:&Paths,kin:bool)->Option<String> {
 /// Unported commands are delegated by the *migration front door* only.
 pub fn dispatch(p:&Paths,args:&[OsString])->Option<i32> {
     let cmd=args.first().map_or(b"start".as_slice(),|a|a.as_bytes());
+    if matches!(cmd,b"sleep-worker"|b"sleep-owner"|b"sleep-stop"|b"sleep-recover"|b"sleep-check") {
+        return Some(if args.len()==1 {sleep::command(p,cmd)} else {2});
+    }
     if matches!(cmd,b"start"|b"stop"|b"uninstall"|b"restart") {
         let result=match cmd {
             b"stop"=>lifecycle::request_stop(p,false),
@@ -163,6 +167,8 @@ pub fn dispatch(p:&Paths,args:&[OsString])->Option<i32> {
     if cmd==b"control" {return Some(control::run(&args[1..]));}
     if cmd==b"scene-tx" {return Some(scene_tx::run(p,&args[1..]));}
     if cmd==b"file-tx" {return Some(transaction::run(p,&args[1..]));}
+    if cmd==b"reset-tx" {return Some(reset_tx::run(p,&args[1..]));}
+    if cmd==b"ai-probe" {return Some(transaction::ai_probe(p,&args[1..]));}
     if matches!(cmd,b"label"|b"labels"|b"icon"|b"iconpath"|b"score") {return sf_resources::dispatch(args);}
     if matches!(cmd,b"gpu_boost_info"|b"ktune_info") {
         let argv=args.iter().map(|v|String::from_utf8_lossy(v.as_bytes()).into_owned()).collect::<Vec<_>>();

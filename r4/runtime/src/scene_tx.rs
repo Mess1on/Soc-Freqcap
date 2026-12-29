@@ -3,6 +3,7 @@
 //! A crash before retirement always rolls back, including after the last rename.
 mod disk;
 mod plan;
+pub(crate) use plan::{categories_fit, editable_group, games_fit, modes_fit, package_ok, preset_axis};
 #[cfg(test)]
 mod tests;
 
@@ -21,6 +22,31 @@ const FILES: [(&str, &str); 3] = [
     ("games", "games.txt"),
 ];
 const PENDING: &str = ".scene.pending";
+
+/// Only the standalone category editor strips preset axes on a balanced install.
+/// A joint scene transaction retains its existing unfiltered seed semantics.
+pub(crate) fn category_seed(p: &Paths, catalog: bool, standalone: bool) -> io::Result<Option<String>> {
+    let defaults = p.data.join("defaults");
+    if optional_directory(&defaults)?.is_some() {
+        if let Some(image) = read(&defaults.join(FILES[1].1))? {
+            if standalone && read(&defaults.join("app_categories_bal.conf"))?.is_some() {
+                let mut seed = String::new();
+                for line in image.text.split_terminator('\n') {
+                    if !line.split_once('=').is_some_and(|(k, _)| plan::preset_axis(k.trim_matches([' ', '\t']))) {
+                        seed.push_str(line);
+                        seed.push('\n');
+                    }
+                }
+                return Ok(Some(seed));
+            }
+            return Ok(Some(image.text));
+        }
+    }
+    if !catalog && optional_directory(&p.module)?.is_some() {
+        return Ok(read(&p.module.join(FILES[1].1))?.map(|image| image.text));
+    }
+    Ok(None)
+}
 
 #[derive(Debug, PartialEq)]
 enum Error {
@@ -77,18 +103,7 @@ impl<'a> Journal<'a> {
         Ok(())
     }
     fn defaults(&self, catalog: bool) -> io::Result<String> {
-        let defaults = self.p.data.join("defaults");
-        if optional_directory(&defaults)?.is_some() {
-            if let Some(image) = read(&defaults.join(FILES[1].1))? {
-                return Ok(image.text);
-            }
-        }
-        if !catalog && optional_directory(&self.p.module)?.is_some() {
-            if let Some(image) = read(&self.p.module.join(FILES[1].1))? {
-                return Ok(image.text);
-            }
-        }
-        Ok(String::new())
+        Ok(category_seed(self.p, catalog, false)?.unwrap_or_default())
     }
     fn set(&self, args: &[OsString], catalog: bool) -> Result<(), Error> {
         self.authorized()?;

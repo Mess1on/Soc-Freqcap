@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-//! Offline counterpart of ds_alarm_scan. Keep RTC and elapsed units distinct;
+//! Alarm capture classifier. Keep RTC and elapsed units distinct;
 //! a record's package, flags and time must never come from different alarms.
 use super::probes::Probe;
 use std::collections::BTreeSet;
@@ -366,7 +366,10 @@ fn scan(raw: &str, now: u64) -> Option<Alarm> {
         (false, false, false, false, false);
     for s in text.lines().map(str::trim).filter(|s| !s.is_empty()) {
         if s.starts_with("nowrtc") {
-            if stamp(field(s, "nowrtc")?)?.abs_diff(now) > 10_000 {
+            // Android may append '=YYYY-MM-DD hh:mm:ss.SSS' after the epoch.
+            // Only this field allows the extra separator, never alarm times.
+            let epoch = field(s, "nowrtc")?.split('=').next()?;
+            if ev.rtc || stamp(epoch)?.abs_diff(now) > 10_000 {
                 return None;
             }
             ev.rtc = true;

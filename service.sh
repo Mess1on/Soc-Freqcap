@@ -219,27 +219,14 @@ stale() {
   [ "$((_now - _mt))" -gt "$_lim" ]
 }
 
-# 深度睡眠是独立 shell 进程，靠 pid 文件 + cmdline 认人。
-# 只看 pid 文件不够：kill -9 后文件残留，看护会永远以为它还活着。
-ds_alive() {
-  for _f in "$DS_PID" "$DATA/run/dsleep.lock.d/pid"; do
-    [ -f "$_f" ] || continue
-    _p=$(cat "$_f" 2>/dev/null)
-    case "$_p" in ''|*[!0-9]*) continue ;; esac
-    [ -d "/proc/$_p" ] || continue
-    if tr '\0' ' ' < "/proc/$_p/cmdline" 2>/dev/null | grep -q 'deep_sleep\.sh'; then
-      # 运行锁里的 pid 才是真身；顺手把陈旧的 pid 文件纠正过来，
-      # 否则下一轮 watchdog 还会把它当"没在跑"再拉起一次。
-      [ "$_f" != "$DS_PID" ] && echo "$_p" > "$DS_PID" 2>/dev/null
-      return 0
-    fi
-  done
-  return 1
-}
+# 兼容旧脚本交接；新进程必须持有目录锁、出生时间和当前 ELF 身份。
+ds_alive() { "$DAEMON" sleep-owner >/dev/null 2>&1; }
 
 ds_start() {
   allowed || return 0
-  [ -f "$DS_SH" ] || return 0
+  [ -x "$DAEMON" ] && [ -f "$DS_SH" ] || return 0
+  ds_alive && return 0
+  if [ -e "$DATA/ds_snap.conf" ]; then "$DAEMON" sleep-recover || return 1; fi
   # 外部墓碑已接管冻结/Doze：本模块不再拉起深睡进程，避免抢白名单。
   if [ -d "/data/adb/modules/NoActive" ] || [ -d "/data/adb/modules/noactive" ]; then
     return 0
@@ -256,9 +243,10 @@ ds_start() {
       exit
     }' "$DATA/dsleep.conf" 2>/dev/null)
   [ "$_e" = "1" ] || return 0
-  ds_alive && return 0
   allowed || return 0
-  rm -f "$DS_PID" 2>/dev/null
+  if [ ! -e "$DATA/builtin_white.base.txt" ] && [ -f "$MODDIR/scripts/builtin_white.txt" ]; then
+    sh "$MODDIR/api.sh" ds_seed_builtin >/dev/null 2>&1 && cp "$MODDIR/scripts/builtin_white.txt" "$DATA/builtin_white.base.txt"
+  fi
   if command -v setsid >/dev/null 2>&1; then
     setsid sh "$DS_SH" >/dev/null 2>&1 < /dev/null &
   else
@@ -347,7 +335,8 @@ ds_start() {
       _suspect=; "$SLEEP" 15; continue
     fi
     if [ "$_svc_state" = paused ]; then svc_log "resumed"; _svc_state=running; fi
-    if [ -e "$DATA/.scene.pending" ] || [ -L "$DATA/.scene.pending" ]; then
+    if [ -e "$DATA/.scene.pending" ] || [ -L "$DATA/.scene.pending" ] ||
+       [ -e "$DATA/.reset.pending" ] || [ -L "$DATA/.reset.pending" ]; then
       sh "$MODDIR/api.sh" scene_recover 9<&- || { "$SLEEP" 10; continue; }
     fi
     if alive; then

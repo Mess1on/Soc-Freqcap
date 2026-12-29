@@ -42,16 +42,15 @@ fn notify(p: &Paths) -> io::Result<()> {
     fifo.write_all(b"1\n")
 }
 
-// Offline shadow only. The Shell worker is still the sole executor. None of
-// these parsers, transitions, or proposed actions ship in the daemon.
-#[cfg(test)]
+// The worker runs in a separate process. Sampling in the frequency daemon
+// still only emits exit hints; it never launches a blocking Android RPC.
 mod alarm;
-#[cfg(test)]
 mod probes;
-#[cfg(test)]
 mod records;
-#[cfg(test)]
 mod model;
+mod worker;
+mod platform;
+pub(crate) use worker::{command, identity};
 #[cfg(test)]
 mod replay;
 

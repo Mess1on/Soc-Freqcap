@@ -22,6 +22,8 @@ use topology::{cpulist, online_mask, topology, Mask, Plan};
 
 const MAX_TASKS: usize = 16;
 const MAX_CUSTOM: usize = 8192;
+pub(crate) const MAX_OWNED: usize = MAX_TASKS + MAX_CUSTOM;
+const RETRY_BATCH: usize = 128;
 #[cfg(not(test))]
 const CPU_BYTES: usize = 128;
 const APP_UID_LOW: u32 = 10_000;
@@ -103,13 +105,26 @@ pub(crate) struct Threads {
     why: &'static str,
     enabled: bool,
     reserved_game: Option<String>,
+    game_clear: bool,
+    retry_cursor: i32,
 }
 
 fn err(s: &'static str) -> io::Error {
     io::Error::other(s)
 }
 fn text(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
-    crate::read_small(path, limit)
+    use std::io::Read;
+    // Avoid the small, growing reads of an empty Vec on hot procfs paths.
+    // Still consume through EOF and reject overflow, including short reads.
+    if limit > 4096 {
+        return crate::read_small(path, limit);
+    }
+    let mut buf = Vec::with_capacity(limit + 1);
+    crate::open_read(path)?.take((limit + 1) as u64).read_to_end(&mut buf)?;
+    if buf.len() > limit {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(buf)
 }
 fn parse_num(s: &[u8]) -> Option<u64> {
     if s.is_empty() || !s.iter().all(u8::is_ascii_digit) {
@@ -360,8 +375,30 @@ struct Request {
     previous: Option<Owned>,
 }
 
+// Positive leader identity is only a first-pass hint within a single return
+// batch. No failed lookup, cpuset or affinity is reused to retire a lease.
+#[derive(Default)]
+struct LeaderHint(Option<(i32, u64, u32)>);
+
+impl LeaderHint {
+    fn matches(&mut self, p: &Paths, r: &Owned) -> io::Result<bool> {
+        let key = (r.pid, r.process_start, r.uid);
+        if r.pid != r.tid && self.0 == Some(key) {
+            return Ok(true);
+        }
+        if read_stat(p, r.pid, r.pid)?.map(|s| s.start) != Some(r.process_start)
+            || read_uid(p, r.pid, r.pid)? != Some(r.uid)
+        {
+            return Ok(false);
+        }
+        self.0 = Some(key);
+        Ok(true)
+    }
+}
+
 impl Threads {
     fn discover(&mut self, p: &Paths, cfg: &Config, plan: Plan, input: &Input) -> io::Result<()> {
+        let delay = i64::from(config_num(cfg, "THREAD_DELAY_SEC", 0, 0, 10)) * 1000;
         let packages = self
             .profile
             .packages(plan)
@@ -372,7 +409,9 @@ impl Threads {
                 } else {
                     "THREAD_ALLOC"
                 };
-                cfg.enabled(key) && cfg.mode(pkg) != Mode::Full
+                // Preserve an existing first-seen clock across a reservation.
+                (delay != 0 || self.reserved_game.as_deref() != Some(crate::config::package(pkg)))
+                    && cfg.enabled(key) && cfg.mode(pkg) != Mode::Full
             })
             .collect::<BTreeSet<_>>();
         if packages.is_empty() {
@@ -414,13 +453,14 @@ impl Threads {
             });
         }
         sessions.sort_by_key(|s| (input.package.as_ref() != Some(&s.package), s.pid));
-        let delay = i64::from(config_num(cfg, "THREAD_DELAY_SEC", 0, 0, 10)) * 1000;
         self.starts
             .retain(|k, _| sessions.iter().any(|s| *k == (s.pid, s.start)));
         self.pass = Pass::default();
         self.pass.registry = Some(ids);
         for app in sessions {
-            if self.reserved_game.as_deref()==Some(crate::config::package(&app.package)) { continue; }
+            if self.reserved_game.as_deref() == Some(crate::config::package(&app.package)) {
+                continue;
+            }
             let start = *self.starts.entry((app.pid, app.start)).or_insert(input.now);
             if input.now.saturating_sub(start) >= delay {
                 self.pass.queue.push_back(app);
@@ -430,16 +470,28 @@ impl Threads {
         }
         Ok(())
     }
-    fn task_request(&self, p: &Paths, app: &Session, tid: i32, plan: Plan) -> Option<Request> {
+    fn task_request(
+        &self, p: &Paths, app: &Session, tid: i32, plan: Plan,
+        last_group: &mut Option<(String, Mask)>,
+    ) -> Option<Request> {
         let st = read_stat(p, app.pid, tid).ok()??;
-        if !rules::safe_custom(&st) || read_uid(p, app.pid, tid).ok()?? != app.uid {
+        if (tid == app.pid && st.start != app.start)
+            || !rules::safe_custom(&st) || read_uid(p, app.pid, tid).ok()?? != app.uid
+        {
             return None;
         }
         let mask = affinity_get(tid).ok()??;
         // Proposal only. The batch checks online again and verified() rereads
         // both cpuset and online around every individual write.
         let group = cpuset_group(p, app.pid, tid, false).ok()??;
-        let live = effective_cpuset(p, &group).ok()?? & plan.online;
+        let live = match last_group {
+            Some((name, m)) if *name == group => *m,
+            _ => {
+                let m = effective_cpuset(p, &group).ok()?? & plan.online;
+                *last_group = Some((group, m));
+                m
+            }
+        };
         if live == 0 {
             return None;
         }
@@ -537,7 +589,7 @@ impl Threads {
                     r.pending = false;
                 }
             } else {
-                self.restore_one(p, tid)?;
+                self.restore_one(p, tid, &mut LeaderHint::default())?;
             }
         }
         self.dirty = true;
@@ -551,7 +603,14 @@ impl Threads {
         }
         self.dirty = true;
     }
-    fn restore_one(&mut self, p: &Paths, tid: i32) -> io::Result<()> {
+    fn restore_many(&mut self, p: &Paths, tids: &[i32]) -> io::Result<()> {
+        let mut hint = LeaderHint::default();
+        for &tid in tids {
+            self.restore_one(p, tid, &mut hint)?;
+        }
+        self.flush_if_dirty(p)
+    }
+    fn restore_one(&mut self, p: &Paths, tid: i32, hint: &mut LeaderHint) -> io::Result<()> {
         let Some(r) = self.owned.get_mut(&tid) else {
             return Ok(());
         };
@@ -559,11 +618,10 @@ impl Threads {
         // Keep any earlier dirty bit (including a failed atomic publication).
         self.dirty |= !r.pending;
         r.pending = true;
-        let check = || -> io::Result<Restore> {
-            if read_stat(p, r.pid, r.pid)?.map(|s| s.start) != Some(r.process_start)
-                || read_stat(p, r.pid, tid)?.map(|s| s.start) != Some(r.task_start)
-                || read_uid(p, r.pid, r.pid)? != Some(r.uid)
-                || read_uid(p, r.pid, tid)? != Some(r.uid)
+        let check = |leader: &mut LeaderHint| -> io::Result<Restore> {
+            if !leader.matches(p, r)?
+                || (r.pid != tid && (read_stat(p, r.pid, tid)?.map(|s| s.start) != Some(r.task_start)
+                    || read_uid(p, r.pid, tid)? != Some(r.uid)))
             {
                 return Ok(Restore::Done);
             }
@@ -586,10 +644,11 @@ impl Threads {
             }
             Ok(Restore::Done)
         };
-        match check().unwrap_or(Restore::Pending) {
+        match check(hint).unwrap_or(Restore::Pending) {
             Restore::Pending => return Ok(()),
             Restore::Write(mask) => {
-                if check().ok() != Some(Restore::Write(mask))
+                // The write guard must reread the leader even on a hint hit.
+                if check(&mut LeaderHint::default()).ok() != Some(Restore::Write(mask))
                     || !affinity_set(tid, mask).unwrap_or(false)
                 {
                     return Ok(());
@@ -610,32 +669,59 @@ impl Threads {
     pub(crate) fn has_pending(&self) -> bool {
         self.owned.values().any(|r| r.pending)
     }
+    fn unrelated(p: &Paths, row: &Owned, name: &str) -> bool {
+        read_cmdline(p, row.pid).ok().flatten().is_some_and(|cmd| {
+            profile::valid_package(&cmd) && crate::config::package(&cmd) != name
+        }) && read_stat(p, row.pid, row.pid).ok().flatten().is_some_and(|s| s.start == row.process_start)
+            && read_uid(p, row.pid, row.pid).ok().flatten() == Some(row.uid)
+    }
+
+    /// Ordinary affinity sync can add pending returns after game admission.
+    /// Verify the final set before advertising a handoff; never retry a write here.
+    pub(crate) fn confirm_game_clear(&mut self, p: &Paths, name: &str) -> bool {
+        if !self.game_clear || self.reserved_game.as_deref() != Some(name) || self.dirty {
+            return false;
+        }
+        let mut verified = BTreeSet::new();
+        self.game_clear = self.owned.values().filter(|r| r.pending).all(|r| {
+            !verified.insert((r.pid, r.process_start, r.uid)) || Self::unrelated(p, r, name)
+        });
+        self.game_clear
+    }
+
     /// Stop only the selected package's affinity writes. Invalidate partially
     /// scanned batches on both edges; other applications retain their leases.
     pub(crate) fn reserve_game(&mut self, p: &Paths, game: Option<&str>) -> io::Result<bool> {
         if game.is_some() {
             self.load(p)?;
         }
-        if self.reserved_game.as_deref() == game && !self.has_pending() && !self.dirty {
-            return Ok(true);
-        }
-        if self.reserved_game.as_deref() != game {
+        let changed = self.reserved_game.as_deref() != game;
+        if changed {
             self.pass = Pass::default();
             self.next_scan = 0;
             self.reserved_game = game.map(str::to_owned);
+            self.game_clear = false;
         }
         let Some(name) = game else { return Ok(true) };
+        if self.game_clear && !self.has_pending() && !self.dirty {
+            return Ok(true);
+        }
+        // No new game requests can enter while reserved. Recheck outstanding
+        // returns by process identity, not UID alone (shared UIDs are valid).
+        let rescan = !self.game_clear;
+        self.game_clear = false;
         let mut owners = BTreeMap::new();
         let mut release = Vec::new();
-        for row in self.owned.values() {
-            let matches = owners.entry(row.pid).or_insert_with(|| {
-                read_cmdline(p, row.pid).ok().flatten().is_none_or(|cmd| crate::config::package(&cmd) == name)
-            });
-            if *matches { release.push(row.tid); }
+        for row in self.owned.values().filter(|r| rescan || r.pending) {
+            let key = (row.pid, row.process_start, row.uid);
+            let unrelated = owners.entry(key).or_insert_with(|| Self::unrelated(p, row, name));
+            if !*unrelated {
+                release.push(row.tid);
+            }
         }
-        for tid in release { self.restore_one(p, tid)?; }
-        self.flush_if_dirty(p)?;
-        Ok(!self.has_pending())
+        self.restore_many(p, &release)?;
+        self.game_clear = release.iter().all(|tid| !self.owned.contains_key(tid));
+        Ok(self.game_clear)
     }
 
     pub(crate) fn yield_tasks(&mut self, p: &Paths) -> io::Result<()> {
@@ -648,10 +734,9 @@ impl Threads {
         self.candidates = 0;
         self.scene = "";
         self.focus = None;
-        for tid in self.owned.keys().copied().collect::<Vec<_>>() {
-            self.restore_one(p, tid)?;
-        }
-        self.flush_if_dirty(p)?;
+        self.retry_cursor = 0;
+        let all: Vec<_> = self.owned.keys().copied().collect();
+        self.restore_many(p, &all)?;
         self.state = if self.has_pending() { "pending" } else { "off" };
         self.why = if self.has_pending() { "restore" } else { "off" };
         Ok(())
@@ -721,16 +806,16 @@ impl Threads {
         // Do not wait for a full ordinary sweep to retry outstanding returns.
         // A blocked task cannot be reclaimed, but other apps can still run.
         if self.has_pending() {
-            let pending: Vec<_> = self
-                .owned
-                .values()
-                .filter(|r| r.pending)
-                .map(|r| r.tid)
+            // Only background retries are sliced. Explicit release and game
+            // handoff always drain their full set. Wrap past blocked low TIDs.
+            use std::ops::Bound::{Excluded, Unbounded};
+            let pending: Vec<_> = self.owned.range((Excluded(self.retry_cursor), Unbounded))
+                .chain(self.owned.range(..=self.retry_cursor))
+                .filter_map(|(&tid, r)| r.pending.then_some(tid))
+                .take(RETRY_BATCH)
                 .collect();
-            for tid in pending {
-                self.restore_one(p, tid)?;
-            }
-            self.flush_if_dirty(p)?;
+            self.retry_cursor = pending.last().copied().unwrap_or_default();
+            self.restore_many(p, &pending)?;
             self.state = if self.has_pending() {
                 "pending"
             } else if self.owned.is_empty() {
@@ -777,6 +862,7 @@ impl Threads {
         // (or expedited by a focus change) must still make normal progress.
         let remaining = self.next_scan.saturating_sub(now);
         let mut batch = Vec::new();
+        let mut last_group = None;
         // 逐批推进，避免超多线程进程长时间阻塞同一守护的其他工作。
         for index in 0..512 {
             if index > 0 && remaining > 0 && started.elapsed().as_millis() >= remaining as u128 {
@@ -803,7 +889,7 @@ impl Threads {
             if self.pass.seen.contains(&tid) || self.owned.get(&tid).is_some_and(|r| r.pending) {
                 continue;
             }
-            let Some(q) = self.task_request(p, app, tid, plan) else {
+            let Some(q) = self.task_request(p, app, tid, plan, &mut last_group) else {
                 continue;
             };
             self.pass.matches += 1;
@@ -840,10 +926,7 @@ impl Threads {
                 .filter(|r| !r.pending && !self.pass.seen.contains(&r.tid))
                 .map(|r| r.tid)
                 .collect::<Vec<_>>();
-            for tid in stale {
-                self.restore_one(p, tid)?;
-            }
-            self.flush_if_dirty(p)?;
+            self.restore_many(p, &stale)?;
             self.candidates = self.pass.matches;
         } else {
             self.candidates = self.pass.matches.max(self.owned.len());
@@ -874,6 +957,11 @@ impl Threads {
         let active = self.owned.len() - pending;
         let _=writeln!(out,"ta_bind_api=1\nta_rules_api=1\nta_profile_api=1\nta_custom={active}\nta_rules_count={}",self.rules.count);
         let _=writeln!(out,"ta_tune_api=1\nta_scene={}\nta_state={}\nta_why={}\nta_enabled={}\nta_candidates={}\nta_pending={pending}\nta_active={active}\nta_maint=0\nta_io=0\nta_render=0\nta_work=0",self.scene,self.state,self.why,u8::from(self.enabled),self.candidates);
+        if pending != 0 && self.game_clear && !self.dirty {
+            if let Some(name) = self.reserved_game.as_deref().filter(|s| crate::config::valid_package(s)) {
+                let _ = writeln!(out, "ta_game_clear={name}");
+            }
+        }
     }
 }
 

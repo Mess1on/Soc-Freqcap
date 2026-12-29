@@ -34,7 +34,13 @@ cmd(){
     esac
 }
 '''
-DAEMON='''#!/bin/sh
+DAEMON='''#!/bin/bash
+if [ "$1" = sleep-stop ]; then
+  . "$SIM/reference" || exit 98
+  ds_conf_load
+  ds_snap_restore_if_any
+  exit $?
+fi
 [ "$1" = uninstall ] || exit 98
 echo uninstall >>"$SIM/actions"
 [ "$FAULT" != daemon_error ]
@@ -46,11 +52,15 @@ def main():
     os.umask(0o077)
     worker=Path('scripts/deep_sleep.sh').read_text().split('\ncase "${0##*/}" in')[0]
     uninstall=Path('uninstall.sh').read_text()
-    assert 'ds_snap_restore_if_any' in uninstall and '"$MODDIR/socfreqd" uninstall' in uninstall
+    assert '"$MODDIR/socfreqd" sleep-stop' in uninstall and '"$MODDIR/socfreqd" uninstall' in uninstall
+    reference=Path('rust/ci/sleep_reference.sh').read_text().split('\ncase "${0##*/}" in')[0]
     for fault in ['normal','foreign','oldboot','stuck','pending','daemon_error','missing_boot','duplicate_boot','duplicate_flag']:
         with tempfile.TemporaryDirectory(prefix='sfc-uninstall-') as t:
             root=Path(t).resolve();module=root/'data/adb/modules/soc_freqcap';data=root/'data/adb/soc_freqcap'
             put(module/'scripts/deep_sleep.sh',render(worker,root)+'\n'+MOCK)
+            # The mock uses the frozen reference for expected legacy RPCs;
+            # Rust retry and readback paths run separately in sleep::replay.
+            put(root/'reference',render(reference,root)+'\n'+MOCK)
             put(module/'socfreqd',DAEMON,0o700)
             # Never load a production process list or send a signal, including stale PID cases.
             script=module/'uninstall.sh';put(script,'kill(){ exit 99; }\n'+render(uninstall,root))

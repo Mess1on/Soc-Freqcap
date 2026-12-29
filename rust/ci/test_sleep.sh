@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-# Exercise the actual sleep loop with a synthetic clock and no Android RPCs.
+# Exercise the frozen compatibility reference; runtime tests check Rust parity.
 # No set -e: several device probes encode their results in non-zero statuses.
 lab=$(mktemp -d "${TMPDIR:-/tmp}/sf-sleep.XXXXXX") || exit 1
 trap 'rm -rf "$lab"' EXIT
 mkdir -p "$lab/run" || exit 1
 SOCFREQ_DATA_DIR=$lab
-. ./scripts/deep_sleep.sh || exit 1
+. ./rust/ci/sleep_reference.sh || exit 1
 # Replay the real parsers before replacing Android services with state machines.
 (
     fail() { echo "FAIL $*" >&2; exit 1; }

@@ -39,7 +39,9 @@ def run():
             ('threads.rs', 'fn discover(&mut self, p: &Paths, cfg: &Config, plan: Plan, input: &Input) -> io::Result<()> {', 'discover'),
             ('threads.rs', 'let mut batch = Vec::new();', 'tasks'),
             ('threads.rs', 'permit: &impl Fn() -> bool,\n    ) -> io::Result<()> {', 'apply'),
-            ('threads.rs', 'fn restore_one(&mut self, p: &Paths, tid: i32) -> io::Result<()> {', 'restore_one'),
+            ('threads.rs', 'fn restore_one(&mut self, p: &Paths, tid: i32' +
+             (', hint: &mut LeaderHint' if 'struct LeaderHint(' in (src / 'threads.rs').read_text() else '') +
+             ') -> io::Result<()> {', 'restore_one'),
             ('threads/journal.rs', 'pub(super) fn save(&mut self, p: &Paths) -> io::Result<()> {', 'journal'),
             ('threads/fixtures.rs', 'fn affinity_get(tid: i32) -> io::Result<Option<Mask>> {', 'get'),
             ('threads/fixtures.rs', 'fn affinity_set(tid: i32, mask: Mask) -> io::Result<bool> {', 'set'),

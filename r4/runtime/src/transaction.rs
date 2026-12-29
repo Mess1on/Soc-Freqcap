@@ -14,6 +14,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(test)]
 mod tests;
+mod lists;
+mod ai;
+mod ai_probe;
+pub(crate) use ai_probe::ai_probe;
 
 fn invalid() -> io::Error {
     io::ErrorKind::InvalidData.into()
@@ -74,6 +78,11 @@ enum Kind {
     Rules,
     Profile,
     Sleep,
+    Modes,
+    Games,
+    Categories,
+    AiSmart,
+    AiCap,
 }
 impl Kind {
     fn auxiliary(name: &str) -> Result<Self, Error> {
@@ -92,6 +101,11 @@ impl Kind {
             Self::Rules => ("thread_rules.conf", 98304, 0o600),
             Self::Profile => ("thread_profile.conf", 32768, 0o600),
             Self::Sleep => ("dsleep.conf", 65536, 0o644),
+            Self::Modes => ("app_modes.conf", LIMIT, 0o644),
+            Self::Games => ("games.txt", LIMIT, 0o644),
+            Self::Categories => ("app_categories.conf", LIMIT, 0o644),
+            Self::AiSmart => ("ai_app_caps.conf", LIMIT, 0o600),
+            Self::AiCap => ("ai_app_caps_cap.conf", LIMIT, 0o600),
         }
     }
 }
@@ -332,6 +346,12 @@ fn sleep_change(old: &Snapshot, body: &[u8], intent: &[&str]) -> bool {
 fn execute(p: &Paths, args: &[&str], input: impl Read) -> Result<String, Error> {
     let guard = || require_lock(p);
     guard().map_err(|_| error(8, "BUSY"))?;
+    if let [op @ ("ai-plan" | "ai-commit"), rest @ ..] = args {
+        return ai::edit(p, rest, *op == "ai-plan", input, guard);
+    }
+    if let [op @ ("list" | "list-catalog"), rest @ ..] = args {
+        return lists::edit(p, rest, *op == "list-catalog", guard);
+    }
     if let ["conf", rest @ ..] = args {
         return conf(p, rest, guard);
     }
@@ -371,7 +391,7 @@ fn execute(p: &Paths, args: &[&str], input: impl Read) -> Result<String, Error> 
                 Kind::Profile => crate::threads::profile_inspect(&body).is_some(),
                 Kind::Fas => sf_fas::valid_exclusions(std::str::from_utf8(&body).unwrap_or_default()),
                 Kind::Sleep => sleep_change(&old, &body, intent),
-                Kind::Config => false,
+                Kind::Config | Kind::Modes | Kind::Games | Kind::Categories | Kind::AiSmart | Kind::AiCap => false,
             };
             if !valid {
                 return Err(error(5, "WRITE"));

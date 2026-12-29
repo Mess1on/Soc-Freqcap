@@ -43,6 +43,40 @@ def build(root):
            input=DRIVER,check=True,text=True,env=dict(os.environ,SFC_FIXTURE=str(root)))
 
 
+def list_contracts(d, call, label):
+    modes, games, cats = (d / name for name in ('app_modes.conf', 'games.txt', 'app_categories.conf'))
+    for path in (modes, games, cats):
+        path.unlink(missing_ok=True)
+    assert call('modes_del', 'demo.a', rc=4) == (b'', b'E/NO_MODES\n')
+    assert call('games_del', 'demo.a', rc=4) == (b'', b'E/NO_LIST\n')
+    assert call('cat_set', 'video', 'cpu', '101', rc=1) == (b'', b'E/RANGE\n')
+    assert not any(path.exists() for path in (modes, games, cats))
+    modes.write_bytes(b'# note\r\ndemo.aa=keep')
+    games.write_bytes(b'# note\r\ndemo.a\r\ndemo.aa')
+    cats.write_bytes(b'video_cpu=55\r\nvideo=demo.a\r\n video_gpu =3')
+    def check(target, args, reply, want):
+        others = {p: (p.read_bytes(), p.stat().st_ino) for p in (modes, games, cats) if p != target}
+        assert call(*args) == ((reply+'\n').encode(), b''), args
+        assert target.read_bytes() == want, (args, target.read_bytes(), want)
+        assert all((p.read_bytes(), p.stat().st_ino) == old for p, old in others.items()), args
+    check(modes, ['modes_set', 'demo.a', 'FULL'], 'OK demo.a=full', b'# note\r\ndemo.aa=keep\ndemo.a=full\n')
+    check(modes, ['modes_set', 'demo.a', 'full'], 'DUP demo.a=full', modes.read_bytes())
+    check(modes, ['modes_set', 'demo.a', '65/44:30'], 'OK demo.a=65/44:30', b'# note\ndemo.aa=keep\ndemo.a=65/44:30\n')
+    check(modes, ['modes_del', 'demo.a'], 'OK demo.a', b'# note\ndemo.aa=keep\n')
+    check(modes, ['modes_del', 'demo.a'], 'MISS demo.a', modes.read_bytes())
+    check(games, ['games_add', 'demo.a'], 'DUP demo.a', games.read_bytes())
+    check(games, ['games_del', 'demo.a'], 'OK demo.a', b'# note\ndemo.aa\n')
+    check(games, ['games_add', 'example.game'], 'OK example.game', b'# note\ndemo.aa\nexample.game\n')
+    check(cats, ['cat_set', 'video', 'gpu', '0'], 'OK video_gpu=0', b'video_cpu=55\nvideo=demo.a\nvideo_gpu=0\n')
+    check(cats, ['cat_move', 'demo.a', 'audio'], 'OK demo.a=audio', b'video_cpu=55\nvideo_gpu=0\naudio=demo.a\n')
+    check(cats, ['cat_set_many', 'video', '25', '75', '50'], 'OK',
+          b'video_cpu=55\naudio=demo.a\nvideo_cpu_little=25\nvideo_cpu_big=75\nvideo_gpu=50\n')
+    before = cats.read_bytes()
+    assert call('cat_set', 'video', 'cpu', '75', short=True, rc=5) == (b'', b'E/WRITE\n')
+    assert cats.read_bytes() == before
+    print(label, 'independent list writes, no cross-file changes, short write: PASS')
+
+
 def main():
     assert __debug__
     parser=argparse.ArgumentParser();parser.add_argument('--shell',default='/bin/bash');parser.add_argument('--legacy',type=Path)
@@ -106,6 +140,7 @@ def main():
             for f in [rules,profile,d/'fas_excluded.txt']:assert f.stat().st_mode&0o777==0o600
             assert call('thread_profile_reset',digest(profile))[0]==b'OK\n' and not profile.exists()
             assert sleep.stat().st_mode&0o777==0o644
+            list_contracts(d, call, label)
             print(label,'file-tx, inherited lock, timeout, two writers, short write, modes, no implicit sleep opt-in: PASS')
             if args.legacy:
                 old=fmt(args.legacy.read_text());pairs=[]

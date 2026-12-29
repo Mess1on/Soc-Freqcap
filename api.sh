@@ -113,16 +113,27 @@ api_write_unlock() {
   exec 8<&-
 }
 
+RESET_TX="$DATA/.reset.pending"
+reset_recover() {
+  if [ -e "$RESET_TX" ] || [ -L "$RESET_TX" ]; then
+    api_write_lock
+    [ -x "$BIN" ] && [ ! -L "$BIN" ] && "$BIN" reset-tx recover 8<&8 &&
+      [ ! -e "$RESET_TX" ] && [ ! -L "$RESET_TX" ] || die RECOVERY 5
+  fi
+}
+case "${1:-}" in stop|pause) ;; *) reset_recover ;; esac
+
 # Seed only a missing installation, never the middle of a scene rollback.
 # Keep both source and compact initializers inside this same lock scope.
 _seed=0
 case "${1:-}" in
-  stop|pause|scene_recover|fas_*|kin_*|ai_domain_*) ;;
+  reset_all|stop|pause|scene_recover|fas_*|kin_*|ai_domain_*) ;;
   *)
-    if [ ! -f "$CONF" ] || [ "${1:-}" = reset_all ]; then
+    if [ ! -f "$CONF" ]; then
       [ ! -L "$DATA" ] && [ ! -L "$CONF" ] && [ ! -L "$DATA/defaults" ] || die WRITE 5
       [ -d "$DATA" ] || (umask 077; mkdir -p "$DATA") || die WRITE 5
       api_write_lock
+      reset_recover
       if [ ! -e "$DATA/.scene.pending" ] && [ ! -L "$DATA/.scene.pending" ]; then _seed=1; fi
     fi ;;
 esac
@@ -206,16 +217,6 @@ write_atomic() {
   fi
   rm -f "$_t" 2>/dev/null
   return 1
-}
-
-# 追加之前补一个换行。
-# 两个键同时失效，且 grep 每个键都"在"，页面看不出异常，所以必须补。
-ensure_final_newline() {
-  [ -s "$1" ] || return 0
-  # tail -c 1 拿到末字节，命令替换会吃掉结尾的换行，所以还要 tr 一次才判得准：
-  if [ -n "$(tail -c 1 "$1" 2>/dev/null | tr -d '\n')" ]; then
-    printf '\n' >> "$1" 2>/dev/null
-  fi
 }
 
 list_count() {
@@ -764,44 +765,13 @@ list_installed() {
   return 0
 }
 
-# Count entries as read by the guard, not just installed apps or raw lines.
-scene_fits() {
-  LC_ALL=C awk -v kind="$1" -v add="${3:-}" '
-    function item(v) {
-      gsub(/^[[:space:]]+|[[:space:]]+$/,"",v)
-      if (v!~/^#/ && index(v,".") && (kind=="categories" || !seen[v]++)) n++
-    }
-    kind=="games" { for(i=1;i<=length($0);i+=255)item(substr($0,i,255));next }
-    { p=index($0,"=");if (!p) next; k=substr($0,1,p-1);gsub(/^[ \t]+|[ \t]+$/,"",k)
-      if(kind=="modes") item(k)
-      else if(tolower(k)~/^(video|social|reading|news|audio|tool)$/)item(substr($0,p+1)) }
-    END { if(add!="")item(add);exit (n>512) }' "$2"
-}
-
-list_add() {
-  _p=${1:-}
-  is_package "$_p" || die "BAD_PKG"
-  [ -f "$LIST" ] || : > "$LIST" || die "WRITE" 5
-  # 判重前先规范化：CRLF 的行尾带 \r，-x 判不相等，
-  if tr -d '\r' < "$LIST" | grep -q -F -x -- "$_p"; then
-    printf 'DUP %s\n' "$_p"
-  else
-    scene_fits games "$LIST" "$_p" || die LIMIT 8
-    # 名单末行没有换行时先补一个，否则新包名会和末行粘成 com.a.bcom.c.d：
-    ensure_final_newline "$LIST"
-    printf '%s\n' "$_p" >> "$LIST" || die "WRITE" 5
-    printf 'OK %s\n' "$_p"
-  fi
-}
-
-list_del() {
-  _p=${1:-}
-  is_package "$_p" || die "BAD_PKG"
-  [ -f "$LIST" ] || die "NO_LIST" 4
-  # grep -F -x 整行匹配：包名里的点是正则元字符，不加 -F
-  # 先 tr 规范化行尾：CRLF 的行 -x 判不相等，删不掉。
-  tr -d '\r' < "$LIST" | grep -v -F -x -- "$_p" | write_atomic "$LIST" || die "WRITE" 5
-  printf 'OK %s\n' "$_p"
+# 独立编辑只发布一个文件。沿用 API 锁，不在失败后重放写入。
+list_edit() {
+  local op=list
+  [ "$_API_LOCK_HELD" = 1 ] || die BUSY 8
+  [ -x "$BIN" ] && [ ! -L "$BIN" ] || die NO_BIN 3
+  [ "$CAT_DEFAULT" != "$DATA/defaults/app_categories.conf" ] || op=list-catalog
+  "$BIN" file-tx "$op" "$@" 8<&8
 }
 
 # 排除清单的每段都必须以字母开头；命令行和磁盘使用相同边界。
@@ -899,52 +869,6 @@ cmd_fas() (
 )
 
 # 分应用档位（app_modes.conf）
-is_mode_val() {
-  case "${1:-}" in
-    full|FULL|keep|KEEP|soff|SOFF) return 0 ;;
-    */*)
-      # big/little[:gpu]：两段 CPU 都必须给，1~100；GPU 段可空。
-      _mc=${1%%:*}
-      _mg=${1#*:}
-      [ "$_mg" = "$1" ] && _mg=""
-      _n=0; _r=$_mc
-      while [ -n "$_r" ]; do
-        case "$_r" in
-          */*) _s=${_r%%/*}; _r=${_r#*/} ;;
-          *)   _s=$_r; _r="" ;;
-        esac
-        case "$_s" in ''|*[!0-9]*) return 1 ;; esac
-        [ "$_s" -ge 1 ] && [ "$_s" -le 100 ] || return 1
-        _n=$((_n + 1))
-      done
-      [ "$_n" -eq 2 ] || return 1
-      if [ -n "$_mg" ]; then
-        case "$_mg" in *[!0-9]*) return 1 ;; esac
-        [ "$_mg" -ge 1 ] && [ "$_mg" -le 100 ] || return 1
-      fi
-      return 0
-      ;;
-    *:*)
-      _mc=${1%%:*}
-      _mg=${1#*:}
-      [ -n "$_mc$_mg" ] || return 1
-      if [ -n "$_mc" ]; then
-        case "$_mc" in *[!0-9]*) return 1 ;; esac
-        [ "$_mc" -ge 1 ] && [ "$_mc" -le 100 ] || return 1
-      fi
-      if [ -n "$_mg" ]; then
-        case "$_mg" in *[!0-9]*) return 1 ;; esac
-        [ "$_mg" -ge 1 ] && [ "$_mg" -le 100 ] || return 1
-      fi
-      return 0
-      ;;
-  esac
-  case "$1" in
-    ''|*[!0-9]*) return 1 ;;
-  esac
-  [ "$1" -ge 1 ] && [ "$1" -le 100 ]
-}
-
 # 输出成 "pkg=值" 的纯数据行，供前端渲染；
 modes_list() {
   [ -f "$MODES" ] || return 0
@@ -965,76 +889,12 @@ modes_list() {
   return 0
 }
 
-modes_set() {
-  _p=${1:-}
-  _v=${2:-}
-  is_package "$_p" || die "BAD_PKG"
-  is_mode_val "$_v" || die "BAD_MODE"
-  _v=$(printf '%s' "$_v" | tr 'A-Z' 'a-z')
-  [ -f "$MODES" ] || { mkdir -p "$DATA" 2>/dev/null; : > "$MODES" 2>/dev/null; } \
-    || die "WRITE" 5
-  # 同一应用重复设置要覆盖，不能追加第二行：
-  if tr -d '\r' < "$MODES" | grep -q -F -x -- "$_p=$_v"; then
-    printf 'DUP %s=%s\n' "$_p" "$_v"
-    return 0
-  fi
-  # 判断"这个包已经有条目"用 awk 的 index() 前缀比较，不用 grep -E "^$_p="：
-  if tr -d '\r' < "$MODES" | awk -v k="$_p" 'index($0, k "=") == 1 { f = 1 } END { exit !f }'; then
-    tr -d '\r' < "$MODES" \
-      | awk -v k="$_p" -v v="$_v" 'index($0, k "=") == 1 { print k "=" v; next } { print }' \
-      | write_atomic "$MODES" || die "WRITE" 5
-    printf 'OK %s=%s\n' "$_p" "$_v"
-    return 0
-  fi
-  scene_fits modes "$MODES" "$_p" || die LIMIT 8
-  ensure_final_newline "$MODES"
-  printf '%s=%s\n' "$_p" "$_v" >> "$MODES" || die "WRITE" 5
-  printf 'OK %s=%s\n' "$_p" "$_v"
-}
-
-modes_del() {
-  _p=${1:-}
-  is_package "$_p" || die "BAD_PKG"
-  [ -f "$MODES" ] || die "NO_MODES" 4
-  # 删的是 "pkg=" 前缀那一行（值可能是 full 也可能是 80，只给包名）。
-  if ! tr -d '\r' < "$MODES" | awk -v k="$_p" 'index($0, k "=") == 1 { f = 1 } END { exit !f }'; then
-    printf 'MISS %s\n' "$_p"
-    return 0
-  fi
-  tr -d '\r' < "$MODES" \
-    | awk -v k="$_p" 'index($0, k "=") == 1 { next } { print }' \
-    | write_atomic "$MODES" || die "WRITE" 5
-  printf 'OK %s\n' "$_p"
-}
-
-# 新基线只复制包名，避免恢复默认后把省电分类固化为用户覆盖。
-cat_copy_user() {
-  if [ -f "$DATA/defaults/app_categories_bal.conf" ]; then
-    awk '!/^[ \t]*(video|social|reading|news|audio)_(cpu|cpu_mid2|cpu_mid|cpu_big|cpu_little|gpu)[ \t]*=/' "$1" > "$2"
-  else
-    cp -f "$1" "$2" 2>/dev/null
-  fi
-}
-
 # 应用分类
-_cat_init() {
-  [ -f "$CAT" ] && return 0
-  mkdir -p "$DATA" 2>/dev/null
-  # 装机脚本按芯片省电预设生成的那份优先；没有才退回模块目录原文件。
-  if [ -f "$DATA/defaults/app_categories.conf" ]; then
-    cat_copy_user "$DATA/defaults/app_categories.conf" "$CAT" && return 0
-  fi
-  if [ -f "$CAT_DEFAULT" ]; then
-    cp -f "$CAT_DEFAULT" "$CAT" 2>/dev/null && return 0
-  fi
-  {
-    printf 'video_cpu=44\nvideo_gpu=0\nsocial_cpu=55\nsocial_gpu=0\n'
-    printf 'reading_cpu=50\nreading_gpu=0\nnews_cpu=100\nnews_gpu=0\naudio_cpu=100\naudio_gpu=0\n'
-  } > "$CAT"
-}
+# 分类设置也由 AI 参数域调用，不能只保留顶层命令分派。
+cat_set() { list_edit cat_set "$@"; }
 
 cat_get() {
-  _cat_init
+  list_edit cat_init || return $?
   _def="$DATA/defaults/app_categories.conf"
   # 与守护保持一致：固定模式高于省电区时读取均衡分类基线，手动键永远优先。
   if [ -r "$DATA/defaults/app_categories_bal.conf" ] &&
@@ -1081,75 +941,6 @@ cat_get() {
     done
   done
   printf '%s\n' 'cat_extended=1'
-}
-
-cat_set() {
-  _c=${1:-}
-  _k=${2:-}
-  _v=${3:-}
-  case "$_c" in video|social|reading|news|audio) ;; *) die "BAD_CAT" ;; esac
-  case "$_k" in cpu|cpu_big|cpu_mid2|cpu_mid|cpu_little|gpu) ;; *) die "BAD_CAT_KEY" ;; esac
-  case "$_v" in ''|*[!0-9]*) die "RANGE" ;; esac
-  [ "$_v" -ge 0 ] && [ "$_v" -le 100 ] || die "RANGE"
-  cat_write "$_c" "$_k=$_v"
-  printf 'OK %s_%s=%s\n' "$_c" "$_k" "$_v"
-}
-
-cat_set_many() {
-  [ "$#" -eq 4 ] || die "BAD_ARGS"
-  _c=$1; shift
-  case "$_c" in video|social|reading|news|audio) ;; *) die "BAD_CAT" ;; esac
-  for _v in "$@"; do
-    is_uint "$_v" && [ "$_v" -le 100 ] || die "RANGE"
-  done
-  cat_write "$_c" "cpu_little=$1" "cpu_big=$2" "gpu=$3"
-  printf 'OK\n'
-}
-
-cat_write() {
-  _category=$1; shift
-  _cat_init || die "WRITE" 5
-  _tmpcat="$CAT.edit.$$"
-  # 兼容键两侧有空格和 CRLF 的旧文件；补到最后，覆盖旧的通用 cpu 键。
-  _cat_updates="$*" _cat_name="$_category" awk '
-    BEGIN {
-      n = split(ENVIRON["_cat_updates"], updates, " ")
-      for (i = 1; i <= n; i++) {
-        split(updates[i], pair, "=")
-        keys[ENVIRON["_cat_name"] "_" pair[1]] = 1
-      }
-    }
-    {
-      sub(/\r$/, "", $0)
-      eq = index($0, "=")
-      if (eq > 1) {
-        k = substr($0, 1, eq - 1); gsub(/^[ \t]+|[ \t]+$/, "", k)
-        if (k in keys) next
-      }
-      print
-    }
-    END { for (i = 1; i <= n; i++) print ENVIRON["_cat_name"] "_" updates[i] }
-  ' "$CAT" > "$_tmpcat" && chmod 0644 "$_tmpcat" && mv -f "$_tmpcat" "$CAT" || {
-    rm -f "$_tmpcat"; die "WRITE" 5
-  }
-}
-
-cat_move() {
-  _p=${1:-}
-  _c=${2:-}
-  is_package "$_p" || die "BAD_PKG"
-  case "$_c" in video|social|reading|news|audio|none) ;; *) die "BAD_CAT" ;; esac
-  _cat_init
-  (
-    tmp=$(mktemp "$DATA/.cat.XXXXXX") || die WRITE 5
-    trap 'rm -f "$tmp"' EXIT
-    awk -v p="$_p" -v cat="$_c" '
-      {sub(/\r$/,"");split($0,v,"="); if(v[1]~/^(video|social|reading|news|audio)$/ && v[2]==p)next;print}
-      END{if(cat!="none")print cat "=" p}' "$CAT" > "$tmp" || die WRITE 5
-    [ "$_c" = none ] || scene_fits categories "$tmp" || die LIMIT 8
-    chmod 0644 "$tmp" && mv -f "$tmp" "$CAT" || die WRITE 5
-    printf 'OK %s=%s\n' "$_p" "$_c"
-  )
 }
 
 # Rust owns staging, publication and recovery. Never retry a failed mutation.
@@ -1567,40 +1358,9 @@ _ds_enable() {
     }' "$DS_CONF" 2>/dev/null | awk '{print ($1 == "1") ? 1 : 0; f = 1} END {if (!f) print 0}'
 }
 
-# 读一个 0/1 的开关键（enable / freeze / appops），缺省用给的默认值。
-_ds_switch() {
-  _k=${1:-}; _d=${2:-1}
-  [ -f "$DS_CONF" ] || { echo "$_d"; return 0; }
-  _v=$(awk -v k="$_k" '
-    $0 ~ "^[[:space:]]*" k "[[:space:]]*=" {
-      v = $0
-      sub(/^[^=]*=/, "", v)
-      sub(/#.*/, "", v)
-      gsub(/[[:space:]]/, "", v)
-      print v
-      exit
-    }' "$DS_CONF" 2>/dev/null)
-  case "$_v" in 0|1) echo "$_v" ;; *) echo "$_d" ;; esac
-}
-
-# 当前会选哪个冻结后端：v2（原地）/ v1（独立层级）/ sigstop / off。
-
-# pid 文件只能当线索：kill -9 后文件会残留，真正判据是 /proc 里的 cmdline。
+# 新旧工作进程由同一个只读身份检查识别，不能仅凭 pid 判断。
 _ds_alive() {
-  _p=$(cat "$DS_PID" 2>/dev/null)
-  case "$_p" in ''|*[!0-9]*) echo 0; return 0 ;; esac
-  if [ -d "/proc/$_p" ] && tr '\0' ' ' < "/proc/$_p/cmdline" 2>/dev/null \
-       | grep -q 'deep_sleep\.sh'; then
-    echo 1
-  else
-    echo 0
-  fi
-}
-
-_ds_state_val() {
-  [ -f "$DS_STATE" ] || { echo ""; return 0; }
-  awk -v k="$1" '
-    index($0, k "=") == 1 { print substr($0, length(k) + 2); exit }' "$DS_STATE" 2>/dev/null
+  if [ -f "$DS_PID" ] && "$BIN" sleep-owner >/dev/null 2>&1; then echo 1; else echo 0; fi
 }
 
 _ds_start() {
@@ -1614,7 +1374,6 @@ _ds_start() {
   [ "$(_ds_enable)" = "1" ] || return 0
   [ "$(_ds_alive)" = "1" ] && return 0
   mkdir -p "$RUN" 2>/dev/null
-  rm -f "$DS_PID" 2>/dev/null
   if command -v setsid >/dev/null 2>&1; then
     setsid sh "$DS_SH" 8<&- >/dev/null 2>&1 < /dev/null &
   else
@@ -1635,25 +1394,12 @@ _ds_state_active_off() {
   return 0
 }
 
-# 先发 TERM 让守护自己解冻 + unforce + 撤临时白名单；没来得及退出的按账本/快照兜底。
+# 由 Rust 固定 PID 身份并请求协作退出。退出未确认时不动账本或启动第二实例。
 _ds_stop() {
-  _p=$(cat "$DS_PID" 2>/dev/null)
-  case "$_p" in
-    ''|*[!0-9]*) ;;
-    *)
-      # 只判数字不够：pid 文件残留几天后这个号可能已经被别的进程回收，
-      if [ -d "/proc/$_p" ] \
-         && tr '\0' ' ' < "/proc/$_p/cmdline" 2>/dev/null | grep -q 'deep_sleep\.sh'; then
-        kill "$_p" 2>/dev/null
-        # 同样按 200ms 探：TERM 后的 unforce 通常几百毫秒内就退完，
-        _i=0
-        while [ "$_i" -lt 25 ] && [ -d "/proc/$_p" ]; do sleep 0.2; _i=$((_i + 1)); done
-        [ -d "/proc/$_p" ] && kill -9 "$_p" 2>/dev/null
-      fi
-      ;;
-  esac
-  rm -f "$DS_PID" 2>/dev/null
-  [ -f "$DS_SH" ] && ( . "$DS_SH" >/dev/null 2>&1; ds_conf_load; ds_snap_restore_if_any; ds_freeze_restore_if_any; ds_ops_restore_if_any; ds_appops_restore_if_any )
+  if [ -f "$DS_SH" ]; then
+    "$BIN" sleep-stop 8<&- >/dev/null 2>&1 || return 1
+    ( . "$DS_SH" >/dev/null 2>&1; ds_legacy ) || return 1
+  fi
   _ds_state_active_off
   return 0
 }
@@ -1713,7 +1459,7 @@ cmd_ds_set() {
     if [ "$_v" = "1" ]; then
       _ds_start
     else
-      _ds_stop
+      _ds_stop || die RECOVERY 5
       # 关深睡后把永久豁免/push/IM 补进系统 Doze 白名单，
       if [ -f "$DS_SH" ]; then
         if command -v setsid >/dev/null 2>&1; then
@@ -1977,9 +1723,11 @@ cmd_start() {
 }
 cmd_stop() {
   touch "$PAUSE" 2>/dev/null || die "WRITE" 5
-  _ds_stop
+  local sleep_ok=1
+  _ds_stop || sleep_ok=0
   [ -x "$BIN" ] || die "NO_BIN" 3
   "$BIN" stop >/dev/null 2>&1 && daemon_is 0 || die "STOP" 7
+  [ "$sleep_ok" = 1 ] || die RECOVERY 5
   printf 'OK paused\n'
 }
 cmd_restart() { cmd_start; }
@@ -2044,61 +1792,14 @@ cmd_resume() {
 cmd_ping()    { printf 'PONG\n'; }
 
 cmd_reset_all() {
-  # 当前版本推荐配置：装机/升级脚本会在 $DATA/defaults 更新基线；
-  _def_conf="$DATA/defaults/socfreq.conf"
-  [ -f "$_def_conf" ] || _def_conf="$ROOT/socfreq.conf"
-  [ -f "$_def_conf" ] || die "NO_DEFAULT" 6
-  _def_modes="$DATA/defaults/app_modes.conf"
-  [ -f "$_def_modes" ] || _def_modes="$ROOT/app_modes.conf"
-  _def_cat="$DATA/defaults/app_categories.conf"
-  [ -f "$_def_cat" ] || _def_cat="$ROOT/app_categories.conf"
-  _ds_stop
-
-  # 先写临时文件再 mv：守护每 5 秒按 mtime 重读，直接覆盖可能读到半截配置。
-  cp -f "$_def_conf" "$CONF.tmp" 2>/dev/null \
-    && mv -f "$CONF.tmp" "$CONF" 2>/dev/null || die "WRITE" 5
-  if [ -f "$_def_modes" ]; then
-    cp -f "$_def_modes" "$MODES.tmp" 2>/dev/null \
-      && mv -f "$MODES.tmp" "$MODES" 2>/dev/null || die "WRITE" 5
-  else
-    : > "$MODES" 2>/dev/null
-  fi
-  if [ -f "$_def_cat" ]; then
-    cat_copy_user "$_def_cat" "$CAT.tmp" \
-      && mv -f "$CAT.tmp" "$CAT" 2>/dev/null || die "WRITE" 5
-  else
-    : > "$CAT" 2>/dev/null
-  fi
-
-  # 深睡回到当前默认模板（新装默认 enable=1），再按本机已安装的包补回内置豁免。
-  if [ -f "$DS_SH" ]; then
-    ( SOCFREQ_DATA_DIR="$DATA"; export SOCFREQ_DATA_DIR
-      . "$DS_SH" >/dev/null 2>&1
-      ds_conf_write )
-  else
-    printf 'enable=0\n' > "$DS_CONF.tmp" 2>/dev/null \
-      && mv -f "$DS_CONF.tmp" "$DS_CONF" 2>/dev/null
-  fi
-  if [ -f "$DS_CONF" ] && [ -f "$ROOT/scripts/builtin_white.txt" ]; then
-    pm list packages 2>/dev/null | sed 's/^package://' | tr -d '\r' | sort -u \
-      > "$DATA/.rwinst" 2>/dev/null
-    sed -n 's/^[[:space:]]*\([A-Za-z0-9_][A-Za-z0-9_.]*\).*/\1/p' \
-      "$ROOT/scripts/builtin_white.txt" | sort -u > "$DATA/.rwnew" 2>/dev/null
-    while IFS= read -r _p; do
-      case "$_p" in ''|*[!A-Za-z0-9._]*) continue ;; esac
-      grep -Fqx -- "$_p" "$DATA/.rwinst" 2>/dev/null || continue
-      printf 'white=%s\n' "$_p" >> "$DS_CONF" 2>/dev/null
-    done < "$DATA/.rwnew"
-    rm -f "$DATA/.rwinst" "$DATA/.rwnew" 2>/dev/null
-  fi
-
-  rm -f "$OVR" "$DATA/ai_app_caps.conf" "$DATA/ai_app_caps_cap.conf" 2>/dev/null
-  # 旧版本留下的学习样本；学习模式已移除，恢复默认时一并清掉。
-  rm -f "$DATA/learn.tsv" "$DATA/learn_app.tsv" "$DATA/learn.tsv.since" \
-        "$DATA/learn_meta.tsv" 2>/dev/null
-
-  # 守护会热读配置；恢复默认不改用户的暂停/安全模式状态。
-  if [ -x "$BIN" ] && daemon_is 1; then _ds_start; fi
+  [ "$#" = 0 ] || die BAD_ARGS
+  [ -x "$BIN" ] && [ ! -L "$BIN" ] || die NO_BIN 3
+  local op=apply
+  [ "$CAT_DEFAULT" != "$DATA/defaults/app_categories.conf" ] || op=apply-catalog
+  # 结束标记只在包管理器完整返回时发送。失败不能把部分名单当成完整输入。
+  { pm list packages 8<&- </dev/null 2>/dev/null && printf '#reset-pm-end\n'; } |
+    "$BIN" reset-tx "$op" 8<&8 || exit $?
+  if [ -p "$RUN/ds_event.fifo" ]; then timeout 1 sh -c 'printf "?\n" > "$1"' sh "$RUN/ds_event.fifo" 8<&- 2>/dev/null || :; fi
   printf 'OK reset_all\n'
 }
 
@@ -2239,147 +1940,6 @@ ai_num() {
   LC_ALL=C awk -v max="$1" 'NR == 1 && NF == 1 && $1 ~ /^[0-9]+$/ &&
     length($1) <= 10 && $1 > 0 && $1 <= max { value=$1+0 }
     END { if (NR == 1 && value) printf "%.0f\n", value }'
-}
-
-ai_policy_paths() {
-  for ai_pdir in "$AI_ROOT"/sys/devices/system/cpu/cpufreq/policy*; do
-    [ -d "$ai_pdir" ] || continue
-    ai_id=${ai_pdir##*policy}
-    case "$ai_id" in ''|*[!0-9]*|0[0-9]*) continue ;; esac
-    [ "${#ai_id}" -le 3 ] && printf '%s\n' "$ai_id"
-  done | LC_ALL=C sort -n
-}
-
-ai_core_count() {
-  LC_ALL=C awk '
-    { gsub(/,/, " "); for (i=1; i<=NF; i++) {
-        if ($i !~ /^[0-9]+(-[0-9]+)?$/ || length($i) > 7) { bad=1; continue }
-        n=split($i,r,"-"); first=r[1]+0; last=(n == 2 ? r[2]+0 : first)
-        if (first > last || last > 511) { bad=1; continue }
-        for (c=first; c<=last; c++) if (!seen[c]++) count++
-    }} END { if (!bad && count) print count }'
-}
-
-# Input is the actual kernel frequency table, never scaling limits or generated
-# steps. Sort and deduplicate, then take evenly spaced indices including both ends.
-ai_opps() {
-  LC_ALL=C awk -v div="$1" -v lo="$2" -v hi="$3" '
-    { for (i=1; i<=NF; i++) {
-        if ($i !~ /^[0-9]+$/ || length($i) > 10) continue
-        v=int($i/div); if (v >= lo && v <= hi) print v
-    }}' | LC_ALL=C sort -nu | LC_ALL=C awk '
-    { a[++n]=$1 } END {
-      size=(n > 12 ? 12 : n)
-      for (i=0; i<size; i++) {
-        j=(size == 1 ? 1 : 1+int(i*(n-1)/(size-1)))
-        printf "%s%s", (i ? ":" : ""), a[j]
-      }
-      if (size) print ""
-    }'
-}
-
-ai_cpu_context() (
-  ai_n=0
-  for ai_id in $(ai_policy_paths); do
-    ai_dir="$AI_ROOT/sys/devices/system/cpu/cpufreq/policy$ai_id"
-    ai_lo=$(ai_read_node "$ai_dir/cpuinfo_min_freq" | ai_num 20000000)
-    ai_hi=$(ai_read_node "$ai_dir/cpuinfo_max_freq" | ai_num 20000000)
-    [ -n "$ai_lo" ] && [ -n "$ai_hi" ] && [ "$ai_lo" -le "$ai_hi" ] || continue
-    ai_cores=$(ai_read_node "$ai_dir/related_cpus" | ai_core_count)
-    [ -n "$ai_cores" ] || ai_cores=$(ai_read_node "$ai_dir/affected_cpus" | ai_core_count)
-    [ -n "$ai_cores" ] || continue
-    ai_cap=$(ai_read_node "$ai_dir/scaling_max_freq" | ai_num 20000000)
-    ai_list=$(ai_read_node "$ai_dir/scaling_available_frequencies" | ai_opps 1 "$ai_lo" "$ai_hi")
-    printf 'cpu_%s=%s,%s,%s,%s,%s\n' "$ai_id" "$ai_cores" "$ai_lo" "$ai_hi" "${ai_cap:-0}" "$ai_list"
-    ai_n=$((ai_n+1)); [ "$ai_n" -lt 8 ] || break
-  done
-  return 0
-)
-
-ai_gpu_mtk_rows() {
-  # gpufreqv2 and legacy gpufreq have different separators but both give kHz.
-  ai_read_node "$1" | LC_ALL=C awk '
-    /^[ \t]*\[[0-9]+\][ \t]*freq[ \t]*[:=][ \t]*[0-9]+([, \t]|$)/ {
-      i=$0; sub(/^.*\[/,"",i); sub(/\].*$/,"",i)
-      v=$0; sub(/^[^:=]*[:=][ \t]*/,"",v); sub(/[^0-9].*$/,"",v)
-      if (length(i)<=4 && length(v)<=8 && v+0>=1000 && v+0<=10000000) printf "%d %d\n", i, v
-    }'
-}
-
-ai_gpu_hz_to_mhz() {
-  ai_num 10000000000 | LC_ALL=C awk '$1>=1000000 { print int($1/1000000) }'
-}
-
-ai_gpu_probe() {
-  ai_gpu_kind= ai_gpu_model= ai_gpu_opps= ai_gpu_max= ai_gpu_cap= ai_gpu_control=0 ai_proc_backend=0
-  ai_kgsl="$AI_ROOT/sys/class/kgsl/kgsl-3d0"
-  ai_limit="$AI_ROOT/proc/gpufreqv2/limit_table"
-  ai_rows=$(ai_gpu_mtk_rows "$AI_ROOT/proc/gpufreqv2/stack_working_opp_table")
-  if [ -f "$ai_limit" ] && [ -n "$ai_rows" ]; then
-    ai_gpu_kind=mtk
-    ai_gpu_control=1; ai_proc_backend=1
-    # Individual DEBUG/thermal/PPM rows are not the effective limit. Only use
-    # an explicitly identified current ceiling; otherwise leave cap unknown.
-    ai_idx=$(ai_read_node "$ai_limit" | LC_ALL=C awk '
-      tolower($0) ~ /^[ \t]*current[ _]+ceiling[ \t]*[:=][ \t]*[0-9]+[ \t]*$/ {
-        sub(/^[^:=]*[:=][ \t]*/, ""); print $1+0; exit
-      }')
-  elif [ -d "$ai_kgsl" ]; then
-    ai_gpu_kind=kgsl
-    ai_gpu_model=$(ai_read_node "$ai_kgsl/gpu_model" | ai_label)
-    # The KGSL hw table can contain entries missing from the devfreq table.
-    ai_gpu_opps=$(ai_read_node "$ai_kgsl/gpu_available_frequencies" | ai_opps 1000000 1 10000)
-    ai_dev="$ai_kgsl/devfreq"
-    if [ ! -d "$ai_dev" ]; then
-      for ai_d in "$AI_ROOT"/sys/class/devfreq/*kgsl-3d0; do
-        [ -d "$ai_d" ] || continue
-        # Trust a class alias only if it resolves under this KGSL instance.
-        ai_resolved=$(readlink -f "$ai_d" 2>/dev/null)
-        ai_parent=$(readlink -f "$ai_kgsl" 2>/dev/null)
-        case "$ai_resolved" in "$ai_parent"/*) ai_dev=$ai_d; break ;; esac
-      done
-    fi
-    [ -n "$ai_gpu_opps" ] || ai_gpu_opps=$(ai_read_node "$ai_dev/available_frequencies" | ai_opps 1000000 1 10000)
-    [ -n "$ai_gpu_opps" ] || ai_gpu_opps=$(ai_read_node "$ai_kgsl/freq_table_mhz" | ai_opps 1 1 10000)
-    ai_gpu_cap=$(ai_read_node "$ai_dev/max_freq" | ai_gpu_hz_to_mhz)
-    [ -n "$ai_gpu_cap" ] || ai_gpu_cap=$(ai_read_node "$ai_kgsl/max_gpuclk" | ai_gpu_hz_to_mhz)
-    [ -n "$ai_gpu_cap" ] || ai_gpu_cap=$(ai_read_node "$ai_kgsl/max_clock_mhz" | ai_num 10000)
-    [ -z "$ai_gpu_cap" ] || ai_gpu_control=1
-  else
-    ai_ged="$AI_ROOT/sys/kernel/ged/hal/custom_upbound_gpu_freq"
-    ai_rows=$(ai_gpu_mtk_rows "$AI_ROOT/proc/gpufreq/gpufreq_opp_dump")
-    ai_idx=
-    for ai_d in "$AI_ROOT"/sys/class/misc/mali0/device/devfreq \
-        "$AI_ROOT"/sys/class/misc/mali0/device/devfreq/* \
-        "$AI_ROOT"/sys/class/devfreq/*mali* "$AI_ROOT"/sys/class/devfreq/gpufreq; do
-      [ -d "$ai_d" ] || continue
-      ai_table=$(ai_read_node "$ai_d/available_frequencies" | ai_opps 1000000 1 10000)
-      ai_freq=$(ai_read_node "$ai_d/max_freq" | ai_gpu_hz_to_mhz)
-      [ -n "$ai_table$ai_freq" ] || continue
-      ai_gpu_kind=mali
-      case "${ai_d##*/}" in gpufreq|mtk-mali*) ai_gpu_kind=mtk ;; esac
-      ai_gpu_opps=$ai_table; ai_gpu_cap=$ai_freq
-      [ -z "$ai_gpu_cap" ] || ai_gpu_control=1
-      break
-    done
-    if [ -z "$ai_gpu_kind" ] && [ -n "$ai_rows" ] && [ -f "$ai_ged" ]; then
-      ai_gpu_kind=mtk
-      ai_gpu_control=1; ai_proc_backend=1
-      # Legacy GED is an index, not MHz; use only the table belonging to it.
-      ai_idx=$(ai_read_node "$ai_ged" | LC_ALL=C awk '
-        NR == 1 && NF == 1 && $1 ~ /^[0-9]+$/ && length($1) <= 4 { i=$1+0; ok=1 }
-        END { if (NR == 1 && ok) print i }')
-    fi
-  fi
-  if [ "$ai_proc_backend" -eq 1 ]; then
-    ai_gpu_opps=$(printf '%s\n' "$ai_rows" | LC_ALL=C awk '{print $2}' | ai_opps 1000 1 10000)
-    if [ -n "$ai_idx" ]; then
-      ai_gpu_cap=$(printf '%s\n' "$ai_rows" | LC_ALL=C awk -v idx="$ai_idx" '$1 == idx {print int($2/1000); exit}')
-    fi
-  fi
-  ai_gpu_max=${ai_gpu_opps##*:}
-  # A cap without the same device's hardware table does not establish support.
-  [ -n "$ai_gpu_max" ] || ai_gpu_control=0
 }
 
 ai_pct() {
@@ -2560,50 +2120,20 @@ cmd_ai_context() (
   [ -z "$ai_soc" ] || printf 'device_soc=%s\n' "$ai_soc"
   [ -z "$ai_sdk" ] || printf 'android_sdk=%s\n' "$ai_sdk"
   [ -z "$ai_ram" ] || printf 'ram_mib=%s\n' "$ai_ram"
-  ai_cpu_context
-  ai_gpu_probe
-  [ -z "$ai_gpu_kind" ] || printf 'gpu_kind=%s\n' "$ai_gpu_kind"
-  [ "$ai_gpu_control" -ne 1 ] || printf 'gpu_tunable=1\n'
-  [ -z "$ai_gpu_model" ] || printf 'gpu_model=%s\n' "$ai_gpu_model"
-  [ -z "$ai_gpu_max" ] || printf 'gpu_max_mhz=%s\n' "$ai_gpu_max"
-  [ -z "$ai_gpu_cap" ] || printf 'gpu_cap_mhz=%s\n' "$ai_gpu_cap"
-  [ -z "$ai_gpu_opps" ] || printf 'gpu_opps_mhz=%s\n' "$ai_gpu_opps"
+  "$BIN" ai-probe context || exit $?
   if [ "$#" -eq 1 ]; then
     printf 'app_package=%s\napp_category=%s\napp_mode=%s\napp_caps=%s\n' "$ai_pkg" "$ai_category" "$ai_mode" "$ai_caps"
     [ -z "$ai_token" ] || printf 'app_state_token=%s\n' "$ai_token"
   fi
 )
 
-# Use a unique private sibling and never open the destination for writing.
-# Retain blank lines, CRLF and an unterminated unrelated final line where possible.
+# Rust binds the preview to the locked inode and loader identity. Shell still
+# owns the complete authorization, including the live frame and local token.
 ai_caps_commit() (
-  ai_dst=$1; ai_key=$2; ai_new=$3
-  [ ! -L "$DATA" ] && ai_plain_path "$ai_dst" || die WRITE 5
-  ai_src=/dev/null; ai_lf=1
-  if [ -f "$ai_dst" ]; then
-    ai_src=$ai_dst
-    ai_lf=$(tail -c 1 "$ai_src" | od -An -tu1 | tr -d '[:space:]')
-    if [ -z "$ai_lf" ] || [ "$ai_lf" = 10 ]; then ai_lf=1; else ai_lf=0; fi
-  elif [ "$ai_new" = 0:0:0 ]; then
-    return 0
-  fi
-  umask 077
-  ai_tmp=$(mktemp "$DATA/.ai-app-caps.XXXXXX") || die WRITE 5
-  trap 'rm -f -- "$ai_tmp"' EXIT
-  trap 'exit 1' HUP INT TERM
-  LC_ALL=C awk -v prefix="$ai_key=" -v cap="$ai_new" -v lf="$ai_lf" '
-    function keep(s) { if (kept) print prev; prev=s; pos=NR; kept=1 }
-    index($0,prefix)==1 { found=1; if (cap != "0:0:0") keep(prefix cap ($0 ~ /\r$/ ? "\r" : "")); next }
-    { keep($0) }
-    END {
-      append=(!found && cap != "0:0:0")
-      if (kept) printf "%s%s",prev,(pos < NR || lf || append ? "\n" : "")
-      if (append) print prefix cap
-    }' "$ai_src" > "$ai_tmp" || die WRITE 5
-  if [ "$ai_src" = "$ai_dst" ] && cmp -s "$ai_src" "$ai_tmp"; then return 0; fi
-  [ "$(wc -c < "$ai_tmp")" -le 262144 ] || die WRITE 5
+  set -- app "$ai_pkg" "$ai_caps" "$1"
+  ai_ticket=$(kin_tx ai-plan - "$@") || exit $?
   ai_authorize gpu "$kstamp"
-  ai_plain_path "$ai_dst" && mv -fT -- "$ai_tmp" "$ai_dst" || die WRITE 5
+  kin_tx ai-commit "$ai_ticket" "$@"
 )
 
 cmd_ai_app_apply() {
@@ -2622,7 +2152,7 @@ cmd_ai_app_apply() {
   ai_authorize gpu
   ai_app_state "$1" "$2"
   [ "$ai_token" = "$3" ] || die AI_STALE 8
-  ai_caps_commit "$ai_file" "$ai_pkg" "$4" || return $?
+  ai_caps_commit "$4" || return $?
   [ "$(ai_caps_read "$ai_file" "$ai_pkg")" = "$4" ] || die VERIFY 6
   printf 'OK %s=%s\n' "$ai_pkg" "$4"
 }
@@ -2630,19 +2160,9 @@ cmd_ai_app_apply() {
 # Internal keys are deliberately absent from the general conf_set allowlist.
 # Write the mode-scoped plan in one same-directory rename; cfg stamp observes it.
 ai_commit_fixed() (
-  operation=$1; shift
-  umask 077
-  tmp=$(mktemp "$DATA/.ai-fixed.XXXXXX") || die WRITE 5
-  trap 'rm -f -- "$tmp"' EXIT
-  trap 'exit 1' HUP INT TERM
-  LC_ALL=C awk -v pairs="$*" '
-    BEGIN { n=split(pairs,a," "); for(i=1;i<=n;i++){ q=index(a[i],"="); k[i]=substr(a[i],1,q-1); if(q) val[k[i]]=a[i] } }
-    {line=$0; sub(/^[ \t]+/,"",line); j=index(line,"="); field=substr(line,1,j-1)
-      if(j && field in val){if(!seen[field]++) print val[field]; next} print }
-    END {for(i=1;i<=n;i++) if((k[i] in val)&&!seen[k[i]]) print val[k[i]]}' "$CONF" > "$tmp" || die WRITE 5
-  [ "$(wc -c < "$tmp")" -le 262144 ] || die WRITE 5
-  ai_authorize "$operation" "$kstamp"
-  ai_plain_path "$CONF" && mv -fT -- "$tmp" "$CONF" || die WRITE 5
+  ai_ticket=$(kin_tx ai-plan - "$@") || exit $?
+  ai_authorize "$1" "$kstamp"
+  kin_tx ai-commit "$ai_ticket" "$@"
 )
 
 cmd_ai_cap_apply() {
@@ -2779,9 +2299,11 @@ case "${1:-}" in
   about|kin_context|kin_prepare|cat_get|modes_set|modes_del|cat_set|cat_set_many|cat_move|app_scene_set|reset_all|pkg|ovr_clear|ds_set|\
   ds_white_add|ds_white_del|ds_seed_builtin|start|stop|restart|pause|resume|safemode_off|reconcile_owner|recover_stalled|scene_recover)
     api_write_lock ;;
+  ai_domain_get) [ "${2:-}" != app ] || api_write_lock ;;
   ai_context) [ "$#" -ne 2 ] || api_write_lock ;;
 esac
 
+case "${1:-}" in stop|pause) ;; *) reset_recover ;; esac
 if [ -e "$SCENE_TX" ] || [ -L "$SCENE_TX" ]; then
   case "${1:-}" in
     stop|pause) ;;
@@ -2816,25 +2338,24 @@ case "${1:-}" in
   # 默认只列"这台机上真装了的"。要用全量预设名单时传 all。
   games_list) [ "${2:-}" = all ] && list_all || list_installed ;;
   games_suggest) games_suggest ;;
-  games_add)  list_add "${2:-}" ;;
-  games_del)  list_del "${2:-}" ;;
+  games_add|games_del) list_edit "$1" "${2:-}" ;;
   modes_list) modes_list ;;
   apps_list)  apps_list "${2:-}" ;;
   mode_apps)  mode_apps "${2:-}" ;;
   builtin_white) builtin_white ;;
   builtin_labels) builtin_labels ;;
   labels)     shift; cmd_labels "$@" ;;
-  modes_set)  modes_set "${2:-}" "${3:-}" ;;
-  modes_del)  modes_del "${2:-}" ;;
+  modes_set) list_edit "$1" "${2:-}" "${3:-}" ;;
+  modes_del) list_edit "$1" "${2:-}" ;;
   cat_get)    cat_get ;;
-  cat_set)    cat_set "${2:-}" "${3:-}" "${4:-}" ;;
-  cat_set_many) shift; cat_set_many "$@" ;;
-  cat_move)   cat_move "${2:-}" "${3:-}" ;;
+  cat_set) list_edit "$1" "${2:-}" "${3:-}" "${4:-}" ;;
+  cat_set_many) list_edit "$@" ;;
+  cat_move) list_edit "$1" "${2:-}" "${3:-}" ;;
   app_scene_set) shift; app_scene_set "$@" ;;
   cores)      [ -f "$BIN" ] && "$BIN" cores ;;
   icon)       cmd_icon "${2:-}" ;;
   icons)      shift; cmd_icons "$@" ;;
-  reset_all)  cmd_reset_all ;;
+  reset_all)  shift; cmd_reset_all "$@" ;;
   pkg)        cmd_pkg ;;
   pkg_dir)    cmd_pkg_dir ;;
   ovr_show)   cmd_ovr_show ;;

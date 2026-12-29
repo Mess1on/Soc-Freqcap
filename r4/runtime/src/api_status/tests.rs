@@ -132,6 +132,24 @@ fn missing_conflicting_or_unverified_evidence_never_confirms() {
 }
 
 #[test]
+fn unrelated_pending_requires_unique_same_game_handoff_in_the_daemon_frame() {
+    let frame = GAME.replace("ta_pending=0", "ta_pending=2");
+    let proof = "ta_game_clear=dev.game\n";
+    let msg = reply(HW, &format!("{frame}{proof}"), 100000);
+    assert!(active(&msg) && msg.contains("ta_pending=2\n"));
+    assert!(!active(&reply(&format!("{HW}{proof}"), &frame, 100000)));
+    for bad in ["", "dev.other", "dev.game:child", "-", "dev.game\nta_game_clear=dev.game"] {
+        for text in [GAME, frame.as_str()] {
+            assert!(!active(&reply(HW, &format!("{text}ta_game_clear={bad}\n"), 100000)));
+        }
+    }
+    for count in ["", "+2", "02", "-1", "8209"] {
+        let bad = frame.replace("ta_pending=2", &format!("ta_pending={count}"));
+        assert!(!active(&reply(HW, &format!("{bad}{proof}"), 100000)));
+    }
+}
+
+#[test]
 fn preserve_lists_dual_gpu_projection_and_pending_but_not_injected_capabilities() {
     let hw =
         format!("{HW}policy=a\npolicy=b\ngpu_cap=900000000\nta_bind_api=1\nfas_tune_api=2\nr4_scene=1\n");

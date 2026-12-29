@@ -221,3 +221,99 @@ fn reject_links_insecure_modes_and_overflow() {
     fs::set_permissions(&p.data, Permissions::from_mode(0o777)).unwrap();
     assert!(Target::new(p, Kind::Config).is_err());
 }
+
+#[test]
+fn list_edits_are_scoped_and_reject_stale_or_untrusted_files() {
+    let Lab(ref p) = Lab::new();
+    let edit = |args: &[&str]| lists::edit(p, args, true, || Ok(()));
+    let modes = p.data.join("app_modes.conf");
+    let games = p.data.join("games.txt");
+    let cats = p.data.join("app_categories.conf");
+    assert_eq!(edit(&["games_del", "a.b"]), Err(error(4, "NO_LIST")));
+    assert_eq!(edit(&["modes_del", "a.b"]), Err(error(4, "NO_MODES")));
+    for bad in ["", "65/", "0:12", ":", " 12", "12#x", "12\n", "FoO", "55/66/77", "101"] {
+        assert_eq!(edit(&["modes_set", "a.b", bad]), Err(error(1, "BAD_MODE")));
+    }
+    assert_eq!(edit(&["games_add", "a..b"]), Err(error(1, "BAD_PKG")));
+    assert!(!modes.exists() && !games.exists() && !cats.exists());
+    fs::write(&games, b"keep.game\r\na.b").unwrap();
+    assert_eq!(edit(&["games_add", "a.b"]).unwrap(), "DUP a.b\n");
+    for v in ["FULL", "KEEP", "SOFF", "25", ":55", "65:", "65/55:44"] {
+        assert_eq!(edit(&["modes_set", "a.b", v]).unwrap(), format!("OK a.b={}\n", v.to_ascii_lowercase()));
+    }
+    assert_eq!(fs::read(&games).unwrap(), b"keep.game\r\na.b");
+    assert!(!cats.exists());
+    let change = ["modes_del", "a.b"];
+    assert_eq!(lists::edit(p, &change, true, || {
+        fs::write(&modes, "a.b=keep\n")
+    }), Err(error(8, "STALE")));
+    assert_eq!(fs::read(&modes).unwrap(), b"a.b=keep\n");
+    symlink(&modes, &cats).unwrap();
+    assert_eq!(edit(&["cat_init"]), Err(error(5, "WRITE")));
+    symlink("missing", p.data.join(".scene.pending")).unwrap();
+    assert_eq!(edit(&change), Err(error(5, "RECOVERY")));
+    assert_eq!(fs::read(&modes).unwrap(), b"a.b=keep\n");
+}
+
+#[test]
+fn list_limits_and_balanced_category_defaults() {
+    let Lab(ref p) = Lab::new();
+    let edit = |args: &[&str]| lists::edit(p, args, true, || Ok(()));
+    let cats = p.data.join("app_categories.conf");
+    let defs = p.data.join("defaults");
+    fs::create_dir(&defs).unwrap();
+    fs::write(defs.join("app_categories.conf"), "# note\n video_cpu =44\nvideo=demo.a\nnews_cpu_mid2=30\n").unwrap();
+    fs::write(defs.join("app_categories_bal.conf"), "video_cpu=72\n").unwrap();
+    assert_eq!(edit(&["cat_set_many", "video", "23", "70", "101"]), Err(error(1, "RANGE")));
+    assert!(!cats.exists());
+    assert_eq!(edit(&["cat_init"]).unwrap(), "");
+    assert_eq!(fs::read(&cats).unwrap(), b"# note\nvideo=demo.a\n");
+    assert_eq!(edit(&["cat_set", "video", "cpu_mid2", "35"]).unwrap(), "OK video_cpu_mid2=35\n");
+    assert_eq!(edit(&["cat_move", "demo.a", "news"]).unwrap(), "OK demo.a=news\n");
+    assert_eq!(fs::read(&cats).unwrap(), b"# note\nvideo_cpu_mid2=35\nnews=demo.a\n");
+    for (file, row, args) in [
+        ("games.txt", "", vec!["games_add", "demo.extra"]),
+        ("app_modes.conf", "=keep", vec!["modes_set", "demo.extra", "65"]),
+        ("app_categories.conf", "", vec!["cat_move", "demo.extra", "news"]),
+    ] {
+        let prefix = if file == "app_categories.conf" { "video=" } else { "" };
+        let raw = (0..512).map(|i| format!("{prefix}example.app{i}{row}\n")).collect::<String>();
+        let path = p.data.join(file);
+        fs::write(&path, &raw).unwrap();
+        assert_eq!(edit(&args), Err(error(8, "LIMIT")));
+        assert_eq!(fs::read_to_string(path).unwrap(), raw);
+    }
+}
+
+#[test]
+fn kin_commit_rechecks_the_frame_hardware_and_generation() {
+    let lab=Lab::new();
+    let p=&lab.0;
+    for d in [p.root.join("proc/self"),p.root.join("proc/42"),p.runtime.clone()] {
+        fs::create_dir_all(d).unwrap();
+    }
+    fs::write(p.lock(),"42\n").unwrap();
+    fs::write(p.root.join("proc/42/comm"),"socfreqd\n").unwrap();
+    fs::write(p.root.join("proc/42/exe"),"fixture").unwrap();
+    fs::hard_link(p.root.join("proc/42/exe"),p.root.join("proc/self/exe")).unwrap();
+    let id=crate::config::Config::identity(p);
+    let loaded=crate::config::kin_stamp(id,false);
+    let probe=format!("cap 42 {loaded}");
+    let hw=ai_probe::snapshot(p,true).unwrap();
+    let frame=format!("pid=42\nstrat=0\nscreen=on\nstate=normal\nkin_protocol=3\nkin_loaded={loaded}\nkin_overlay=0\nkin_external=0\nkin_fresh=1\nkin_tune_axes=1\nlearn_gen=7\ntelemetry_ms=0\nhandoff_pending=0\ngpu_result=matched\n");
+    let token="a".repeat(64);
+    let call=|ticket:&str,plan:bool,hardware:&str,body:&str| ai::edit(p,&[ticket,"cap",&token,"7",&probe,hardware,"gpu","AI_CAP_GPU_PCT=41:45"],plan,body.as_bytes(),||Ok(()));
+    let before=fs::read(p.config()).unwrap();
+    let hw=hw.trim_end();
+    let ticket=call("-",true,hw,"").unwrap();
+    for bad in [frame.replace("normal","game"),frame.replace("learn_gen=7","learn_gen=8"),frame.replace("matched","locked"),format!("{frame}kin_fresh=1\n")] {
+        fs::write(p.status(),&bad).unwrap();
+        assert!(call(ticket.trim(),false,hw,&bad).is_err());
+    }
+    fs::write(p.status(),&frame).unwrap();
+    assert!(call(ticket.trim(),false,"different",&frame).is_err());
+    assert_eq!(fs::read(p.config()).unwrap(),before);
+    call(ticket.trim(),false,hw,&frame).unwrap();
+    assert!(fs::read_to_string(p.config()).unwrap().ends_with("AI_CAP_GPU_PCT=41:45\n"));
+    assert!(call(ticket.trim(),false,hw,&frame).is_err());
+}

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-//! Pure transition model for ds_tick / ds_doze_check / ds_exit. Every result of
-//! a potentially blocking operation is supplied by the replay, including the
-//! *separate* preflight, command readback and final verification samples.
+//! Shared transition rules. Replay supplies recorded results without effects;
+//! the independent worker resolves command-dependent samples at their boundary.
 use super::{
     alarm::{valid, Alarm},
     probes::{Deep, Media, Screen},
@@ -19,6 +18,7 @@ pub(super) enum Event {
 pub(super) enum Reply {
     Success,
     Failure,
+    NotSent,
     Unsupported,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,7 +41,7 @@ pub(super) enum Phase {
     Idle,
 }
 impl Phase {
-    fn label(self) -> &'static str {
+    pub(super) fn label(self) -> &'static str {
         match self {
             Self::Waiting => "waiting",
             Self::Prepare => "prepare",
@@ -89,8 +89,23 @@ pub(super) struct Identity<'a> {
     pub start: u64,
     pub uptime: u64,
 }
-#[derive(Debug)]
+// Only these operations need synchronous results. A plan's action list is
+// a receipt, never a script to run a second time after an uncertain write.
+pub(super) trait Effects {
+    fn persist(&self, snapshot: &str) -> bool;
+    fn clear(&self);
+    fn release(&self, boot: &str) -> bool;
+    fn preflight(&self, src: Source, before: Readback, checked: u64) -> bool;
+    fn force(&self, src: Source) -> (Reply, Readback);
+    fn final_sample(&self, requested: bool) -> (Guard, Readback, u64, u64);
+    fn publish(&self, lease: &str) -> bool;
+    fn change_white(&self, pkg: &str, add: bool) -> bool;
+    fn whitelist(&self) -> Option<Vec<String>>;
+    fn constants(&self, old: &str) -> bool;
+    fn counters(&self) -> Board;
+}
 pub(super) struct Frame<'a> {
+    pub live: Option<&'a dyn Effects>,
     pub now: u64,
     pub end: u64,
     pub event: Event,
@@ -210,6 +225,25 @@ impl Default for Model {
     }
 }
 impl Model {
+    pub(super) fn alarm_due(&self, now: u64) -> bool {
+        if self.pending || self.off == 0 || now < self.off || now < self.checked {
+            return false;
+        }
+        if self.active {
+            self.owned() || now - self.off >= 60
+        } else {
+            now - self.off >= 20 && (!self.alarm_wait || now - self.checked >= 60)
+        }
+    }
+    pub(super) fn white_due(&self, cfg: &Config, now: u64) -> bool {
+        self.active
+            && (now.saturating_sub(self.last_media) >= 300
+                || cfg.white.iter().any(|pkg| !self.seen.contains(pkg)))
+    }
+    pub(super) fn counters_due(&self, now: u64, charging: Option<bool>) -> bool {
+        (self.plugged == Some(true) && charging == Some(false))
+            || (self.active && now.saturating_sub(self.last_wake) >= 900)
+    }
     pub(super) fn owned(&self) -> bool {
         self.snap.owner.is_some()
     }
@@ -223,7 +257,7 @@ impl Model {
         self.writes += 1;
         let text = self.snap.render();
         self.actions.push(Action::Snapshot(text.clone()));
-        if f.fail_snapshot == Some(self.writes) {
+        if f.fail_snapshot == Some(self.writes) || f.live.is_some_and(|io| !io.persist(&text)) {
             return false;
         }
         self.snapshot = Some(text);
@@ -231,6 +265,9 @@ impl Model {
     }
     fn unforce(&mut self, f: &Frame<'_>) {
         self.clear();
+        if let Some(io) = f.live {
+            io.clear();
+        }
         let Some(boot) = self.snap.owner.as_deref() else {
             return;
         };
@@ -240,6 +277,13 @@ impl Model {
             return;
         }
         let mut state = Some(false);
+        if let Some(io) = f.live {
+            self.pending = !io.release(boot);
+            if !self.pending {
+                self.snap.owner = None;
+            }
+            return;
+        }
         if current == boot {
             let probes = f.release[self.unforces.min(1)];
             self.unforces += 1;
@@ -257,15 +301,21 @@ impl Model {
             self.snap.owner = None;
         }
     }
-    fn remove_added(&mut self, cfg: &Config) {
-        for p in self.snap.added.drain(..) {
+    fn remove_added(&mut self, f: &Frame<'_>) {
+        let cfg = f.config;
+        for p in std::mem::take(&mut self.snap.added) {
             if !cfg.white.contains(&p) {
+                if f.live.is_some_and(|io| !io.change_white(&p, false)) {
+                    self.snap.added.push(p);
+                    continue;
+                }
                 self.actions.push(Action::Remove(p));
             }
         }
     }
     fn finish(&mut self, f: &Frame<'_>) {
-        if self.pending {
+        if self.pending || !self.snap.added.is_empty() || self.snap.constants.is_some() {
+            self.pending = true;
             self.save(f);
         } else {
             self.actions.push(Action::Retire);
@@ -278,11 +328,16 @@ impl Model {
         self.unforces = 0;
         self.snap = snap;
         self.snapshot = Some(self.snap.render());
+        self.pending = false;
         self.unforce(f);
         if let Some(v) = self.snap.constants.take() {
-            self.actions.push(Action::RestoreConstants(v));
+            if f.live.is_some_and(|io| !io.constants(&v)) {
+                self.snap.constants = Some(v);
+            } else {
+                self.actions.push(Action::RestoreConstants(v));
+            }
         }
-        self.remove_added(f.config);
+        self.remove_added(f);
         self.finish(f);
         std::mem::take(&mut self.actions)
     }
@@ -290,10 +345,20 @@ impl Model {
         if !package(pkg) || f.white.as_ref().is_none_or(|w| w.iter().any(|p| p == pkg)) {
             return;
         }
-        self.actions.push(Action::Add(pkg.to_string()));
-        if !self.snap.added.iter().any(|p| p == pkg) {
+        let new = !self.snap.added.iter().any(|p| p == pkg);
+        if new {
             self.snap.added.push(pkg.to_string());
         }
+        if let Some(io) = f.live {
+            if new && !self.save(f) {
+                self.snap.added.pop();
+                return;
+            }
+            if !io.change_white(pkg, true) {
+                return;
+            }
+        }
+        self.actions.push(Action::Add(pkg.to_string()));
     }
     fn wakes_save(&mut self, f: &Frame<'_>) {
         self.actions
@@ -324,8 +389,12 @@ impl Model {
                 self.add(f, p);
             }
         }
+        let after;
         let verified = if self.snap.added.is_empty() {
             &f.white
+        } else if let Some(io) = f.live {
+            after = io.whitelist();
+            &after
         } else {
             &f.white_after
         };
@@ -391,8 +460,15 @@ impl Model {
             Action::ThawLegacy,
             Action::RestoreAppOps,
         ]);
-        self.remove_added(f.config);
-        self.wakes_update(f);
+        self.remove_added(f);
+        // Do not delay handback for the final statistics dump.
+        if let Some(io) = f.live {
+            if self.wakes.update(io.counters()) {
+                self.wakes_save(f);
+            }
+        } else {
+            self.wakes_update(f);
+        }
         let stats = self.wakes.stats();
         if !stats.is_empty() {
             self.stats = stats.clone();
@@ -426,6 +502,9 @@ impl Model {
     }
     fn defer(&mut self, f: &Frame<'_>, phase: Phase) -> bool {
         self.clear();
+        if let Some(io) = f.live {
+            io.clear();
+        }
         if self.owned() {
             self.unforce(f);
             if self.pending || !self.save(f) {
@@ -462,7 +541,11 @@ impl Model {
             if source == Source::Cmd && src == Source::Dumpsys {
                 continue;
             }
-            if attempt.before != f.first
+            if let Some(io) = f.live {
+                if !io.preflight(source, f.first, self.checked) {
+                    return false;
+                }
+            } else if attempt.before != f.first
                 || attempt.before.force != Some(false)
                 || !attempt.guard.dark()
                 || attempt.guard.screen != Some(Screen::Dark)
@@ -479,9 +562,17 @@ impl Model {
                 return false;
             }
             self.actions.push(Action::Force(source));
-            if source == Source::Cmd
-                && attempt.reply == Reply::Unsupported
-                && attempt.observed.force == Some(false)
+            // A rejected pre-submit is not an attempted force. Never release
+            // another owner's newly appeared force on that path.
+            let (reply, observed) = f
+                .live
+                .map_or((attempt.reply, attempt.observed), |io| io.force(source));
+            if reply == Reply::NotSent {
+                self.snap.owner = None;
+                self.save(f);
+                return false;
+            }
+            if source == Source::Cmd && reply == Reply::Unsupported && observed.force == Some(false)
             {
                 self.snap.owner = None;
                 if !self.save(f) {
@@ -489,9 +580,9 @@ impl Model {
                 }
                 continue;
             }
-            return attempt.reply == Reply::Success
-                && attempt.observed.deep == Some(Deep::Idle)
-                && attempt.observed.force == Some(true);
+            return reply == Reply::Success
+                && observed.deep == Some(Deep::Idle)
+                && observed.force == Some(true);
         }
         false
     }
@@ -549,31 +640,32 @@ impl Model {
             if !self.request(f) {
                 return self.defer(f, self.phase);
             }
-            if !f.after.dark() {
+        }
+        let (after, last, end, uptime) = f
+            .live
+            .map_or((f.after, f.last, f.end, f.worker.uptime), |io| {
+                io.final_sample(st != Deep::Idle)
+            });
+        if st != Deep::Idle || f.live.is_some() {
+            if !after.dark() {
                 self.exit(f);
                 self.off = 0;
                 return false;
             }
-            if f.after.screen == Some(Screen::Busy) {
+            if after.screen == Some(Screen::Busy) || after.game != Some(false) {
                 return self.defer(f, Phase::Busy);
             }
         }
-        if f.last.force != Some(self.owned())
-            || f.last.deep != Some(Deep::Idle)
-            || !self.fresh(f.end)
-        {
+        if last.force != Some(self.owned()) || last.deep != Some(Deep::Idle) || !self.fresh(end) {
             return self.defer(f, Phase::Unavailable);
         }
         if due {
-            self.next = f.end + [60, 300, 1800, 3600][self.step];
+            self.next = end + [60, 300, 1800, 3600][self.step];
             self.step = (self.step + 1).min(3);
         }
         self.phase = Phase::Idle;
         let Identity {
-            pid,
-            start,
-            boot,
-            uptime,
+            pid, start, boot, ..
         } = f.worker;
         if start == 0 || pid <= 1 || boot.is_empty() {
             self.clear();
@@ -584,9 +676,12 @@ impl Model {
             u8::from(self.owned()),
             self.alarm.label()
         );
+        let failed = f.fail_idle || f.live.is_some_and(|io| !io.publish(&lease));
         self.actions.push(Action::Publish(lease));
-        if f.fail_idle {
-            self.clear();
+        if failed {
+            // No valid publication: do not hold a forced request until the
+            // next maintenance window. Persist any unconfirmed release.
+            return self.defer(f, Phase::Unavailable);
         } else {
             self.idle = true;
         }
@@ -607,6 +702,17 @@ impl Model {
         }
         if self.pending {
             self.unforce(f);
+            if let Some(io) = f.live {
+                self.remove_added(f);
+                if let Some(v) = &self.snap.constants {
+                    if io.constants(v) {
+                        self.snap.constants = None;
+                    }
+                }
+                self.pending = self.owned();
+                self.finish(f);
+                return;
+            }
             if self.pending {
                 return;
             }
@@ -657,7 +763,7 @@ impl Model {
         }
         self.maintain(f);
     }
-    fn wake(&self, f: &Frame<'_>) -> Wake {
+    pub(super) fn wake(&self, end: u64, fifo: bool) -> Wake {
         if self.quit {
             return Wake::Quit;
         }
@@ -671,8 +777,8 @@ impl Model {
         } else {
             self.doze_checked + 300
         };
-        let wait = due.saturating_sub(f.end).clamp(1, 300);
-        if f.fifo {
+        let wait = due.saturating_sub(end).clamp(1, 300);
+        if fifo {
             Wake::Events(wait)
         } else {
             Wake::Fallback(wait.min(30))
@@ -696,7 +802,7 @@ impl Model {
         }
         Plan {
             actions: std::mem::take(&mut self.actions),
-            wake: self.wake(f),
+            wake: self.wake(f.end, f.fifo),
         }
     }
 }

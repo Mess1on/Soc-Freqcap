@@ -27,14 +27,14 @@ impl Daemon {
         Ok(true)
     }
 
-    pub(super) fn game_step(&mut self,p:&Paths,input:&Input,game:Option<&str>,frame:&mut sf_fas::Report)->io::Result<()> {
+    pub(super) fn game_step(&mut self,p:&Paths,input:&Input,game:Option<&str>,loaded:bool,frame:&mut sf_fas::Report)->io::Result<()> {
         let control=game.filter(|_| frame.observing && self.cfg.enabled("FAS_ENABLED")
             && self.cfg.opted("FAS_OBSERVE") && self.cfg.fields.get("FAS_OBSERVE")==Some("0")
             && self.permitted(p) && !self.controls.has_effects() && !self.game_pending);
         let reserved=control.filter(|pkg|self.trial.ready(pkg,input.now));
         // Retain the previous package reservation until the frequency ledger
         // is clear, even if focus has changed or the game has been excluded.
-        let clear=!self.game_pending && self.threads.reserve_game(p,
+        let mut clear=!self.game_pending && self.threads.reserve_game(p,
             reserved.or(self.game_cap.and(self.session.as_deref())))?;
         let plan=if reserved.is_some() && clear {
             self.trial.decide(p,&self.cfg,input,&self.e,&self.fas,self.game_cap)
@@ -51,6 +51,14 @@ impl Daemon {
         } else if self.game_cap.is_some() {self.release()?;}
         let exclusive=control.is_some_and(|pkg|self.trial.ready(pkg,input.now));
         if !exclusive && !self.game_pending {self.threads.reserve_game(p,None)?;}
+        self.sync_affinity(p, input, loaded)?;
+        if clear && exclusive && !self.game_pending && self.threads.has_pending() {
+            clear = reserved.is_some_and(|name| self.threads.confirm_game_clear(p, name));
+            if !clear {
+                if self.game_cap.is_some() { self.release()?; }
+                self.trial = Default::default();
+            }
+        }
         if control.is_none() && !self.game_pending {return Ok(());}
         let reason=if self.game_pending {"restore"} else if !clear {"affinity"} else {self.trial.reason};
         let state=if self.game_pending {"pending"} else if !clear {"blocked"} else if !exclusive {"cooldown"}

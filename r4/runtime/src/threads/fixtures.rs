@@ -323,6 +323,11 @@ fn delay_applies_once_per_process_not_on_focus_switch() {
     r.input.package = None;
     r.tick(3000);
     assert_eq!(writes().len(), 3);
+    assert!(r.worker.reserve_game(&r.p, Some("dev.example")).unwrap());
+    r.tick(3100);
+    assert!(r.worker.reserve_game(&r.p, None).unwrap());
+    r.tick(3200);
+    assert_eq!(affinity_get(501).unwrap(), Some(63));
 }
 #[test]
 fn clipped_restore_does_not_widen_outside_group() {
@@ -357,13 +362,12 @@ fn system_and_empty_intersection_never_replace_a_thread() {
     assert!(info.contains("peak=6-7\n"));
 }
 
-#[test]
-fn game_reservation_only_yields_matching_threads_and_invalidates_scans() {
+fn game_rig(other_uid: u32) -> Rig {
     let mut r = Rig::new();
     r.cfg=Config::parse(crate::config::Fields::parse("STRATEGY=cap\nTHREAD_ALLOC=1\nR4_OPT_THREAD_ALLOC=1\nTHREAD_ALLOC_GAME=1\nR4_OPT_THREAD_ALLOC_GAME=1\n"));
     r.cfg.games = vec![Box::<str>::from("dev.example")].into_boxed_slice();
-    r.put("data/system/packages.list", "dev.example 10046 0\ndev.other 10047 0\n");
-    for (pid,pkg,uid) in [(600,"dev.example:game",10046),(700,"dev.other",10047)] {
+    r.put("data/system/packages.list", &format!("dev.example 10046 0\ndev.other {other_uid} 0\n"));
+    for (pid,pkg,uid) in [(600,"dev.example:game",10046),(700,"dev.other",other_uid)] {
         r.put(&format!("proc/{pid}/cmdline"), &format!("{pkg}\0"));
         r.put(&format!("proc/{pid}/task/{pid}/cpuset"), "/top-app");
         r.put(&format!("proc/{pid}/status"), &format!("Tgid: {pid}\nUid: {uid} {uid} {uid} {uid}\n"));
@@ -373,6 +377,12 @@ fn game_reservation_only_yields_matching_threads_and_invalidates_scans() {
     }
     r.profile("dev.example{Render*}=peak\n[6+2]\ndev.example:game=7\ndev.other=0-2\n");
     r.tick(1000);
+    r
+}
+
+#[test]
+fn game_reservation_only_yields_matching_threads_and_invalidates_scans() {
+    let mut r = game_rig(10047);
     let masks=||[502,600,700].map(|id|affinity_get(id).unwrap().unwrap());
     assert_eq!(masks(),[192,128,7]);
     let count=writes().len();
@@ -383,6 +393,52 @@ fn game_reservation_only_yields_matching_threads_and_invalidates_scans() {
     r.tick(1200);
     assert_eq!(masks(),[192,128,7]);
     assert!(!writes()[count..].iter().any(|&(id,_)|id==700));
+}
+
+#[test]
+fn only_proven_unrelated_pending_can_coexist_with_game_control() {
+    for uid in [10046, 10047] {
+        let mut r = game_rig(uid);
+        LOST.set(Some(700));
+        assert!(!r.worker.reserve_game(&r.p, Some("dev.other")).unwrap());
+        let split = writes().len();
+        assert!(r.worker.reserve_game(&r.p, Some("dev.example")).unwrap());
+        assert!(!writes()[split..].iter().any(|&(tid, _)| tid == 700));
+        r.tick(1200);
+        assert_eq!([502, 600, 700].map(|id| affinity_get(id).unwrap().unwrap()), [255, 255, 7]);
+        assert!(r.worker.has_pending());
+        assert!(r.worker.confirm_game_clear(&r.p, "dev.example"));
+        let mut status = String::new();
+        r.worker.status(&mut status);
+        assert!(status.contains("ta_pending=1\n"));
+        assert!(status.contains("ta_game_clear=dev.example\n"));
+        for cmd in ["", "invalid command", "dev.example:worker\0"] {
+            r.put("proc/700/cmdline", cmd);
+            assert!(!r.worker.confirm_game_clear(&r.p, "dev.example"));
+            assert!(!r.worker.reserve_game(&r.p, Some("dev.example")).unwrap());
+            status.clear();
+            r.worker.status(&mut status);
+            assert!(!status.contains("ta_game_clear=dev.example\n"));
+        }
+        assert!(r.worker.release(&r.p).is_err());
+        LOST.set(None);
+        r.worker.release(&r.p).unwrap();
+        assert_eq!(affinity_get(700).unwrap(), Some(255));
+    }
+}
+
+#[test]
+fn unresolved_child_blocks_the_game_until_readback() {
+    let mut r = game_rig(10047);
+    LOST.set(Some(600));
+    assert!(!r.worker.reserve_game(&r.p, Some("dev.example")).unwrap());
+    r.tick(1200);
+    assert_eq!(affinity_get(502).unwrap(), Some(255));
+    assert_eq!(affinity_get(700).unwrap(), Some(7));
+    LOST.set(None);
+    assert!(r.worker.reserve_game(&r.p, Some("dev.example")).unwrap());
+    assert_eq!(affinity_get(600).unwrap(), Some(255));
+    r.worker.release(&r.p).unwrap();
 }
 
 #[test]
@@ -551,4 +607,67 @@ fn failed_intent_publication_never_calls_affinity_set() {
     assert!(r.worker.step(&r.p, &r.cfg, &r.input, r.gen, || true).is_err());
     assert!(writes().is_empty());
     assert!(r.worker.owned.is_empty());
+}
+
+#[test]
+fn background_retry_rotates_past_blocked_tasks_but_release_drains_all() {
+    let mut r = Rig::new();
+    for tid in 503..(501 + RETRY_BATCH as i32 * 2) {
+        r.task(tid, "worker", 12);
+    }
+    r.rules("dev.example|all|low\n");
+    r.tick(1000);
+    let n = r.worker.owned.len();
+    assert_eq!(n, RETRY_BATCH * 2 + 1);
+    r.put("dev/cpuset/top-app/effective_cpus", "unknown");
+    assert!(r.worker.release(&r.p).is_err());
+    assert!(r.worker.owned.values().all(|r| r.pending));
+    r.tick(1100);
+    r.put("dev/cpuset/top-app/effective_cpus", "0-7");
+    let split = writes().len();
+    r.tick(1200);
+    assert_eq!(writes().len() - split, RETRY_BATCH);
+    assert_eq!(r.worker.owned.len(), n - RETRY_BATCH);
+    assert_eq!(affinity_get(500).unwrap(), Some(63));
+    assert_eq!(affinity_get(500 + RETRY_BATCH as i32).unwrap(), Some(255));
+    r.worker.release(&r.p).unwrap();
+    assert_eq!(writes().len() - split, n);
+    assert!(!r.p.runtime.join("affinity.saved").exists());
+}
+
+#[test]
+fn stale_leader_hint_cannot_authorize_a_restore_write() {
+    let mut r = Rig::new();
+    r.rules("dev.example|all|low\n");
+    r.tick(1000);
+    let mut hint = LeaderHint::default();
+    r.worker.restore_one(&r.p, 501, &mut hint).unwrap();
+    r.task(500, "new leader", 90);
+    let split = writes().len();
+    r.worker.restore_one(&r.p, 502, &mut hint).unwrap();
+    assert_eq!(writes().len(), split);
+    assert!(r.worker.has_pending());
+    r.worker.release(&r.p).unwrap();
+    assert_eq!(writes().len(), split);
+    let path = r.p.root.join("proc/500/cmdline");
+    assert_eq!(text(&path, 12).unwrap(), b"dev.example\0");
+    assert!(text(&path, 11).is_err());
+}
+
+#[test]
+fn new_unattributed_return_invalidates_the_frozen_game_receipt() {
+    let mut r = game_rig(10047);
+    assert!(r.worker.reserve_game(&r.p, Some("dev.example")).unwrap());
+    LOST.set(Some(700));
+    r.worker.yield_tasks(&r.p).unwrap();
+    assert!(r.worker.has_pending());
+    fs::remove_file(r.p.root.join("proc/700/cmdline")).unwrap();
+    let split = writes().len();
+    assert!(!r.worker.confirm_game_clear(&r.p, "dev.example"));
+    assert_eq!(writes().len(), split);
+    let mut status = String::new();
+    r.worker.status(&mut status);
+    assert!(!status.contains("ta_game_clear="));
+    LOST.set(None);
+    r.worker.release(&r.p).unwrap();
 }

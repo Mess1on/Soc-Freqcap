@@ -49,6 +49,9 @@ if ! ls /sys/devices/system/cpu/cpufreq/policy*/cpuinfo_max_freq >/dev/null 2>&1
 fi
 
 # Validate the payload before touching configuration or installing the APK.
+for _journal in /data/adb/soc_freqcap/.reset.pending /data/adb/soc_freqcap/.scene.pending; do
+  [ ! -e "$_journal" ] && [ ! -L "$_journal" ] || abort '有待恢复的配置事务，请先用原版本完成恢复'
+done
 [ -s "$MODPATH/soc_freqcap.apk" ] && [ -s "$MODPATH/scripts/install_app.sh" ] && [ -s "$MODPATH/socfreqd" ] || abort '缺少配套 App 或守护，请重新下载完整 ZIP'
 [ -s "$MODPATH/payload.sha256" ] && (cd "$MODPATH" && sha256sum -c payload.sha256 >/dev/null 2>&1) || abort '模块文件校验失败，请勿解压或用源码 ZIP 刷入'
 case "$(getprop ro.build.version.sdk 2>/dev/null)" in
@@ -539,7 +542,7 @@ if [ -f "$W_NEW" ]; then
   if [ ! -f "$W_CONF" ] && [ -f "$MODPATH/scripts/deep_sleep.sh" ]; then
     ( SOCFREQ_DATA_DIR="$DATA"; export SOCFREQ_DATA_DIR
       . "$MODPATH/scripts/deep_sleep.sh"
-      ds_conf_write ) >/dev/null 2>&1
+      ds_conf_write ) >/dev/null 2>&1 || abort '无法安全初始化深睡配置'
   fi
   if [ -f "$W_CONF" ]; then
     pm list packages 2>/dev/null | sed 's/^package://' | tr -d '\r' \

@@ -119,6 +119,14 @@ pub(super) struct PanelHistory {
     busy: bool,
 }
 impl PanelHistory {
+    pub(super) fn needs_system(&self, now: u64, node: Option<Screen>, verify: bool, fresh: bool) -> bool {
+        if self.strikes >= 3 || node.is_none() { return true; }
+        if node == Some(Screen::Lit) || now < self.hold { return false; }
+        self.checked == 0 || now < self.checked || if verify {
+            !fresh || now - self.checked > 2
+        } else { now - self.checked >= 60 }
+    }
+    pub(super) fn invalidate(&mut self) { self.checked = 0; }
     pub(super) fn observe(
         &mut self,
         now: u64,

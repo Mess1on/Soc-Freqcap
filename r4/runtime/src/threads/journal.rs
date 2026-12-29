@@ -176,7 +176,7 @@ pub(super) fn decode(raw: &[u8], boot: &str) -> io::Result<Vec<Owned>> {
             role: r,
             pending: true,
         });
-        if rows.len() > MAX_TASKS + MAX_CUSTOM {
+        if rows.len() > MAX_OWNED {
             return Err(err("too many affinity rows"));
         }
     }

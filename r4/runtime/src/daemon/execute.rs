@@ -174,8 +174,7 @@ impl Daemon {
             self.history
                 .record(&self.owner, &p.runtime, input.now, summary.as_bytes())?;
         }
-        self.game_step(p, input, game, &mut frame)?;
-        self.sync_affinity(p, input, decision.loaded)?;
+        self.game_step(p, input, game, decision.loaded, &mut frame)?;
         Ok(frame)
     }
 
@@ -244,7 +243,7 @@ impl Daemon {
         Ok(())
     }
 
-    fn sync_affinity(&mut self, p: &Paths, input: &Input, loaded: bool) -> io::Result<()> {
+    pub(super) fn sync_affinity(&mut self, p: &Paths, input: &Input, loaded: bool) -> io::Result<()> {
         self.threads.refresh_rules(p)?;
         let binding = self.cfg.enabled("THREAD_ALLOC") || self.cfg.enabled("THREAD_ALLOC_GAME");
         if loaded

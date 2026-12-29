@@ -112,6 +112,18 @@ impl<'a> Rows<'a> {
             .iter()
             .filter_map(|&(k, v)| (numbered(k, "cpu_cap") && v.split(',').nth(4) == Some("fas")).then_some(v))
     }
+    fn affinity_clear(&self) -> bool {
+        let pending = self.get("ta_pending");
+        // A legacy frame cannot establish which package owns a pending row.
+        if !self.unique.contains_key("ta_game_clear") {
+            return pending == "0";
+        }
+        let name = self.get("ta_game_clear");
+        name == self.get("game_pkg")
+            && crate::config::valid_package(name)
+            && (pending == "0" || positive(pending, 4)
+                .is_some_and(|n| n <= crate::threads::MAX_OWNED as i64))
+    }
     fn live(&self, hw: &Rows, ctx: Context) -> bool {
         !hw.ambiguous
             && !ctx.disabled
@@ -130,6 +142,7 @@ impl<'a> Rows<'a> {
             && self.get("game_pkg") != "-"
             && !self.get("game_pkg").is_empty()
             && self.get("fg") == self.get("game_pkg")
+            && self.affinity_clear()
             && self.all(&[
                 ("state", "game"),
                 ("reason", "game"),
@@ -146,7 +159,6 @@ impl<'a> Rows<'a> {
                 ("handoff_pending", "0"),
                 ("cap_pending", "0"),
                 ("walt_cap_pending", "0"),
-                ("ta_pending", "0"),
                 ("fas_pending", "0"),
             ])
     }

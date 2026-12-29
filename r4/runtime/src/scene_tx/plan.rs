@@ -15,6 +15,16 @@ fn category(key: &str) -> bool {
     GROUPS.iter().any(|s| key.eq_ignore_ascii_case(s))
 }
 
+pub(crate) fn editable_group(name: &str) -> bool {
+    matches!(name, "video" | "social" | "reading" | "news" | "audio")
+}
+
+pub(crate) fn preset_axis(key: &str) -> bool {
+    key.split_once('_').is_some_and(|(group, axis)| {
+        editable_group(group) && matches!(axis, "cpu" | "cpu_mid2" | "cpu_mid" | "cpu_big" | "cpu_little" | "gpu")
+    })
+}
+
 fn trim(s: &str) -> &str {
     s.trim_matches([' ', '\t'])
 }
@@ -24,25 +34,35 @@ fn counts(raw: &[u8]) -> bool {
     !v.starts_with(b"#") && v.contains(&b'.')
 }
 
+fn unique_fits<'a>(rows: impl Iterator<Item = &'a [u8]>) -> bool {
+    let mut seen = HashSet::new();
+    rows.filter(|s| counts(s) && seen.insert(s.trim_ascii())).nth(512).is_none()
+}
+
+pub(crate) fn games_fit(games: &str) -> bool {
+    unique_fits(games.split_terminator('\n').flat_map(|l| l.as_bytes().chunks(255)))
+}
+
+pub(crate) fn modes_fit(modes: &str) -> bool {
+    unique_fits(modes.lines().filter_map(|l| l.split_once('=').map(|(k, _)| k.as_bytes())))
+}
+
+pub(crate) fn categories_fit(categories: &str) -> bool {
+    categories.lines().filter_map(|l| l.split_once('='))
+        .filter(|(k, v)| category(trim(k)) && counts(v.as_bytes()))
+        .nth(512).is_none()
+}
+
 fn fits(scene: &str, games: &str, categories: &str) -> bool {
     match scene {
         "none" => true,
-        "game" => {
-            let mut seen = HashSet::new();
-            games
-                .split_terminator('\n')
-                .flat_map(|l| l.as_bytes().chunks(255))
-                .filter(|s| counts(s) && seen.insert(s.trim_ascii()))
-                .nth(512)
-                .is_none()
-        }
-        _ => categories
-            .split_terminator('\n')
-            .filter_map(|l| l.split_once('='))
-            .filter(|(k, v)| category(trim(k)) && counts(v.as_bytes()))
-            .nth(512)
-            .is_none(),
+        "game" => games_fit(games),
+        _ => categories_fit(categories),
     }
+}
+
+pub(crate) fn package_ok(pkg: &str) -> bool {
+    valid_package(pkg) && !pkg.starts_with('.') && !pkg.ends_with('.') && !pkg.contains("..")
 }
 
 impl<'a> Request<'a> {
@@ -51,10 +71,7 @@ impl<'a> Request<'a> {
             .first()
             .and_then(|a| a.to_str())
             .ok_or(Error::Category)?;
-        if !matches!(
-            scene,
-            "none" | "game" | "video" | "social" | "reading" | "news" | "audio"
-        ) {
+        if !editable_group(scene) && !matches!(scene, "none" | "game") {
             return Err(Error::Category);
         }
         if !(2..=301).contains(&args.len()) {
@@ -64,11 +81,7 @@ impl<'a> Request<'a> {
         let mut packages = Vec::new();
         for name in &args[1..] {
             let pkg = name.to_str().ok_or(Error::Package)?;
-            if !valid_package(pkg)
-                || pkg.starts_with('.')
-                || pkg.ends_with('.')
-                || pkg.contains("..")
-            {
+            if !package_ok(pkg) {
                 return Err(Error::Package);
             }
             if chosen.insert(pkg) {

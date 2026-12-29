@@ -227,7 +227,7 @@ fn parse_targets(raw: &str, allow_cpus: bool) -> Option<Vec<Target>> {
     Some(result)
 }
 
-fn valid_package(raw: &str) -> bool {
+pub(super) fn valid_package(raw: &str) -> bool {
     let (pkg, child) = raw
         .split_once(':')
         .map_or((raw, None), |(p, s)| (p, Some(s)));

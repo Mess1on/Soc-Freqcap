@@ -15,7 +15,7 @@ python3 -B - "$lab" <<'PY' || exit 1
 from pathlib import Path
 import sys
 lab=Path(sys.argv[1])
-src=Path('scripts/deep_sleep.sh').read_text()
+src=Path('rust/ci/sleep_reference.sh').read_text()
 assert src.count('\ncase "${0##*/}" in')==1
 src=src.split('\ncase "${0##*/}" in')[0]
 src=src.replace('/data/adb/modules/', '"$CONF_DIR"/modules/')

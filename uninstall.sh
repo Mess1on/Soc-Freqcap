@@ -5,19 +5,13 @@
 MODDIR=${0%/*}
 DATA=/data/adb/soc_freqcap
 [ -d "$MODDIR" ] && touch "$MODDIR/remove" 2>/dev/null
-for _pidfile in "$DATA/run/dsleep.pid" "$DATA/run/dsleep.lock.d/pid"; do
-  [ -r "$_pidfile" ] || continue
-  _pid=$(cat "$_pidfile" 2>/dev/null)
-  case $_pid in ''|0|1|*[!0-9]*) continue;; esac
-  if tr '\000' '\n' < "/proc/$_pid/cmdline" 2>/dev/null | grep -Fxq "$MODDIR/scripts/deep_sleep.sh"; then
-    kill -TERM "$_pid" 2>/dev/null
-    for _i in 1 2 3 4 5; do [ -d "/proc/$_pid" ] || break; sleep 1; done
-  fi
-done
+_sleep_ok=0
+if [ -x "$MODDIR/socfreqd" ] && "$MODDIR/socfreqd" sleep-stop; then _sleep_ok=1; fi
 if [ -f "$MODDIR/scripts/deep_sleep.sh" ]; then
-  ( . "$MODDIR/scripts/deep_sleep.sh" >/dev/null 2>&1; ds_conf_load; ds_snap_restore_if_any; ds_ops_restore_if_any; ds_appops_restore_if_any; ds_freeze_restore_if_any )
+  ( . "$MODDIR/scripts/deep_sleep.sh" >/dev/null 2>&1; ds_legacy ) || _sleep_ok=0
 fi
 sleep_restored() {
+  [ "$_sleep_ok" = 1 ] || return 1
   for file in "$DATA/ds_snap.conf" "$DATA/run/ops.saved" "$DATA/run/ds_appops.saved" "$DATA/run/freeze.saved"; do
     [ ! -e "$file" ] && [ ! -L "$file" ] || return 1
   done

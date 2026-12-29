@@ -5,31 +5,19 @@ LC_ALL=C; export LC_ALL
 KIN_DEF=$DATA/defaults/app_categories.conf
 . "$ROOT/scripts/kin_profiles.sh" || die KIN_UNAVAILABLE 4
 
-# Reuse the v2 GPU backend discovery in this command's process, but never its
-# 12-point sampler. Reject malformed/oversized tables instead of trusting a subset.
-ai_opps() {
-  awk -v div="$1" -v lo="$2" -v hi="$3" '
-    { for (i=1; i<=NF; i++) {
-      if ($i !~ /^[0-9]+$/ || length($i)>10) {bad=1; exit}
-      v=int($i/div)
-      if (v<lo || v>hi) {bad=1; exit}
-      if (seen[v]++) continue
-      if (n>=256) {bad=1; exit}
-      for (j=n; j>0 && a[j]>v; j--) a[j+1]=a[j]
-      a[j+1]=v; n++
-    }}
-    END { if (!bad && n) for (i=1; i<=n; i++) printf "%s%s",a[i],(i==n?"\n":":") }'
-}
-kin_cpu() {
-  for ki in $(ai_policy_paths); do
-    kd=$AI_ROOT/sys/devices/system/cpu/cpufreq/policy$ki
-    kl=$(ai_read_node "$kd/cpuinfo_min_freq" | ai_num 8000000)
-    kh=$(ai_read_node "$kd/cpuinfo_max_freq" | ai_num 8000000)
-    ke=$(ai_read_node "$kd/scaling_max_freq" | ai_num 8000000)
-    kf=$(ai_read_node "$kd/scaling_min_freq" | ai_num 8000000)
-    ko=$(ai_read_node "$kd/scaling_available_frequencies" | ai_opps 1 100000 8000000)
-    printf '%s,%s,%s,%s,%s,%s\n' "$ki" "${kl:-0}" "${kh:-0}" "${ke:-0}" "${kf:-0}" "$ko"
-  done
+# The native plan is scoped to this operation, loaded configuration and
+# preview. A second complete Shell authorization is mandatory before commit.
+kin_tx() {
+  local op=$1 ticket=$2
+  shift 2
+  [ "$_API_LOCK_HELD" = 1 ] || die BUSY 8
+  # Only the second authorized frame goes to the commit over stdin, never
+  # through process arguments. The preview does not consume any input.
+  if [ "$op" = ai-commit ]; then
+    printf '%s' "$kframe" | "$BIN" file-tx "$op" "$ticket" "$kmode" "$kstamp" "$(kin_get generation)" "$kprobe" "$khw" "$@" 8<&8
+  else
+    "$BIN" file-tx "$op" "$ticket" "$kmode" "$kstamp" "$(kin_get generation)" "$kprobe" "$khw" "$@" 8<&8
+  fi
 }
 kin_sha() {
   ksum=$(sha256sum "$@" 2>/dev/null) || return 1
@@ -61,25 +49,12 @@ kin_get() { printf '%s\n' "$kctx" | sed -n "s/^$1=//p"; }
 kin_capture() {
   kmode=$(ai_strategy) || die KIN_MODE 8
   kfiles=$(kin_files) || die READ 4
-  kcpu=$(kin_cpu)
-  ai_gpu_probe
-  # A hardware table and readable node are not proof of write permission.
-  kfloor=0; klock=0
-  if [ "$ai_gpu_kind" = kgsl ]; then
-    writable=0
-    for node in "$ai_dev/max_freq" "$ai_kgsl/max_gpuclk" "$ai_kgsl/max_clock_mhz" "$ai_kgsl/max_pwrlevel"; do
-      [ -f "$node" ] || continue
-      bits=$(stat -Lc %a "$node" 2>/dev/null) || continue
-      case "$bits" in *[2367]??|*[2367]?|*[2367]) writable=1 ;; esac
-    done
-    [ "$writable" = 1 ] || { ai_gpu_control=0; klock=1; }
-    for node in "$ai_dev/min_freq" "$ai_kgsl/min_gpuclk"; do
-      n=$(ai_read_node "$node" | ai_gpu_hz_to_mhz)
-      [ "${n:-0}" -le "$kfloor" ] || kfloor=$n
-    done
-    n=$(ai_read_node "$ai_kgsl/min_clock_mhz" | ai_num 4000)
-    [ "${n:-0}" -le "$kfloor" ] || kfloor=$n
-  fi
+  khw=$("$BIN" ai-probe kin) || die READ 4
+  IFS='|' read -r ai_gpu_kind ai_gpu_control ai_gpu_max ai_gpu_cap kfloor klock ai_gpu_opps <<EOF
+$khw
+EOF
+  case "$ai_gpu_control:$klock" in [01]:[01]) ;; *) die READ 4 ;; esac
+  kcpu=$(printf '%s\n' "$khw" | sed '1d') || die READ 4
   # A tick may replace status while the native verifier reads it. Retry only
   # whole snapshots, never combine a grant from one tick with another frame.
   kprobe= kframe= kstat=
@@ -342,36 +317,20 @@ kin_plan() {
 # *_cpu setting, without freezing inherited axes, touching memberships, or
 # normalizing unrelated lines. One same-directory rename under api_write_lock.
 kin_commit() (
-  umask 077
-  tmp=$(mktemp "$DATA/.kin.XXXXXX") || die WRITE 5
-  trap 'rm -f -- "$tmp"' EXIT
-  trap 'exit 1' HUP INT TERM
-  awk -v pairs="$kpairs" -v cat="$ktarget" -v kind="$kkind" '
-    BEGIN {
-      n=split(pairs,a," ")
-      for(i=1;i<=n;i++){split(a[i],p,"="); remove[p[1]]=1}
-    }
-    { k=substr($0,1,index($0,"=")-1); gsub(/^[ \t]+|[ \t]+$/,"",k)
-      if(kind=="category" && index(k,"_")) {
-        j=index(k,"_"); k=tolower(substr(k,1,j-1)) substr(k,j)
-      }
-      if(!(k in remove)) print
-    }
-    END {for(i=1;i<=n;i++)print a[i]}' "$kdest" > "$tmp" || die WRITE 5
-  [ "$kkind" != state ] || [ "$(wc -c < "$tmp")" -le 262144 ] || die WRITE 5
-  staged=$(kin_row "$tmp") || die VERIFY 6
+  # kpairs contains only validated keys and decimal values from kin_plan.
+  set -- "$kkind" "$ktarget" $kpairs
+  plan=$(kin_tx ai-plan - "$@") || exit $?
+  ticket=$(printf '%s\n' "$plan" | sed -n '1p') || die READ 4
+  staged=$(printf '%s\n' "$plan" | sed '1d' | kin_row -) || die VERIFY 6
   printf '%s\n' "$staged" | awk -v l="$kL" -v b="$kB" -v g="$kG" -v pairs="$kpairs" '
     BEGIN { n=split(pairs,a," "); for(i=1;i<=n;i++){split(a[i],p,"="); want[p[1]]=p[2]} }
     { k=(NR==1?l:NR==2?b:g); if ((k in want) && $4!=want[k]) exit 1 }' || die VERIFY 6
-  expected=$(kin_sha "$tmp") || die WRITE 5
   # Re-read the complete live policy and both files immediately before rename.
   prior=$krow
   kin_preview
   [ "$kstamp" = "$token" ] && [ "$kgen" = "$generation" ] && [ "$krow" = "$prior" ] || die KIN_STALE 8
-  ai_plain_path "$kdest" && [ -f "$kdest" ] && mv -fT -- "$tmp" "$kdest" || die WRITE 5
-  # A successful rename is not proof of a successful read-back. On divergence
-  # never blindly roll back over another writer; surface an explicit VERIFY error.
-  ai_plain_path "$kdest" && [ "$(kin_sha "$kdest")" = "$expected" ] || die VERIFY 6
+  kin_tx ai-commit "$ticket" "$@" || exit $?
+  ai_plain_path "$kdest" || die VERIFY 6
   saved=$(kin_row "$kdest") || die VERIFY 6
   [ "$saved" = "$staged" ] || die VERIFY 6
   printf 'protocol=3\nverified=1\nchanged=%s\nkind=%s\ntarget=%s\n' "$kcount" "$kkind" "$ktarget"

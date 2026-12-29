@@ -98,26 +98,19 @@ kin_profile_plan() {
   [ "$kcount" -gt 0 ] || die KIN_UNCHANGED 8
 }
 kin_profile_commit() (
-  umask 077
-  tmp=$(mktemp "$DATA/.kinprofile.XXXXXX") || die WRITE 5
-  trap 'rm -f -- "$tmp"' EXIT
-  trap 'exit 1' HUP INT TERM
-  awk -v pairs="$kpairs" '
-    BEGIN{n=split(pairs,a," ");for(i=1;i<=n;i++){split(a[i],p,"=");edited[p[1]]=1}}
-    {k=substr($0,1,index($0,"=")-1);if(!(k in edited))print}
-    END{for(i=1;i<=n;i++)print a[i]}' "$CONF" > "$tmp" || die WRITE 5
-  [ "$(wc -c < "$tmp")" -le 262144 ] || die WRITE 5
-  staged=$(kin_profile_row "$tmp") || die VERIFY 6
+  set -- profile "$ktarget" $kpairs
+  plan=$(kin_tx ai-plan - "$@") || exit $?
+  ticket=$(printf '%s\n' "$plan" | sed -n '1p') || die READ 4
+  staged=$(printf '%s\n' "$plan" | sed '1d' | kin_profile_row -) || die VERIFY 6
   for kv in $kpairs; do
     key=${kv%%=*}; key=${key##*_}; [ "$key" = active ] && key=active_profile || key=current_$key
     printf '%s\n' "$staged" | grep -Fxq "$key=${kv#*=}" || die VERIFY 6
   done
-  expected=$(kin_sha "$tmp") || die WRITE 5
   prior=$krow
   kin_profile_preview
   [ "$kstamp" = "$token" ] && [ "$kgen" = "$generation" ] && [ "$krow" = "$prior" ] || die KIN_STALE 8
-  ai_plain_path "$CONF" && [ -f "$CONF" ] && mv -fT -- "$tmp" "$CONF" || die WRITE 5
-  ai_plain_path "$CONF" && [ "$(kin_sha "$CONF")" = "$expected" ] || die VERIFY 6
+  kin_tx ai-commit "$ticket" "$@" || exit $?
+  ai_plain_path "$CONF" || die VERIFY 6
   saved=$(kin_profile_row "$CONF") || die VERIFY 6
   [ "$saved" = "$staged" ] || die VERIFY 6
   printf 'protocol=3\nverified=1\nchanged=%s\nkind=profile\ntarget=%s\n' "$kcount" "$ktarget"

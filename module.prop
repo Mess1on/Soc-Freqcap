@@ -3,5 +3,5 @@ name=Soc智能限频
 version=R1 Next Preview1
 versionCode=2601225
 author=梦笙Mess1on & Ktwo
-description=游戏帧感调频：结合呈现帧与线程负载逐档试降 CPU 上限，掉帧或失焦时交还系统。
+description=按应用和使用场景调节各 CPU 簇与 GPU 的频率上限，支持固定限频、智能调度、游戏帧感调频、线程分配和自动深度睡眠。
 updateJson=https://gh-proxy.com/https://raw.githubusercontent.com/Mess1on/Soc-Freqcap/main/update.json

@@ -72,6 +72,7 @@ pub(super) fn allowed(key: &str) -> bool {
         | "stat_sleep_caps" | "stat_trials" | "state" | "still" | "strat" | "sup" | "supbusy"
         | "supfall" | "suprel" | "supstuck0" | "supstuck1" | "supstuck2" | "supstuck3" | "supup"
         | "ta_active" | "ta_bind_api" | "ta_candidates" | "ta_custom" | "ta_enabled" | "ta_io"
+        | "ta_game_clear"
         | "ta_maint" | "ta_pending" | "ta_profile_api" | "ta_render" | "ta_rules_api" | "ta_rules_count"
         | "ta_scene" | "ta_state" | "ta_tune_api" | "ta_why" | "ta_work" | "telemetry_ms"
         | "temp" | "th" | "tick" | "walt_cap_active" | "walt_cap_pending"

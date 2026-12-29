@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-//! Text contracts for the offline sleep replay. Rendering never publishes files.
+//! Shared worker and replay wire formats. Rendering never publishes files.
 use super::{alarm::Alarm, probes::Probe};
 use std::fmt::Write;
 
 pub(super) fn package(p: &str) -> bool {
-    !p.is_empty()
+    !p.is_empty() && p.len() <= 255
         && p.bytes()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_'))
 }
@@ -99,6 +99,9 @@ impl Snapshot {
     }
     pub(super) fn render(&self) -> String {
         let mut text = String::new();
+        if let Some(value) = &self.constants {
+            writeln!(text, "constants={value}").unwrap();
+        }
         for pkg in &self.added {
             writeln!(text, "added={pkg}").unwrap();
         }

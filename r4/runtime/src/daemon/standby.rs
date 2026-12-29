@@ -23,14 +23,7 @@ impl Lease {
             || !(0..=315).contains(&(elapsed_ms()/1000-at)) || boot.len()!=36
             || text(&p.root.join("proc/sys/kernel/random/boot_id"),64)?.trim()!=boot
             || text(&dir.join("dsleep.pid"),32)?.trim()!=pid.to_string() { return None; }
-        let proc=p.root.join(format!("proc/{pid}")); let stat=text(&proc.join("stat"),4096)?;
-        let (_,tail)=stat.rsplit_once(") ")?;
-        if tail.starts_with(['Z','X']) || tail.split_ascii_whitespace().nth(19)?.parse::<u64>().ok()?!=start { return None; }
-        let args=read_small(&proc.join("cmdline"),4096).ok()?;
-        if !args.split(|b| *b == 0).any(|arg| matches!(arg,
-            b"/data/adb/modules/soc_freqcap/scripts/deep_sleep.sh" |
-            b"/data/adb/ap/modules/soc_freqcap/scripts/deep_sleep.sh" |
-            b"/data/adb/ksu/modules/soc_freqcap/scripts/deep_sleep.sh")) { return None; }
+        if !crate::sleep::identity(p, pid, start) { return None; }
         let config=stamp(&p.data.join("dsleep.conf"));
         let module_root=p.module.parent().unwrap_or(p.module.as_path());
         if config==0

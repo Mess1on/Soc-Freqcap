@@ -117,9 +117,9 @@ _sf_seed() {
   rm -f "$tmp"; [ -s "$dst" ] && [ ! -L "$dst" ]
 }
 case "${1:-}" in
-  fas_*|kin_*|ai_*) ;;
+  reset_all|fas_*|kin_*|ai_*) ;;
   *)
-    if [ ! -f "$CONF" ] || [ "${1:-}" = reset_all ]; then
+    if [ ! -f "$CONF" ]; then
       [ ! -L "$DATA" ] && [ ! -L "$DATA/defaults" ] || exit 5
       mkdir -p "$DATA/defaults" && chmod 0700 "$DATA" || exit 5
       . "$ROOT/scripts/soc_preset.sh"
@@ -134,9 +134,6 @@ case "${1:-}" in
     fi ;;
 esac
 ''')
-    s=once(s,'  [ -f "$_def_conf" ] || _def_conf="$ROOT/socfreq.conf"\n','')
-    s=once(s,'  [ -f "$_def_modes" ] || _def_modes="$ROOT/app_modes.conf"\n','')
-    s=once(s,'  [ -f "$_def_cat" ] || _def_cat="$ROOT/app_categories.conf"\n','')
     s=once(s,'  [ -f "$_cat" ] || _cat="$ROOT/app_categories.conf"\n','')
     return s
 

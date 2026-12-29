@@ -7,7 +7,7 @@ TOP='''module.prop service.sh post-fs-data.sh action.sh api.sh uninstall.sh cust
 NAME='R1 Next Preview1'
 CODE='2601225'
 VERSION='socfreqd '+NAME
-PROP_SHA256='b0c7146cd030e6903831d694b9400b898f58215821776ee068d02fa4d18d3207'
+PROP_SHA256='c5dd26971cfa0788606b90369f656fa3404661e03a9b2700d0439bc0da5041db'
 VERSION_GUARD=f'''[ "$("$MODPATH/socfreqd" version 2>/dev/null)" = '{VERSION}' ] || abort '''
 APP='soc_freqcap.apk'
 BIN=['socfreqd']

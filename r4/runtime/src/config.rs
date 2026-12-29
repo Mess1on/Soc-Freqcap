@@ -218,8 +218,10 @@ impl Config {
             (&p.module,"app_categories.conf"),(d,"ai_app_caps_cap.conf")].map(|(dir,name)| {
                 path.clear();path.push(dir);path.push(name);stamp(&path)
             });
-        path.clear();path.push(d);path.push(".scene.pending");
-        if !matches!(path.symlink_metadata(),Err(e) if e.kind()==io::ErrorKind::NotFound) {ids[0]=0;}
+        for marker in [".scene.pending", ".reset.pending"] {
+            path.clear();path.push(d);path.push(marker);
+            if !matches!(path.symlink_metadata(),Err(e) if e.kind()==io::ErrorKind::NotFound) {ids[0]=0;}
+        }
         ids
     }
     /// Format only an identity that was actually committed. In particular,
@@ -243,8 +245,9 @@ impl Config {
         let snapshot = |path:&Path| snapshot(path, strict);
         let ids=Self::identity(p);
         let start=ids[0];
-        if !matches!(p.data.join(".scene.pending").symlink_metadata(),Err(e) if e.kind()==io::ErrorKind::NotFound) {
-            return Err(invalid("scene transaction in progress"));
+        if [".scene.pending", ".reset.pending"].iter().any(|name|
+            !matches!(p.data.join(name).symlink_metadata(),Err(e) if e.kind()==io::ErrorKind::NotFound)) {
+            return Err(invalid("configuration transaction in progress"));
         }
         let bytes=snapshot(&p.config())?;
         let mut cfg=Self::parse(Fields::parse(&bytes));
