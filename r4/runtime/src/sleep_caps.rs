@@ -58,20 +58,16 @@ impl Limits {
     }
 }
 
-/// Transform only sleep settings. The shell owns the API lock and atomic rename.
+/// Editing Doze alone cannot authorize frequency writes, even after a toggle.
 pub(crate) fn edit(raw: &str, key: &str, value: &str) -> Option<String> {
-    let mut caps = entries(raw, "sleep_caps");
-    let prev = caps.next();
-    let valid = prev.filter(|s| profile(s).is_some() && caps.next().is_none());
     let mut out = String::new();
     for line in raw.split_terminator('\n') {
-        if line.split_once('=').is_some_and(|(k,_)| k.trim()=="sleep_caps" || (key=="enable" && k.trim()=="enable")) { continue; }
+        if line.split_once('=').is_some_and(|(k,_)| matches!((key,k.trim()),("caps","sleep_caps")|("enable","enable"))) { continue; }
         writeln!(out,"{line}").ok()?;
     }
     match (key,value) {
         ("enable", "0" | "1") => {
             writeln!(out,"enable={value}").ok()?;
-            if value=="1" || valid.is_some() { writeln!(out,"sleep_caps={}",valid.unwrap_or("auto")).ok()?; }
         }
         ("caps", _) => {
             profile(value)?;
@@ -164,14 +160,20 @@ mod tests {
         let old="enable=1\nwhite=dev.message\npush=dev.phone\n";
         assert!(!Limits::parse(old,false).enabled);
         assert!(Limits::parse(old,true).enabled);
-        let linked=edit(old,"enable","1").unwrap();
+        let doze=edit(old,"enable","1").unwrap();
+        assert!(!Limits::parse(&doze,false).enabled && !doze.contains("sleep_caps="));
+        for invalid in ["sleep_caps=bad\n", "sleep_caps=auto\nsleep_caps=auto\n"] {
+            let changed=edit(&format!("{old}{invalid}"),"enable","1").unwrap();
+            assert!(changed.contains(invalid) && !Limits::parse(&changed,true).enabled);
+        }
+        let linked=edit(&doze,"caps","auto").unwrap();
         assert!(Limits::parse(&linked,false).enabled);
         let custom=edit(&linked,"caps","0:30,4:40,6:50,7:55,gpu:32").unwrap();
         let disabled=edit(&custom,"enable","0").unwrap();
         assert!(!Limits::parse(&disabled,true).enabled);
         assert!(edit(&disabled,"caps","auto").is_none());
         let again=edit(&disabled,"enable","1").unwrap();
-        assert_eq!(custom,again);
+        assert_eq!(Limits::parse(&custom,false),Limits::parse(&again,false));
         assert!(again.contains("white=dev.message\npush=dev.phone\n"));
         assert_eq!(edit(&again,"caps","auto").unwrap(),linked);
         for bad in ["", "0:0", "0:101", "gpu:01", "0:20,0:30", "16:20", "01:40", "2:30\nenable=1"] {

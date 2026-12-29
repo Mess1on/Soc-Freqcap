@@ -16,6 +16,11 @@ use source::{Dump, Source};
 use std::path::{Path, PathBuf};
 use window::{Focus, Owner};
 
+/// Same grammar and capacity as the reader; no second authorization path.
+pub fn valid_exclusions(text: &str) -> bool {
+    config::excluded(text, "").is_some()
+}
+
 /// One immutable raw configuration snapshot. Only mode parsing is reused;
 /// foreground, game-list, file stamps and session checks are still live.
 #[derive(Clone, Debug, Default)]
@@ -30,6 +35,13 @@ impl Prepared {
     }
 
     pub fn raw(&self) -> &str { &self.raw }
+
+    /// Read-only status check. Reuse the observer's file, exclusion and package
+    /// rules without polling windows, starting a session or authorizing a write.
+    pub fn permits_report(&self, root: &Path, pkg: &str) -> bool {
+        self.mode == Mode::Observe && package(pkg) && !pkg.starts_with("com.android.")
+            && Source::new(root).is_some_and(|src| gate(&src, self.raw(), pkg).is_ok())
+    }
 }
 
 /// Typed evidence; only the presentation clock and verified owner can drive the loop.

@@ -219,7 +219,7 @@ impl Config {
                 path.clear();path.push(dir);path.push(name);stamp(&path)
             });
         path.clear();path.push(d);path.push(".scene.pending");
-        if path.try_exists().unwrap_or(true) {ids[0]=0;}
+        if !matches!(path.symlink_metadata(),Err(e) if e.kind()==io::ErrorKind::NotFound) {ids[0]=0;}
         ids
     }
     /// Format only an identity that was actually committed. In particular,
@@ -243,7 +243,9 @@ impl Config {
         let snapshot = |path:&Path| snapshot(path, strict);
         let ids=Self::identity(p);
         let start=ids[0];
-        if p.data.join(".scene.pending").try_exists().unwrap_or(true) {return Err(invalid("scene transaction in progress"));}
+        if !matches!(p.data.join(".scene.pending").symlink_metadata(),Err(e) if e.kind()==io::ErrorKind::NotFound) {
+            return Err(invalid("scene transaction in progress"));
+        }
         let bytes=snapshot(&p.config())?;
         let mut cfg=Self::parse(Fields::parse(&bytes));
         cfg.fas=sf_fas::Prepared::new(bytes);
@@ -255,8 +257,9 @@ impl Config {
         let mut user=p.data.join("app_categories.conf");
         if !user.exists(){user=p.module.join("app_categories.conf");}
         cfg.categories(&snapshot(&defs)?,false);cfg.categories(&snapshot(&user)?,true);
-        let changed = if strict { ids != Self::identity(p) } else { start != stamp(&p.config()) || p.data.join(".scene.pending").exists() };
-        if changed {return Err(invalid("configuration changed"));}
+        // CLI readers also span all three lists. A transaction may have both
+        // started and retired while the reader was collecting the snapshot.
+        if ids != Self::identity(p) {return Err(invalid("configuration changed"));}
         Ok(cfg)
     }
     fn games(&mut self,raw:&str) {

@@ -1,0 +1,316 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+//! A fixed, offline coordinator tape. Run with --nocapture against either
+//! coordinator. The tape validates variable identities before substituting
+//! tokens; all other fields, including blank lines and ordering, are compared.
+use super::*;
+use std::{
+    collections::BTreeSet,
+    fs,
+    os::unix::fs::{DirBuilderExt, MetadataExt},
+};
+
+const CONF: &str = "STRATEGY=cap\nCPU_PCT_BIG=60\nCPUMAX_HALF_STEP=0\nGPU_PCT=70\nFAS_ENABLED=0\n";
+const CPU: &str = "sys/devices/system/cpu/cpufreq/policy0";
+const GPU: &str = "sys/class/kgsl/kgsl-3d0";
+struct Mirror(Paths);
+impl Drop for Mirror {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0.root);
+    }
+}
+impl Mirror {
+    fn new() -> io::Result<Self> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let root = std::env::temp_dir().canonicalize()?.join(format!(
+            "soc-coordinator-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&root)?;
+        let m = Self(Paths::at(&root));
+        for (dir, files) in [
+            (
+                CPU,
+                &[
+                    ("related_cpus", "0"),
+                    ("scaling_max_freq", "3000000"),
+                    ("scaling_min_freq", "500000"),
+                    ("cpuinfo_max_freq", "3000000"),
+                    ("cpuinfo_min_freq", "500000"),
+                    ("cpuinfo_cur_freq", "900000"),
+                    (
+                        "scaling_available_frequencies",
+                        "500000 1200000 1800000 3000000",
+                    ),
+                ][..],
+            ),
+            (
+                GPU,
+                &[
+                    ("max_gpuclk", "900000000"),
+                    ("min_gpuclk", "300000000"),
+                    ("gpu_available_frequencies", "300000000 600000000 900000000"),
+                ],
+            ),
+            (
+                "proc/sys/kernel/random",
+                &[("boot_id", "11111111-2222-3333-4444-555555555555\n")],
+            ),
+        ] {
+            fs::create_dir_all(root.join(dir))?;
+            for (file, value) in files {
+                fs::write(root.join(dir).join(file), value)?;
+            }
+        }
+        fs::create_dir_all(&m.0.data)?;
+        fs::create_dir_all(m.0.runtime.parent().unwrap())?;
+        fs::write(m.0.config(), CONF)?;
+        fs::write(m.0.data.join("games.txt"), "dev.game\ndev.both\n")?;
+        fs::write(m.0.data.join("app_modes.conf"), "dev.both=full\n")?;
+        Ok(m)
+    }
+    fn trace(&self, d: &Daemon, text: &str, start: i64) -> io::Result<()> {
+        let p = &self.0;
+        assert_eq!(fs::read_to_string(p.status())?, text);
+        assert!(text.len() <= 8191);
+        let mut keys = BTreeSet::new();
+        let mut lines = Vec::new();
+        for line in text.lines() {
+            if let Some((key, value)) = line.split_once('=') {
+                assert!(keys.insert(key));
+                match key {
+                    "pid" => {
+                        assert_eq!(value, std::process::id().to_string());
+                        lines.push("pid=<owner>");
+                        continue;
+                    }
+                    "snapshot_ms" => {
+                        assert!((start..=mono_ms()).contains(&value.parse().unwrap()));
+                        lines.push("snapshot_ms=<now>");
+                        continue;
+                    }
+                    "kin_loaded" => {
+                        assert_eq!(Some(value), d.cfg.kin_loaded(d.stamp.unwrap()).as_deref());
+                        lines.push("kin_loaded=<generation>");
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            lines.push(line);
+        }
+        assert!(
+            keys.contains("kin_loaded") && keys.contains("pid") && keys.contains("snapshot_ms")
+        );
+        assert!(text.ends_with('\n'));
+        let journal = match fs::read_to_string(p.runtime.join("caps.saved")) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+            other => other?,
+        };
+        let mut rows = Vec::new();
+        for line in journal.lines() {
+            let mut row: Vec<_> = line.split_ascii_whitespace().collect();
+            let node = fs::metadata(p.root.join(row[0].strip_prefix('/').unwrap()))?;
+            assert_eq!(row[6], node.dev().to_string());
+            assert_eq!(row[7], node.ino().to_string());
+            row[6] = "<dev>";
+            row[7] = "<inode>";
+            rows.push(row);
+        }
+        assert_eq!(d.e.pending().records, rows.len());
+        let cpu = fs::read_to_string(p.root.join(CPU).join("scaling_max_freq"))?;
+        let gpu = fs::read_to_string(p.root.join(GPU).join("max_gpuclk"))?;
+        println!(
+            "TAPE {:?} {:?} {:?} {cpu:?} {gpu:?} {rows:?} {lines:?}",
+            d.scene,
+            d.submitted,
+            d.e.pending()
+        );
+        Ok(())
+    }
+}
+
+#[test]
+fn generation_changed_after_plan_revokes_the_entire_apply() -> io::Result<()> {
+    let m = Mirror::new()?;
+    let p = &m.0;
+    let mut d = Daemon::claim(p)?;
+    assert!(d.prepare(p).is_some());
+    let input = Input {
+        now: 1000,
+        package: Some("dev.daily".into()),
+        screen: Some(true),
+        confirmed: true,
+        ..Input::default()
+    };
+    let decision = d.selector.decide(
+        &d.cfg,
+        &input,
+        true,
+        Previous {
+            scene: d.scene,
+            last_daily: None,
+            same_session: false,
+            retry: false,
+            journaled: false,
+            failures: 0,
+        },
+    );
+    assert_eq!(decision.action(false, false), ControlAction::Apply);
+    fs::write(p.data.join(".scene.pending"), "incomplete")?;
+    d.execute(p, &input, decision)?;
+    assert_eq!((d.scene, d.action), (Scene::Recovery, ControlAction::Hold));
+    assert!(!d.submitted.into_iter().any(|b| b));
+    assert!(!p.runtime.join("caps.saved").exists());
+    assert_eq!(
+        fs::read_to_string(p.root.join(CPU).join("scaling_max_freq"))?,
+        "3000000"
+    );
+    assert_eq!(
+        fs::read_to_string(p.root.join(GPU).join("max_gpuclk"))?,
+        "900000000"
+    );
+    assert!(d.finish()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn frozen_receipt_retains_readback_and_drops_only_whole_extension() -> io::Result<()> {
+    let m = Mirror::new()?;
+    let p = &m.0;
+    let mut d = Daemon::claim(p)?;
+    let input = Input {
+        now: 1000,
+        package: Some("dev.daily".into()),
+        screen: Some(true),
+        confirmed: true,
+        ..Input::default()
+    };
+    assert!(d.prepare(p).is_some());
+    d.sampled(p, &input, true)?;
+    let max = p.root.join(CPU).join("scaling_max_freq");
+    let fas = "fas_api=2\nfas_effective=0\nfas_pending=0\n";
+    let receipt = d.observe_receipt(p, &input)?;
+    let before = receipt.render(fas);
+    fs::write(&max, "1200000")?;
+    assert_eq!(receipt.render(fas), before);
+    assert!(before.contains("cpucur_0=1800000\n"));
+    assert!(before.contains("cpu_cur_khz_0=900000\n"));
+    let fill = 8191 - before.len() - "fixture=\n".len();
+    let exact = receipt.render(&format!("{fas}fixture={}\n", "x".repeat(fill)));
+    assert_eq!(exact.len(), 8191);
+    assert!(exact.contains("control_action=apply\n"));
+    let overflow = receipt.render(&format!("{fas}fixture={}\n", "x".repeat(fill + 1)));
+    assert_eq!(overflow.matches("fas_effective=").count(), 1);
+    assert!(overflow.contains(fas) && overflow.contains("cpucur_0=1800000\n"));
+    assert!(
+        !overflow.contains("control_action=")
+            && !overflow.contains("cpu_plan_")
+            && !overflow.contains("gpu_plan=")
+    );
+    assert!(overflow.len() <= 8191);
+    let changed = d.observe_receipt(p, &input)?.render(fas);
+    assert!(changed.contains("cpu_result_0=unconfirmed\n"));
+    assert!(changed.contains("cpucur_0=1200000\n"));
+    assert_eq!(fs::read_to_string(&max)?, "1200000");
+    assert!(d.finish()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn same_peak_without_table_does_not_inherit_a_sibling_write() -> io::Result<()> {
+    let m = Mirror::new()?;
+    let p = &m.0;
+    let sibling = p.root.join(CPU).with_file_name("policy1");
+    fs::create_dir(&sibling)?;
+    for (key, value) in [
+        ("related_cpus", "1"),
+        ("scaling_min_freq", "500000"),
+        ("scaling_max_freq", "3000000"),
+        ("cpuinfo_min_freq", "500000"),
+        ("cpuinfo_max_freq", "3000000"),
+    ] {
+        fs::write(sibling.join(key), value)?;
+    }
+    let mut d = Daemon::claim(p)?;
+    assert!(d.prepare(p).is_some());
+    let input = Input {
+        now: 1000,
+        package: Some("dev.daily".into()),
+        screen: Some(true),
+        confirmed: true,
+        ..Input::default()
+    };
+    let text = d.sampled(p, &input, true)?;
+    for field in [
+        "cpu_submitted_0=1",
+        "cpu_submitted_1=0",
+        "cpucur_0=1800000",
+        "cpucur_1=3000000",
+    ] {
+        assert!(text.lines().any(|line| line == field), "{field}");
+    }
+    assert!(!text.contains("kin_tune_axes="));
+    assert!(d.finish()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn same_input_tape() -> io::Result<()> {
+    let m = Mirror::new()?;
+    let p = &m.0;
+    let mut d = Daemon::claim(p)?;
+    for (i, (pkg, action)) in [
+        ("dev.daily", "apply"),
+        ("", "hold"),
+        ("dev.daily", "apply"),
+        ("dark", "hold"),
+        ("dev.daily", "apply"),
+        ("dev.daily", "hold"),
+        ("dev.daily", "hold"),
+        ("dev.daily", "handoff"),
+        ("dev.daily", "apply"),
+        ("dev.game", "handoff"),
+        ("dev.game", "handoff"),
+        ("dev.both", "handoff"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if i == 5 {
+            fs::write(p.config(), "STRATEGY=cap\nSTRATEGY=smart\n")?;
+        }
+        if i == 8 {
+            fs::write(p.config(), CONF)?;
+        }
+        if i == 9 {
+            fs::write(p.root.join(CPU).join("scaling_max_freq"), "1200000")?;
+        }
+        let loaded = d.prepare(p).is_some();
+        let input = Input {
+            now: 10_000 + i as i64 * 500,
+            package: (!matches!(pkg, "" | "dark")).then(|| pkg.into()),
+            confirmed: !matches!(pkg, "" | "dark"),
+            screen: Some(pkg != "dark"),
+            source: "window".into(),
+            sample: sf_sensors::Sample {
+                charging: i == 9,
+                ..Default::default()
+            },
+            ..Input::default()
+        };
+        let start = mono_ms();
+        let text = d.sampled(p, &input, loaded)?;
+        assert_eq!(d.action.label(), action, "step {i}");
+        m.trace(&d, &text, start)?;
+    }
+    assert_eq!(d.scene, Scene::Full);
+    assert!(d.finish()?.is_empty());
+    assert!(!p.status().exists() && !p.runtime.join("caps.saved").exists());
+    assert_eq!(
+        fs::read_to_string(p.root.join(CPU).join("scaling_max_freq"))?.trim(),
+        "1200000"
+    );
+    Ok(())
+}

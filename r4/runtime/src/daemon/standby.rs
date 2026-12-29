@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 //! One tightening per continuous, verified dark session. No shadow ledger.
-use super::{ControlAction, Daemon, Input, Paths, Report, Scene};
+use super::{execute::{submit,Axis}, ControlAction, Daemon, Input, Paths, Report, Scene};
 use crate::{lifecycle, mono_ms, read_small, service::elapsed_ms, stamp};
 use sf_foreground::DarkPanel;
 use std::{fmt::Write, fs, io, os::unix::fs::MetadataExt, path::Path};
@@ -80,7 +80,8 @@ impl Daemon {
         if !self.refresh_sleep(p) {
             self.end_sleep(p,"deep_freq_disabled")?; self.standby.since=0; self.standby.seen=0; return Ok(())
         }
-        if self.action!=ControlAction::Hold||self.scene!=Scene::ScreenCap||input.screen!=Some(false)||input.sample.stat_power!="off"||input.sample.charging||input.boot||input.camera||input.frame.camera||self.controls.has_effects()||self.retry_handoff||self.failures!=0||self.cfg.fields.get("SCREEN_POLICY")==Some("uncap"){
+        if !super::decision::standby_candidate(self.action,self.scene,input,&self.cfg,
+                self.controls.has_effects(),self.retry_handoff,self.failures) {
             self.end_sleep(p,"scene")?; self.standby.since=0; self.standby.seen=0; return Ok(())
         }
         if self.sleeping(){if !self.sleep_valid(p){self.end_sleep(p,"revoked")?;}return Ok(())}
@@ -102,9 +103,8 @@ impl Daemon {
             if !permit() || unresolved {break;}
             let id=policy.id as usize;
             let Some(goal)=saver.cpu(policy).goal(limits,id) else {continue};
-            if let Some(result)=self.e.sleep_cpu(policy,goal,permit)? {
-                self.events.stats.cpu+=u64::from(result.submitted);
-                self.submitted[id]=result.submitted;
+            if let Some(result)=submit(&mut self.e, &mut self.events.stats, &mut self.submitted,
+                Axis::Cpu(id), |e| e.sleep_cpu(policy,goal,permit))? {
                 self.cpu[id]=Report::cpu(result.target,result);
                 confirmed+=usize::from(result.status==sf_device::Status::Applied);
                 unresolved|=result.submitted && result.status!=sf_device::Status::Applied;
@@ -113,9 +113,8 @@ impl Daemon {
         if !unresolved && permit() {
             if let Ok(Some(gpu))=self.e.gpu() {
                 if let Some(goal)=saver.gpu(&gpu).goal(limits,16) {
-                    if let Some(result)=self.e.sleep_gpu(&gpu,goal,permit)? {
-                        self.events.stats.gpu+=u64::from(result.submitted);
-                        self.submitted[16]=result.submitted;
+                    if let Some(result)=submit(&mut self.e, &mut self.events.stats, &mut self.submitted,
+                        Axis::Gpu, |e| e.sleep_gpu(&gpu,goal,permit))? {
                         self.gpu=Report::gpu(result.target,result);
                         self.gpu_request=result.target;
                         confirmed+=usize::from(result.status==sf_device::Status::Applied);

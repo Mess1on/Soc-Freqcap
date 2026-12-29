@@ -102,7 +102,8 @@ _preset_source() {
 
 ''')
     s=once(s,'CAT_DEFAULT="$ROOT/app_categories.conf"','CAT_DEFAULT="$DATA/defaults/app_categories.conf"')
-    s=span(s,'# 首次（或迁移漏了）','# run/ 由守护写',r'''# Recover missing installation seeds without changing user overrides or doing
+    end='# End of installation seed.' if '# End of installation seed.' in s else '# run/ 由守护写'
+    s=span(s,'# 首次（或迁移漏了）',end,r'''# Recover missing installation seeds without changing user overrides or doing
 # any work in a normal status poll. Kin, AI and FAS remain non-migrating paths.
 _sf_seed() {
   local key="$1" dst="$2" tmp

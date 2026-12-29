@@ -1341,6 +1341,13 @@ fn game_feedback_uses_real_steps_and_releases_on_debt_or_external_cap() -> io::R
         m.put("dev/soc_freqcap/window_visible", "  Window #0 Window{a3 u0 dev.game/dev.game.Draw}:\n    mDisplayId=0 mSession=Session{fa 765:u0a42}\n    mOwnerUid=10042 package=dev.game\n    mAttrs={(0,0)(fillxfill) ty=BASE_APPLICATION fmt=OPAQUE}\n    mActivityRecord=ActivityRecord{b2 u0 dev.game/.Draw t71}\n    mViewVisibility=0x0 mHaveFrame=true mObscured=false\n    Frames: parent=[0,0][720,960] display=[0,0][720,960] frame=[0,0][720,960]\n    isOnScreen=true isVisible=true\n")?;
         m.put("dev/soc_freqcap/surface_list","SurfaceView[dev.game/.Draw](BLAST)#88\n")?;
         let mut d=Daemon::claim(&m.0)?;
+        // Match the fixture worker's birth, executable and monotonic heartbeat.
+        let pid=std::process::id();
+        m.put(&format!("proc/{pid}/comm"),"socfreqd\n")?;
+        m.put(&format!("proc/{pid}/stat"),&format!("{pid} (socfreqd) S {}101 0\n", "0 ".repeat(18)))?;
+        m.put("proc/self/exe","fixture")?;
+        fs::hard_link(m.0.root.join("proc/self/exe"),m.0.root.join(format!("proc/{pid}/exe")))?;
+        m.put("dev/soc_freqcap/heartbeat",&format!("{}\n",mono_ms()/1000))?;
         let mut input=Input{screen:Some(true),confirmed:true,package:Some("dev.game".into()),source:"window".into(),..Default::default()};
         input.sample.stat_power="handback"; input.sample.capacity=70;input.sample.temperature_milli=45000;
         input.sample.vendor=Some([0;16]);
@@ -1377,6 +1384,56 @@ fn game_feedback_uses_real_steps_and_releases_on_debt_or_external_cap() -> io::R
             let status=d.sampled(&m.0,&input,valid)?;
             let value=|key:&str|status.lines().find_map(|s|s.strip_prefix(key)).unwrap_or("-");
             if exit=="observe" {assert_eq!(value("fas_exclusive="),"0");}
+            if k==47 || k==48 {
+                let readback=||crate::api_status::report_at(&m.0,&m.0.module,||input.now);
+                let api=readback()?;
+                assert_eq!(api.lines().filter(|l|l.starts_with("fas_effective=")).count(),1,"{exit}: {api}");
+                assert!(api.lines().any(|l|l==format!("fas_effective={}",value("fas_effective="))),"{exit}: {api}");
+                assert!(!m.0.runtime.join("cores.lock").exists());
+                if k==47 && exit=="observe" {assert!(api.contains("fas_state=observe\n"));}
+                if k==47 && exit=="burst" {
+                    let claim=|now|crate::api_status::report_at(&m.0,&m.0.module,||now);
+                    let at=value("fas_at=").parse::<i64>().unwrap();
+                    assert!(claim(at+2000)?.contains("fas_effective=1\n"));
+                    assert!(claim(at+2001)?.contains("fas_reason=timeout\n"));
+                    let changed=crate::api_status::report_at(&m.0,&m.0.module,||{
+                        fs::write(m.0.lock(),"777\n").unwrap();input.now
+                    })?;
+                    assert!(changed.contains("state=unknown\n") && !changed.contains("fas_effective=1\n"));
+                    fs::write(m.0.lock(),format!("{pid}\n"))?;
+                    let old=fs::read(m.0.config())?;
+                    fs::write(m.0.config(),CONF)?;
+                    assert!(readback()?.contains("fas_effective=0\n"));
+                    fs::write(m.0.config(),old)?;
+                }
+                if k==47 && exit=="excluded" {
+                    assert!(api.contains("fas_effective=1\n"));
+                    let journal=m.0.runtime.join("caps.saved");
+                    let original=fs::read(&journal)?;
+                    let before=fs::read(&node)?;
+                    m.put("data/adb/soc_freqcap/fas_excluded.txt","dev.game\n")?;
+                    assert!(readback()?.contains("fas_effective=0\n"));
+                    assert_eq!(fs::read(&node)?,before);
+                    assert_eq!(fs::read(&journal)?,original);
+                }
+                if k==47 && exit=="external" {
+                    let previous=fs::read(&node)?;
+                    fs::write(&node,"2112000")?;
+                    assert!(readback()?.contains("fas_effective=0\n"));
+                    assert_eq!(fs::read(&node)?,b"2112000");
+                    fs::write(&node,previous)?;
+                }
+                if k==47 && exit=="pending" {
+                    let journal=m.0.runtime.join("caps.saved");
+                    fs::rename(&journal,journal.with_extension("hidden"))?;
+                    assert!(readback()?.contains("fas_effective=0\n"));
+                    fs::rename(journal.with_extension("hidden"),&journal)?;
+                    assert!(readback()?.contains("fas_effective=1\n"));
+                    fs::rename(&node,node.with_extension("hidden"))?;
+                    assert!(readback()?.contains("fas_effective=0\n"));
+                    fs::rename(node.with_extension("hidden"),&node)?;
+                }
+            }
             if value("fas_effective=")=="1" {
                 assert_eq!(value("fas_exclusive="),"1");
                 assert_eq!(value("fas_actual="),value("cpu_max_khz_6="));

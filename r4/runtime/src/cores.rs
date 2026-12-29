@@ -121,7 +121,14 @@ pub fn report(p:&Paths, update:bool)->String {
     report_with(p, update, crate::load::core_load_pct)
 }
 pub fn report_with(p:&Paths, update:bool, load_fn:Load)->String {
-    let lock=locked(p);
+    render(p, update, load_fn, locked(p))
+}
+/// App status only observes the atomically published window. Do not create
+/// cores.lock or wait for a writer. The standalone CLI keeps its old locking.
+pub(crate) fn snapshot(p:&Paths)->String {
+    render(p, false, crate::load::core_load_pct, None)
+}
+fn render(p:&Paths, update:bool, load_fn:Load, lock:Option<File>)->String {
     let mut rows=decode(&read(&p.runtime.join("cores.state"),65536),mono_ms());
     let mut list=topology(p);let cached=!list.is_empty();
     if !cached {

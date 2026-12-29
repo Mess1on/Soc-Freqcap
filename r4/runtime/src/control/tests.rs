@@ -92,7 +92,7 @@ fn sleep_caps_are_local_and_not_an_independent_switch() {
     }
     assert_eq!(call(&["conf_import_many", "DEEP_SLEEP_FREQ=1"], raw), "OK 0\n");
     assert!(execute(&["conf_set","DEEP_SLEEP_FREQ","1"],raw.as_bytes()).is_err());
-    assert_eq!(call(&["sleep-edit","enable","1"],"enable=0\nwhite=a.b\n"),"white=a.b\nenable=1\nsleep_caps=auto\n");
+    assert_eq!(call(&["sleep-edit","enable","1"],"enable=0\nwhite=a.b\n"),"white=a.b\nenable=1\n");
     assert!(execute(&["sleep-edit","caps","gpu:101"], &b"enable=1\n"[..]).is_err());
 }
 
@@ -113,6 +113,17 @@ fn one_tap_control_preserves_observe_and_import_never_grants_it() {
     let imported=call(&["conf_import_many","FAS_ENABLED=1"],&body);
     assert!(imported.contains("\nFAS_OBSERVE=1\nR4_OPT_FAS_OBSERVE=0\n"));
     assert!(!enable("STRATEGY=cap\nFAS_ENABLED=0\nFAS_OBSERVE=0\nFAS_OBSERVE=1\n").contains("R4_OPT_FAS_OBSERVE=1"));
+}
+
+#[test]
+fn imported_strategy_cannot_awaken_an_old_grant() {
+    for fields in ["FAS_ENABLED=1\nFAS_OBSERVE=0\nR4_OPT_FAS_OBSERVE=1\n",
+                   "THREAD_ALLOC=1\nR4_OPT_THREAD_ALLOC=1\n", "THREAD_ALLOC_GAME=1\nR4_OPT_THREAD_ALLOC_GAME=1\n"] {
+        let old=format!("STRATEGY=smart\n{fields}");
+        assert_eq!(execute(&["conf_import_many","STRATEGY=cap","GPU_PCT=42"],old.as_bytes()),Err(Error(1,"BAD_KV".into())));
+        assert!(execute(&["conf_set","STRATEGY","cap"],old.as_bytes()).is_ok());
+        assert!(execute(&["conf_import_many","STRATEGY=cap","FAS_ENABLED=0","THREAD_ALLOC=0","THREAD_ALLOC_GAME=0"],old.as_bytes()).is_ok());
+    }
 }
 
 #[test]

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 //! Coordinate the game lease with the single frequency writer and the affinity journal.
-use super::{Daemon, Input, Paths, Status};
+use super::{execute::{submit,Axis}, Daemon, Input, Paths, Status};
 use crate::frame_control::Request;
 use std::{fmt::Write, io};
 
@@ -16,9 +16,9 @@ impl Daemon {
             sf_sensors::charging_now(&p.root)==Some(false) && observer.valid_owner();
         if self.game_cap != Some(request) {
             let previous = self.game_cap.map_or(base, |v| v.2);
-            let Some(result) = self.e.frame_step(policy,node,previous,target,permitted)? else {return Ok(false)};
-            self.events.stats.cpu+=u64::from(result.submitted);
-            self.submitted[id as usize]=result.submitted;
+            let Some(result) = submit(&mut self.e, &mut self.events.stats, &mut self.submitted,
+                Axis::Cpu(id as usize), |e| e.frame_step(policy,node,previous,target,permitted))?
+                else {return Ok(false)};
             if result.status!=Status::Applied || result.actual!=Some(target) {return Ok(false);}
         }
         if !self.e.owns_cpu_request(id) || self.e.cpu(id)?.max_khz!=Some(target) || !permitted() {return Ok(false);}

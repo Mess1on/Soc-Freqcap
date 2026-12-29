@@ -9,13 +9,16 @@ use std::{
 thread_local! {
     static MASKS: RefCell<BTreeMap<i32,Mask>> = const { RefCell::new(BTreeMap::new()) };
     static WRITES: RefCell<Vec<(i32,Mask)>> = const { RefCell::new(Vec::new()) };
+    static LOST: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
 }
 pub(super) fn affinity_get(tid: i32) -> io::Result<Option<Mask>> {
     MASKS.with(|m| Ok(m.borrow().get(&tid).copied()))
 }
 pub(super) fn affinity_set(tid: i32, mask: Mask) -> io::Result<bool> {
     WRITES.with(|w| w.borrow_mut().push((tid, mask)));
-    external(tid, mask);
+    if LOST.get() != Some(tid) {
+        external(tid, mask);
+    }
     Ok(true)
 }
 fn external(tid: i32, mask: Mask) {
@@ -91,6 +94,7 @@ impl Rig {
         };
         WRITES.with(|w| w.borrow_mut().clear());
         MASKS.with(|m| m.borrow_mut().clear());
+        LOST.set(None);
         r.put(
             "proc/sys/kernel/random/boot_id",
             "11111111-2222-3333-4444-555555555555",
@@ -326,10 +330,17 @@ fn clipped_restore_does_not_widen_outside_group() {
     r.rules("dev.example|all|0-2\n");
     r.tick(1000);
     r.put("dev/cpuset/top-app/effective_cpus", "0-3");
+    LOST.set(Some(501));
     r.worker.yield_tasks(&r.p).unwrap();
+    assert!(writes()[3..].iter().all(|&(_, m)| m == 15));
+    assert_eq!(affinity_get(502).unwrap(), Some(15));
+    assert_eq!(r.worker.owned.len(), 1);
     assert!(r.worker.has_pending());
+    LOST.set(None);
     r.put("dev/cpuset/top-app/effective_cpus", "0-7");
     r.worker.release(&r.p).unwrap();
+    assert_eq!(affinity_get(501).unwrap(), Some(255));
+    assert_eq!(affinity_get(502).unwrap(), Some(15));
     assert!(!r.worker.has_pending());
 }
 #[test]
@@ -372,4 +383,172 @@ fn game_reservation_only_yields_matching_threads_and_invalidates_scans() {
     r.tick(1200);
     assert_eq!(masks(),[192,128,7]);
     assert!(!writes()[count..].iter().any(|&(id,_)|id==700));
+}
+
+#[test]
+fn registry_change_revokes_queued_writes_even_at_same_length() {
+    let mut r = Rig::new();
+    r.rules("dev.example|all|low\n");
+    r.input.now = 1000;
+    let count = std::cell::Cell::new(0);
+    let list = r.p.root.join("data/system/packages.list");
+    let replacement = list.with_extension("new");
+    fs::write(&replacement, "dev.example 10047 0\n").unwrap();
+    r.worker
+        .step(&r.p, &r.cfg, &r.input, r.gen, || {
+            count.set(count.get() + 1);
+            if count.get() == 3 {
+                fs::rename(&replacement, &list).unwrap();
+            }
+            true
+        })
+        .unwrap();
+    assert!(writes().is_empty());
+    assert!(!r.p.runtime.join("affinity.saved").exists());
+    r.tick(3000);
+    assert!(writes().is_empty());
+    r.put("data/system/packages.list", "dev.example 10046 0\n");
+    r.tick(5000);
+    assert_eq!(r.worker.owned.len(), 3);
+}
+
+#[test]
+fn background_progress_survives_focus_changes_and_sweep_is_not_a_death_notice() {
+    let mut r = Rig::new();
+    for tid in 503..1524 {
+        r.task(tid, "worker", 12);
+    }
+    r.put("data/system/packages.list", "dev.example 10046 0\ndev.second 10046 0\n");
+    r.put("proc/2000/cmdline", "dev.second\0");
+    r.put("proc/2000/task/2000/cpuset", "/top-app");
+    r.put("proc/2000/status", "Tgid: 2000\nUid: 10046 10046 10046 10046\n");
+    let st = fs::read_to_string(r.p.root.join("proc/500/stat")).unwrap();
+    r.put("proc/2000/stat", &st.replacen("500 (", "2000 (", 1));
+    external(2000, 255);
+    r.rules("dev.example|all|low\ndev.second|all|7\n");
+    r.tick(1000);
+    assert!(!r.worker.pass.queue.is_empty());
+    assert_eq!(affinity_get(2000).unwrap(), Some(255));
+    r.input.package = Some("dev.unrelated".into());
+    r.tick(1400);
+    r.input.package = Some("dev.example".into());
+    r.tick(1800);
+    assert_eq!(r.worker.owned.len(), 1025);
+    assert_eq!(affinity_get(2000).unwrap(), Some(128));
+    r.tick(4000);
+    assert!(!r.worker.pass.queue.is_empty());
+    assert_eq!(r.worker.owned.len(), 1025);
+    assert_eq!(affinity_get(2000).unwrap(), Some(128));
+    r.rules("dev.second|all|7\n");
+    assert!(r.worker.pass.queue.is_empty());
+    r.tick(4400);
+    assert_eq!(r.worker.owned.len(), 1);
+    assert_eq!(affinity_get(2000).unwrap(), Some(128));
+    r.gen[0] += 1;
+    r.cfg = Config::parse(crate::config::Fields::parse("THREAD_ALLOC=0\n"));
+    r.tick(4800);
+    assert_eq!(affinity_get(2000).unwrap(), Some(255));
+}
+
+#[test]
+fn online_change_invalidates_an_unfinished_sweep() {
+    let mut r = Rig::new();
+    for tid in 503..1015 {
+        r.task(tid, "worker", 12);
+    }
+    r.rules("dev.example|all|7\n");
+    r.tick(1000);
+    assert!(!r.worker.pass.queue.is_empty());
+    let split = writes().len();
+    r.put("sys/devices/system/cpu/online", "0-6");
+    r.tick(1400);
+    assert_eq!(r.worker.plan.unwrap().online, 127);
+    assert!(!writes()[split..].iter().any(|&(_, mask)| mask == 128));
+    r.put("sys/devices/system/cpu/online", "0-7");
+    r.worker.release(&r.p).unwrap();
+}
+
+#[test]
+fn pending_survives_interrupted_restore_without_republishing_or_reclaiming() {
+    use std::os::unix::fs::MetadataExt;
+    let mut r = Rig::new();
+    r.rules("dev.example|all|0-2\n");
+    r.tick(1000);
+    let saved = r.p.runtime.join("affinity.saved");
+    let before = fs::read(&saved).unwrap();
+    let rows = journal::decode(&before, "11111111-2222-3333-4444-555555555555").unwrap();
+    assert!(rows.iter().all(|row| row.pending));
+    // Replay the real decoder with simulated task state. Never relax load()'s
+    // production-only path check or use the running system's journal.
+    r.worker.owned = rows.into_iter().map(|row| (row.tid, row)).collect();
+    r.worker.dirty = true;
+    LOST.set(Some(501));
+    external(502, 31);
+    assert!(!r.worker.reserve_game(&r.p, Some("dev.example")).unwrap());
+    assert_eq!(affinity_get(502).unwrap(), Some(31));
+    assert_eq!(r.worker.owned.len(), 1);
+    let file = fs::File::open(&saved).unwrap();
+    let inode = file.metadata().unwrap().ino();
+    assert!(fs::read_to_string(&saved).unwrap().ends_with(" pending\n"));
+    assert!(!r.worker.reserve_game(&r.p, Some("dev.example")).unwrap());
+    assert_eq!(saved.metadata().unwrap().ino(), inode);
+    let start = writes().len();
+    r.tick(1200);
+    assert!(r.worker.has_pending());
+    assert!(writes()[start..].iter().all(|&q| q == (501, 255)));
+    assert_eq!(saved.metadata().unwrap().ino(), inode);
+    LOST.set(None);
+    r.tick(1400);
+    assert!(!r.worker.has_pending());
+    assert!(!saved.exists());
+    assert_eq!(affinity_get(501).unwrap(), Some(255));
+    assert!(r.worker.reserve_game(&r.p, Some("dev.example")).unwrap());
+    assert!(r.worker.reserve_game(&r.p, Some("dev.other")).unwrap());
+    r.tick(1500);
+    assert_eq!(affinity_get(501).unwrap(), Some(7));
+}
+
+#[test]
+fn old_process_and_nested_task_ids_cannot_be_restored_after_reuse() {
+    let mut r = Rig::new();
+    r.rules("dev.example|all|0-2\n");
+    r.tick(1000);
+    let split = writes().len();
+    r.task(500, "new leader", 85);
+    external(500, 7);
+    r.worker.release(&r.p).unwrap();
+    assert_eq!(writes().len(), split);
+    assert!(r.worker.owned.is_empty());
+}
+
+#[test]
+fn unresolved_return_is_not_rebound_when_a_rule_changes() {
+    let mut r = Rig::new();
+    r.rules("dev.example|all|0-2\n");
+    r.tick(1000);
+    LOST.set(Some(501));
+    r.rules("dev.example|all|7\n");
+    let split = writes().len();
+    r.tick(1200);
+    let calls = writes();
+    assert_eq!(calls[split], (501, 255));
+    assert!(!calls[split..].contains(&(501, 128)));
+    assert_eq!(affinity_get(502).unwrap(), Some(128));
+    assert!(r.worker.has_pending());
+    LOST.set(None);
+    r.tick(1300);
+    assert_eq!(affinity_get(501).unwrap(), Some(255));
+    assert!(!r.worker.has_pending());
+    r.tick(3400);
+    assert_eq!(affinity_get(501).unwrap(), Some(128));
+}
+
+#[test]
+fn failed_intent_publication_never_calls_affinity_set() {
+    let mut r = Rig::new();
+    r.rules("dev.example|all|0-2\n");
+    fs::create_dir(r.p.runtime.join("affinity.saved")).unwrap();
+    assert!(r.worker.step(&r.p, &r.cfg, &r.input, r.gen, || true).is_err());
+    assert!(writes().is_empty());
+    assert!(r.worker.owned.is_empty());
 }

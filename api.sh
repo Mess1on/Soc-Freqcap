@@ -44,6 +44,17 @@ if [ "${1:-}" = ktune_info ]; then
   exec "$BIN" ktune_info
 fi
 
+# The watchdog must not seed a missing configuration or repair another install.
+case "${1:-}" in
+  reconcile_owner|recover_stalled)
+    [ "$#" -eq 2 ] || { echo E/BAD_ARGS >&2; exit 1; }
+    case "$2" in ''|0*|1|*[!0-9]*) echo E/BAD_ARGS >&2; exit 1 ;; esac
+    [ "$ROOT" = /data/adb/modules/soc_freqcap ] && [ "$DATA" = /data/adb/soc_freqcap ] &&
+      [ -z "${SOCFREQ_CONTEXT_ROOT:-}" ] && [ ! -L "$ROOT" ] && [ ! -L "$DATA" ] &&
+      [ -f "$CONF" ] && [ ! -L "$CONF" ] && [ ! -L "$RUN" ] && [ ! -L "$BIN" ] ||
+      { echo E/MODDIR >&2; exit 8; } ;;
+esac
+
 # AI operations only work on a configured installation, never trigger migration.
 case "${1:-}" in
   ai_snapshot|ai_apply|ai_context|ai_mode|ai_app_apply|ai_cap_apply|ai_domain_get|ai_domain_apply)
@@ -56,6 +67,66 @@ DS_STATE="$DATA/ds_state"
 DS_PID="$DATA/run/dsleep.pid"
 DS_SH="$ROOT/scripts/deep_sleep.sh"
 
+# 输出工具
+die() { echo "E/$1" >&2; exit "${2:-1}"; }
+
+# Serialize writers and legacy lock recovery on the stable data directory.
+# fd 8 is explicitly passed to flock (mksh sets CLOEXEC on shell descriptors).
+WRITE_LOCK="$DATA/.api-write.lock"
+_API_LOCK_HELD=0
+api_write_lock() {
+  [ "$_API_LOCK_HELD" != 1 ] || return 0
+  local n=0 owner now stamp
+  [ -d "$DATA" ] && [ ! -L "$DATA" ] || die WRITE 5
+  exec 8<"$DATA" || die WRITE 5
+  while ! flock -n 8 8>&8 2>/dev/null; do
+    n=$((n+1)); [ "$n" -lt 100 ] || die BUSY 8
+    sleep 0.05
+  done
+  if ! mkdir -m 0700 "$WRITE_LOCK" 2>/dev/null; then
+    [ -d "$WRITE_LOCK" ] && [ ! -L "$WRITE_LOCK" ] && [ ! -L "$WRITE_LOCK/pid" ] || die WRITE 5
+    owner=$(cat "$WRITE_LOCK/pid" 2>/dev/null)
+    case "$owner" in
+      ''|0*|*[!0-9]*)
+        now=$(date +%s) && stamp=$(stat -c %Y "$WRITE_LOCK") || die BUSY 8
+        case "$now:$stamp" in :*|*:|*[!0-9:]*) die BUSY 8 ;; esac
+        [ $((now-stamp)) -ge 30 ] || die BUSY 8 ;;
+      *) [ ! -d "/proc/$owner" ] || die BUSY 8 ;;
+    esac
+    [ "$(cat "$WRITE_LOCK/pid" 2>/dev/null)" = "$owner" ] || die BUSY 8
+    rm -f "$WRITE_LOCK/pid" && rmdir "$WRITE_LOCK" && mkdir -m 0700 "$WRITE_LOCK" || die BUSY 8
+  fi
+  (umask 077; printf '%s\n' "$$" > "$WRITE_LOCK/pid") || die WRITE 5
+  _API_LOCK_HELD=1
+  trap 'api_write_unlock' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  trap 'exit 129' HUP
+}
+api_write_unlock() {
+  [ "$_API_LOCK_HELD" = 1 ] || return 0
+  if [ "$(cat "$WRITE_LOCK/pid" 2>/dev/null)" = "$$" ]; then
+    rm -f "$WRITE_LOCK/pid" && rmdir "$WRITE_LOCK"
+  fi
+  _API_LOCK_HELD=0
+  flock -u 8 8>&8 2>/dev/null || :
+  exec 8<&-
+}
+
+# Seed only a missing installation, never the middle of a scene rollback.
+# Keep both source and compact initializers inside this same lock scope.
+_seed=0
+case "${1:-}" in
+  stop|pause|scene_recover|fas_*|kin_*|ai_domain_*) ;;
+  *)
+    if [ ! -f "$CONF" ] || [ "${1:-}" = reset_all ]; then
+      [ ! -L "$DATA" ] && [ ! -L "$CONF" ] && [ ! -L "$DATA/defaults" ] || die WRITE 5
+      [ -d "$DATA" ] || (umask 077; mkdir -p "$DATA") || die WRITE 5
+      api_write_lock
+      if [ ! -e "$DATA/.scene.pending" ] && [ ! -L "$DATA/.scene.pending" ]; then _seed=1; fi
+    fi ;;
+esac
+if [ "$_seed" = 1 ]; then
 # 首次（或迁移漏了）时把模块目录里的那份搬进数据目录。
 # 搬而不是复制：模块目录里不留副本，升级时才不会拿旧默认值盖掉新数据。
 # 排除名单操作（包括已移除的旧命令）不能顺带搬走或初始化任何配置。
@@ -77,6 +148,8 @@ if [ "$_fas_cmd" = 0 ] && { [ ! -d "$DATA" ] || [ ! -f "$CONF" ]; }; then
     && mv -f "$ROOT/socfreqd.log" "$LOG" 2>/dev/null
   chmod 0700 "$DATA" 2>/dev/null
 fi
+# End of installation seed. compact.py replaces only the inner initializer.
+fi
 # run/ 由守护写（journal、status），list_installed 也要在此放临时文件，
 case "${1:-}" in
   ai_snapshot|ai_apply|ai_context|ai_mode|ai_app_apply|ai_cap_apply|ai_domain_get|ai_domain_apply|fas_*|kin_*) ;;
@@ -90,51 +163,6 @@ LABEL_CACHE="$DATA/labels.tsv"
 ICON_MAX=200
 # 取图算法的版本，进缓存文件名。改了选图规则就 +1，
 ICON_ALGO=2
-
-# 输出工具
-die() { echo "E/$1" >&2; exit "${2:-1}"; }
-
-# Serialize writers and legacy lock recovery on the stable data directory.
-# fd 8 is explicitly passed to flock (mksh sets CLOEXEC on shell descriptors).
-WRITE_LOCK="$DATA/.api-write.lock"
-_API_LOCK_HELD=0
-api_write_lock() {
-  local n=0 owner now stamp
-  [ -d "$DATA" ] && [ ! -L "$DATA" ] || die WRITE 5
-  exec 8<"$DATA" || die WRITE 5
-  while ! flock -n 8 8>&8 2>/dev/null; do
-    n=$((n+1)); [ "$n" -lt 100 ] || die BUSY 8
-    sleep 0.05
-  done
-  if ! mkdir "$WRITE_LOCK" 2>/dev/null; then
-    [ -d "$WRITE_LOCK" ] && [ ! -L "$WRITE_LOCK" ] && [ ! -L "$WRITE_LOCK/pid" ] || die WRITE 5
-    owner=$(cat "$WRITE_LOCK/pid" 2>/dev/null)
-    case "$owner" in
-      ''|0*|*[!0-9]*)
-        now=$(date +%s) && stamp=$(stat -c %Y "$WRITE_LOCK") || die BUSY 8
-        case "$now:$stamp" in :*|*:|*[!0-9:]*) die BUSY 8 ;; esac
-        [ $((now-stamp)) -ge 30 ] || die BUSY 8 ;;
-      *) [ ! -d "/proc/$owner" ] || die BUSY 8 ;;
-    esac
-    [ "$(cat "$WRITE_LOCK/pid" 2>/dev/null)" = "$owner" ] || die BUSY 8
-    rm -f "$WRITE_LOCK/pid" && rmdir "$WRITE_LOCK" && mkdir "$WRITE_LOCK" || die BUSY 8
-  fi
-  printf '%s\n' "$$" > "$WRITE_LOCK/pid" || die WRITE 5
-  _API_LOCK_HELD=1
-  trap 'api_write_unlock' EXIT
-  trap 'exit 130' INT
-  trap 'exit 143' TERM
-  trap 'exit 129' HUP
-}
-api_write_unlock() {
-  [ "$_API_LOCK_HELD" = 1 ] || return 0
-  if [ "$(cat "$WRITE_LOCK/pid" 2>/dev/null)" = "$$" ]; then
-    rm -f "$WRITE_LOCK/pid" && rmdir "$WRITE_LOCK"
-  fi
-  _API_LOCK_HELD=0
-  flock -u 8 8>&8 2>/dev/null || :
-  exec 8<&-
-}
 
 # 从 conf 里取一个键的值。只认整行 "KEY=" 开头的，
 # 最后剥掉**成对的**首尾引号：默认配置里的 "" 是给人看的"空"，守护视其为空，
@@ -199,136 +227,13 @@ list_count() {
 # 状态
 
 # 只核验白名单内的同一张状态快照，不能用历史结果或目标值推断生效。
-fas_status() {
-  # 与守护 CLOCK_BOOTTIME 一致，离线夹具复用已有的设备根目录前缀。
-  read -r _up _idle 2>/dev/null < "${SOCFREQ_CONTEXT_ROOT:-}/proc/uptime" || _up=
-  printf '%s\n' "$_st" | LC_ALL=C FAS_HW="$_hw" awk -v up="$_up" -v unavailable="$_disabled:$_safe" '
-    function fresh(t, a,now) {
-      if (t !~ /^[1-9][0-9]*$/ || length(t)>15 || up !~ /^[0-9]+([.][0-9]+)?$/) return 0
-      split(up,a,/[.]/); now=a[1]*1000+substr(a[2] "000",1,3)
-      return now>=t && now-t<=2000
-    }
-    function freq(x) { return x ~ /^[1-9][0-9]*$/ && length(x)<=10 }
-    function fps(x) { return x ~ /^[1-9][0-9]*$/ && length(x)<=3 && x+0>=24 && x+0<=240 }
-    function confirmed( p,t,b,c) {
-      # 历史档位不能替代本次采样，频率必须同时得到守护和硬件确认。
-      if (bad || unavailable!="0:0" || hw["alive"] !~ /^1$/ || hw["paused"] !~ /^0$/ ||
-          v["fas_effective"] !~ /^1$/ || v["fas_mode"] !~ /^1$/ || !fps(v["fas_fps"]) || v["fas_pending"] !~ /^0$/ ||
-          v["fas_exclusive"] !~ /^1$/ || v["handoff_pending"] !~ /^0$/ || caps!=1) return 0
-      if (v["state"]!="game" || v["reason"]!="game" || v["screen"]!="on" || v["strat"] !~ /^0$/) return 0
-      p=v["fas_policy"]; t=v["fas_target"]; b=v["fas_base"]
-      if (p !~ /^policy(0|[1-9][0-9]*)$/ || !freq(t) || !freq(b) || !freq(v["fas_actual"]) ||
-          v["fas_actual"]!=t || t+0>=b+0) return 0
-      # cpu_cap 的序号是枚举下标，不是 policy 的数字后缀。另核对 export 的实时上限。
-      sub(/^policy/,"",p)
-      if (!freq(hw["cpucur_" p]) || hw["cpucur_" p]!=t) return 0
-      return split(cap,c,",")==7 && c[1] ~ /^[0-3]$/ && freq(c[2]) && freq(c[3]) && freq(c[4]) &&
-             c[2]==t && c[3]==t && c[4]==t && c[5]=="fas" && c[6] ~ /^0$/ && freq(c[7]) && b+0<=c[7]+0
-    }
-    BEGIN {
-      n=split(ENVIRON["FAS_HW"],h,"\n")
-      for (i=1;i<=n;i++) {
-        parts=split(h[i],a,"=")
-        if (a[1] ~ /^(alive|paused|cpucur_[0-9]+)$/ && (parts!=2 || a[1] in hw)) bad=1
-        hw[a[1]]=a[2]
-      }
-    }
-    {
-      k=substr($0,1,index($0,"=")-1); key[NR]=k; row[NR]=$0
-      # 能力只来自同一份状态文件的唯一声明，重复或错误值不能影响原有生效判断。
-      if (k=="fas_tune_api") { tune_count++; tune_v2=($0=="fas_tune_api=2"); next }
-      if (k=="fas_api") api_count++
-      if (k in v && k ~ /^(fas_|cpu_cap|handoff_pending$|state$|reason$|screen$|strat$)/) bad=1
-      v[k]=substr($0,length(k)+2)
-      if (k ~ /^cpu_cap/ && split(v[k],fields,",")>=5 && fields[5]=="fas") {
-        caps++; cap=v[k]; fas_row[NR]=1
-      }
-    }
-    END {
-      api=(v["fas_api"] ~ /^2$/); s=v["fas_state"]
-      active=(s=="trial" || s=="hold")
-      invalid=(s !~ /^(off|smart|waiting|warmup|blocked|baseline|trial|hold|pending|cooldown|observe)$/ || v["fas_mode"] !~ /^[01]$/)
-      if (s=="observe" && (api_count!=1 || tune_count!=1 || !tune_v2 || bad || caps ||
-          unavailable!="0:0" || hw["alive"] !~ /^1$/ || hw["paused"] !~ /^0$/ ||
-          v["fas_effective"] !~ /^0$/ || v["fas_exclusive"] !~ /^0$/ || v["fas_mode"] !~ /^1$/ ||
-          v["fas_pending"] !~ /^0$/ || v["handoff_pending"] !~ /^0$/ || v["fas_policy"]!="-" ||
-          v["fas_base"] !~ /^0$/ || v["fas_target"] !~ /^0$/ || v["fas_actual"] !~ /^0$/ ||
-          v["state"]!="game" || v["reason"]!="game" || v["strat"] !~ /^0$/ || v["screen"]!="on")) invalid=1
-      stale=api && (active || s ~ /^(warmup|baseline|observe)$/) && !fresh(v["fas_at"])
-      if (!fps(v["fas_fps"])) v["fas_fps"]="0"
-      if (!fps(v["fas_last_fps"])) v["fas_last_fps"]="0"
-      if (v["fas_mode"] !~ /^1$/) v["fas_mode"]="0"
-      if (api && (invalid || stale || !active || !confirmed())) {
-        v["fas_effective"]="0"
-        if (invalid || stale || active) {
-          v["fas_state"]="blocked"; v["fas_reason"]=stale?"timeout":"readback"
-        }
-        if (stale || (invalid && s=="observe")) {
-          v["fas_fps"]=v["fas_frames"]=v["fas_base"]=v["fas_target"]=v["fas_actual"]="0"
-          v["fas_avg"]=v["fas_low"]=v["fas_policy"]="-"
-        }
-      }
-      for (i=1;i<=NR;i++) {
-        k=key[i]
-        if (k=="fas_tune_api") {
-          if (api && api_count==1 && tune_count==1 && tune_v2) print row[i]
-        } else if (k ~ /^fas_/) {
-          if (api && !out[k]++) print k "=" v[k]
-        } else if (!(stale && fas_row[i])) print row[i]
-      }
-      if (api) {
-        if (!out["fas_mode"]) print "fas_mode=0"
-        if (!out["fas_state"]) print "fas_state=blocked"
-        if (!out["fas_fps"]) print "fas_fps=0"
-        if (!out["fas_last_fps"]) print "fas_last_fps=0"
-        if (!out["fas_effective"]) print "fas_effective=0"
-        if (!out["fas_reason"] && (invalid || stale || active)) print "fas_reason=" v["fas_reason"]
-      }
-    }'
-}
-
-# 两段拼起来：
 st_status() {
   [ -f "$BIN" ] || die "NO_BIN" 3
-  # 用 -f 不用 -x：ELF 丢执行位时 sh 照样 Permission denied，
-  # 而 -x 会把"权限不对"报成"程序不存在"，掩盖真正原因。
-  _hw=$("$BIN" export 2>/dev/null) || die "DUMP" 3
-  [ -n "$_hw" ] || die "DUMP" 3
-  # 高级能力只能由状态文件声明，不能让硬件导出里的同名字段绕过白名单。
-  case "$_hw" in
-    *fas_tune_api*|*r4_scene*|*scene_category*|*scene_stage*|*scene_core*|*ta_rules_*|*ta_custom*|*ta_bind_api*|*ta_profile_api*|*rnd_*|*learn_*|*handoff_*)
-      printf '%s\n' "$_hw" | sed -E '/^[[:space:]]*(fas_tune_api|r4_scene|scene_category|scene_stage|scene_core|ta_bind_api|ta_rules_api|ta_profile_api|ta_rules_count|ta_custom|rnd_ev|rnd_why|rnd_policy_[0-9]+|learn_origin|learn_sessions|learn_observations|handoff_(submitted|matched|external_overridden|released|stale_boot|unresolved))[[:space:]]*=/d' ;;
-    *) printf '%s\n' "$_hw" ;;
-  esac
-  _disabled=$(module_disabled && echo 1 || echo 0)
-  _safe=$([ -f "$SAFEMODE" ] && echo 1 || echo 0)
-  printf 'disabled=%s\n' "$_disabled"
-  # 状态文件在数据目录下（守护的 RUN_DIR/status）。
-  # 兼容读一份 $ROOT/run/status：老装机残留仍在模块目录时，
-  _st=""
-  for _f in "$STATUS" "$ROOT/run/status"; do
-    # export 已由核心查过锁与真实进程，旧 status 文件不能证明 daemon 仍在。
-    if printf '%s\n' "$_hw" | grep -Fxq 'alive=0'; then break; fi
-    [ -f "$_f" ] || continue
-    _st=$(grep -E '^(sf_options|standby_(enabled|active)|r4_(boost|offline|offline_state|min|min_state|kernel|cpuset|limiter|threads|fas)|kt_cpuset_active|kt_cpuset_state|cap_only|cpu_downonly|cpu_control|min_control|control_action|history_dropped|cpu_(plan|device|submitted|convergence)_[0-9]+|gpu_(plan|device|submitted|convergence)|cpu_goal_[0-9]+|cpu_result_[0-9]+|cap_events|cap_event_count|cap_event_lost|cap_event_errno|cap_event_wakes|cap_event_checks|cap_cpu_writes|cap_gpu_writes|walt_cap_active|walt_cap_pending|game_cap|state|screen|soff|soff_keep|soff_game|game_pkg|reason|fg|fgsrc|fgtype|alpha|acnf|abkt|app_mode|app_big|app_little|app_gpu|pid|capbe|dlt|batt|bcut|stall|psib|avg10|psiv|temp|skin|adpf|cur|pw|chg|psi|th|psifrz|strat|ntier|smart|fsm|prime|still|sup|cat|src|gsrc|fsmrs|fsmw|hr|hrv|hrs|hrh|catcpu|catgpu|lrn|lim|lmsrc|lmwhy|limt0|liml0|limt1|liml1|limt2|liml2|supup|supfall|supbusy|suprel|supstuck0|supstuck1|supstuck2|supstuck3|tick|fgprobe|gminw|cminw|cminf|cminpaused|cming|kt_active|kt_writes|lmwant|ta_(bind_api|enabled|tune_api|rules_api|profile_api|rules_count|custom|state|why|scene|active|pending|maint|io|render|work|candidates)|gbo|gbo_src|gbo_detail|handoff_pending|learn_gen|learn_note|learn_origin|learn_sessions|learn_observations|energy_mj|energy_seconds|stat_(power|meter|on_ms|off_ms|off_uah|idle_ms|idle_uah|trials|releases|sleep_caps|gpu_yields|cpu_ms)|telemetry_ms|relief|smart_cpu|smart_cpu_weighted|smart_cpu_peak|smart_gpu|smart_temp|cpu_cap[0-9]+|gpu_cap|gpu_result|kin_protocol|kin_profile|kin_tune_axes|kin_fresh|kin_loaded|kin_overlay|smart_tuning_protocol|battery_bias|learn_progress|learn_rate|learning_weight|fsm_bounds|fsm_learn|fas_(api|tune_api|mode|state|reason|fps|frames|avg|low|policy|base|target|actual|effective|pending|exclusive|last_pkg|last_fps|last_avg|last_low|last_frames|last_reason|last_applied|at)|r4_scene|scene_category|scene_stage|scene_core|handoff_(submitted|matched|external_overridden|released|stale_boot|unresolved)|rnd_ev|rnd_why|rnd_policy_([0-9]|1[0-5])|health_(state|age_s|pid)|drift_cpu_([0-9]|1[0-5])|drift_gpu|cpu_gate_([0-9]|1[0-5])|snapshot_(seq|ms))=' "$_f" 2>/dev/null | tr '\000' '?')
-    [ -n "$_st" ] && break
-  done
-  if [ -n "$_st" ]; then
-    case "$_st" in
-      *fas_*) fas_status || die DUMP 3 ;;
-      *) printf '%s\n' "$_st" ;;
-    esac
-  else
-    # 状态文件还没生成时也要给出可解析的字段。
-    printf 'state=unknown\nscreen=on\nsoff=30\nsoff_keep=0\ngame_pkg=-\nreason=-\nfg=-\napp_mode=\napp_big=0\napp_little=0\napp_gpu=\npid=\ndlt=-1\nbatt=-1\nbcut=0\nstall=-1\npsib=-1\navg10=-1\ntemp=-1\nskin=-1\nadpf=-1\nchg=-1\npsi=-1\nth=-1\npsifrz=0\ncminw=0\ncminf=0\ncminpaused=0\nsmart=-1\nfsm=-1\nprime=-1\n'
-  fi
-  competitor=0
-  if [ -z "${SOCFREQ_CONTEXT_ROOT:-}" ] && [ "$DATA" = /data/adb/soc_freqcap ];then
-    for p in $(pidof powerd 2>/dev/null);do
-      case "$(readlink /proc/$p/exe 2>/dev/null)" in /data/adb/modules/powerd_freqcap/bin/powerd) competitor=1;;esac
-    done
-  fi
-  printf 'gpu_competitor=%s\nsafemode=%s\n' "$competitor" "$_safe"
+  # One complete response. An incompatible binary must not downgrade verification.
+  local result
+  result=$("$BIN" api-status "$ROOT" 2>/dev/null) || die "DUMP" 3
+  [ -n "$result" ] || die "DUMP" 3
+  printf '%s\n' "$result"
 }
 
 st_log() {
@@ -423,11 +328,38 @@ st_about() {
   return 0
 }
 
-# 配置业务在 Rust 中处理。只传标准输入，不给子命令指定文件或直接改配置的能力。
+# Shell retains the one API lock. Pass its open description through mksh;
+# Rust validates fd 8 and the marker and only accepts fixed target kinds.
+txn_stamp() {
+  local kind
+  case "$1" in
+    "$FAS_FILE") kind=fas ;;
+    "$DATA/thread_profile.conf") kind=profile ;;
+    "$DATA/thread_rules.conf") kind=rules ;;
+    "$DS_CONF") kind=sleep ;;
+    *) echo E/WRITE >&2; return 5 ;;
+  esac
+  [ "$_API_LOCK_HELD" = 1 ] || { echo E/BUSY >&2; return 8; }
+  "$BIN" file-tx stamp "$kind" 8<&8
+}
+txn_commit() {
+  [ "$_API_LOCK_HELD" = 1 ] || { echo E/BUSY >&2; return 8; }
+  "$BIN" file-tx put "$@" 8<&8
+}
+txn_remove() {
+  [ "$_API_LOCK_HELD" = 1 ] || { echo E/BUSY >&2; return 8; }
+  "$BIN" file-tx remove "$1" "$2" 8<&8
+}
+
+# conf_get and conf_export remain pure filters; conf_sync is a locked read.
 cfg_get() {
   [ -f "$CONF" ] && [ ! -L "$CONF" ] || die NO_CONF 4
   [ -x "$BIN" ] || die NO_BIN 3
-  "$BIN" control "$1" < "$CONF" || return $?
+  if [ "$1" = conf_sync ]; then
+    "$BIN" file-tx conf conf_sync 8<&8 || return $?
+  else
+    "$BIN" control "$1" < "$CONF" || return $?
+  fi
   [ "$1" != conf_export ] || return 0
   # 部分厂商的调速器锁仍按系统属性判断。
   case "$(getprop ro.product.brand 2>/dev/null | tr 'a-z' 'A-Z') $(getprop ro.product.manufacturer 2>/dev/null | tr 'a-z' 'A-Z')" in
@@ -437,28 +369,12 @@ cfg_get() {
 }
 
 # 即使是预设和 AI 的内部调用，也必须持有同一把写锁。
-cfg_update() (
+cfg_update() {
   [ "$_API_LOCK_HELD" = 1 ] || die BUSY 8
   [ -x "$BIN" ] || die NO_BIN 3
   [ -f "$CONF" ] && [ ! -L "$CONF" ] || die NO_CONF 4
-  local response next='' receipt count
-  response=$(mktemp "$CONF.plan.XXXXXX") || die WRITE 5
-  trap 'rm -f "$response"; [ -z "$next" ] || rm -f "$next"' EXIT
-  trap 'exit 1' INT TERM HUP
-  "$BIN" control "$@" < "$CONF" > "$response" || exit $?
-  IFS= read -r receipt < "$response" || die VERIFY 6
-  count=${receipt#OK }
-  [ "$receipt" = "OK $count" ] || die VERIFY 6
-  case "$count" in ''|*[!0-9]*) die VERIFY 6 ;; esac
-  if [ "$count" != 0 ]; then
-    next=$(mktemp "$CONF.import.XXXXXX") || die WRITE 5
-    tail -n +2 "$response" > "$next" && [ -s "$next" ] || die WRITE 5
-    { printf '%s\n' "$receipt"; cat "$next"; } | cmp -s - "$response" || die VERIFY 6
-    chmod 0644 "$next" && mv -f "$next" "$CONF" || die WRITE 5
-    next=''
-  fi
-  if [ "$1" = conf_set ]; then printf 'OK %s=%s\n' "$2" "$3"; else printf '%s\n' "$receipt"; fi
-)
+  "$BIN" file-tx conf "$@" 8<&8
+}
 cmd_conf_set_many() { cfg_update conf_set_many "$@"; }
 
 # 芯片预设（省电 / 均衡）
@@ -951,7 +867,10 @@ cmd_fas() (
   LC_ALL=C; export LC_ALL
   case "$1:$#" in
     fas_games:1) ;;
-    fas_game:3) fas_pkg "$2" || die BAD_PKG; is_switch "$3" || die RANGE ;;
+    fas_game:3)
+      fas_pkg "$2" || die BAD_PKG; is_switch "$3" || die RANGE
+      ai_plain_path "$FAS_FILE" || die BAD_EXCLUDED
+      _expected=$(txn_stamp "$FAS_FILE") || exit $? ;;
     *) die BAD_ARGS ;;
   esac
   fas_load "$FAS_FILE" || die BAD_EXCLUDED
@@ -959,10 +878,14 @@ cmd_fas() (
   if [ "$1" = fas_games ]; then fas_print "$_games"; return; fi
   fas_print "$_games" | grep -Fxq -e "$2=0" -e "$2=1" || die NOT_GAME
   # 只增删当前包；保留未安装、已停用或后来移出游戏名单的其他排除项。
-  _new=$(fas_print "$_rows" | awk -v pkg="$2" -v on="$3" '
-    $0==pkg { found=1; if (on==1) next }
-    { print }
-    END { if (!found && on==0) print pkg }') || die WRITE 5
+  _new=$(FAS_EXCLUDED="$_rows" awk -v pkg="$2" -v on="$3" 'BEGIN {
+    n=split(ENVIRON["FAS_EXCLUDED"],a,"\n")
+    for (i=1;i<=n;i++) {
+      if (a[i]==pkg) { found=1; if (on==1) continue }
+      print a[i]
+    }
+    if (!found && on==0) print pkg
+  }' </dev/null) || die WRITE 5
   if [ "$_rows" != "$_new" ]; then
     umask 077
     _tmp=$(mktemp "$DATA/.fas.XXXXXX") || die WRITE 5
@@ -970,8 +893,7 @@ cmd_fas() (
     trap 'exit 1' HUP INT TERM
     chmod 0600 "$_tmp" && fas_print "$_new" > "$_tmp" || die WRITE 5
     fas_load "$_tmp" && [ "$_rows" = "$_new" ] || die BAD_EXCLUDED
-    ai_plain_path "$FAS_FILE" && mv -fT -- "$_tmp" "$FAS_FILE" || die WRITE 5
-    [ -f "$FAS_FILE" ] && fas_load "$FAS_FILE" && [ "$_rows" = "$_new" ] || die VERIFY 6
+    txn_commit fas "$_expected" < "$_tmp" || exit $?
   fi
   printf 'OK %s=%s\n' "$2" "$3"
 )
@@ -1230,104 +1152,19 @@ cat_move() {
   )
 }
 
-# A published journal is an incomplete transaction. Keep original copies
-# until either the whole update or the whole rollback is confirmed.
+# Rust owns staging, publication and recovery. Never retry a failed mutation.
 SCENE_TX="$DATA/.scene.pending"
 scene_restore() {
-  local k dst tx=$SCENE_TX
-  [ "$_API_LOCK_HELD" = 1 ] && [ -d "$tx" ] && [ ! -L "$tx" ] || return 1
-  for k in modes categories games; do
-    case "$k" in modes) dst=$MODES ;; categories) dst=$CAT ;; games) dst=$LIST ;; esac
-    [ ! -L "$dst" ] && [ ! -L "$tx/$k.old" ] || return 1
-    if [ -f "$tx/$k.old" ]; then
-      cmp -s "$tx/$k.old" "$dst" && continue
-      cp -p "$tx/$k.old" "$tx/$k.back" && mv -f "$tx/$k.back" "$dst" &&
-        cmp -s "$tx/$k.old" "$dst" || return 1
-    elif [ -f "$tx/$k.absent" ]; then
-      rm -f "$dst" || return 1
-    else return 1; fi
-  done
-  scene_retire
+  [ "$_API_LOCK_HELD" = 1 ] && [ -x "$BIN" ] && [ ! -L "$BIN" ] &&
+    "$BIN" scene-tx recover 8<&8 >/dev/null 2>&1 && [ ! -e "$SCENE_TX" ] && [ ! -L "$SCENE_TX" ]
 }
-scene_retire() {
-  local trash
-  trash=$(mktemp -d "$DATA/.retired.XXXXXX") || return 1
-  mv "$SCENE_TX" "$trash/done" && [ ! -e "$SCENE_TX" ] || return 1
-  rm -rf "$trash";return 0
-}
-scene_backup() {
-  local k=$1 dst=$2
-  [ ! -L "$dst" ] || return 1
-  if [ -e "$dst" ];then
-    [ -f "$dst" ] && cp -p "$dst" "$_stage/$k.old" && cmp -s "$dst" "$_stage/$k.old"
-  else : > "$_stage/$k.absent"; fi
-}
-scene_publish() {
-  local k=$1 dst=$2
-  mv -f "$SCENE_TX/$k" "$dst" && [ ! -e "$SCENE_TX/$k" ] && [ -f "$dst" ]
-}
-
-# 应用场景由模块保存。分批 UI 请求也只改一次每份名单，避免逐包抢锁。
 app_scene_set() {
-  _scene=${1:-}; shift
-  case "$_scene" in none|game|video|social|reading|news|audio) ;; *) die "BAD_CAT" ;; esac
-  [ "$#" -ge 1 ] && [ "$#" -le 300 ] || die "BAD_ARGS"
-  for _pkg in "$@"; do is_package "$_pkg" || die "BAD_PKG"; done
-  _cat_in=$CAT
-  if [ ! -e "$CAT" ]; then
-    _cat_in=$DATA/defaults/app_categories.conf
-    [ -f "$_cat_in" ] || _cat_in=$CAT_DEFAULT
-    [ -f "$_cat_in" ] || _cat_in=/dev/null
-  fi
-  _pkgs="$*"
-  _list_in=/dev/null; _modes_in=/dev/null
-  [ ! -f "$LIST" ] || _list_in=$LIST
-  [ ! -f "$MODES" ] || _modes_in=$MODES
-  _stage=$(mktemp -d "$DATA/.scene.XXXXXX") || die "WRITE" 5
-  # 先生成所有副本再提交；移动分类会清掉优先于分类的游戏/自定义档位。
-  if awk -v pkgs="$_pkgs" -v scene="$_scene" '
-       BEGIN { n=split(pkgs,a," "); for(i=1;i<=n;i++) chosen[a[i]]=1 }
-       {
-         sub(/\r$/, ""); pkg=$0; gsub(/^[ \t]+|[ \t]+$/, "", pkg)
-         if (!(pkg in chosen)) print
-       }
-       END { if (scene=="game") for(i=1;i<=n;i++) if (!seen[a[i]]++) print a[i] }
-     ' "$_list_in" > "$_stage/games" &&
-     awk -v pkgs="$_pkgs" '
-       BEGIN { n=split(pkgs,a," "); for(i=1;i<=n;i++) chosen[a[i]]=1 }
-       {
-         sub(/\r$/, ""); p=index($0,"="); k=substr($0,1,p-1)
-         gsub(/^[ \t]+|[ \t]+$/, "", k); if (!p || !(k in chosen)) print
-       }
-     ' "$_modes_in" > "$_stage/modes" &&
-     awk -v pkgs="$_pkgs" -v scene="$_scene" '
-       BEGIN { n=split(pkgs,a," "); for(i=1;i<=n;i++) chosen[a[i]]=1 }
-       {
-         sub(/\r$/, ""); p=index($0,"="); k=substr($0,1,p-1); v=substr($0,p+1)
-         gsub(/^[ \t]+|[ \t]+$/, "", k); gsub(/^[ \t]+|[ \t]+$/, "", v)
-         if (tolower(k) !~ /^(video|social|reading|news|audio|tool)$/ || !(v in chosen)) print
-       }
-       END { if (scene ~ /^(video|social|reading|news|audio)$/) for(i=1;i<=n;i++) if (!seen[a[i]]++) print scene "=" a[i] }
-     ' "$_cat_in" > "$_stage/categories" &&
-     chmod 0644 "$_stage/games" "$_stage/modes" "$_stage/categories"; then
-    case "$_scene" in
-      game) scene_fits games "$_stage/games" || { rm -rf "$_stage";die LIMIT 8; } ;;
-      none) ;;
-      *) scene_fits categories "$_stage/categories" || { rm -rf "$_stage";die LIMIT 8; } ;;
-    esac
-    scene_backup modes "$MODES" && scene_backup categories "$CAT" && scene_backup games "$LIST" &&
-      [ ! -e "$SCENE_TX" ] && mv "$_stage" "$SCENE_TX" && [ -d "$SCENE_TX" ] || {
-        rm -rf "$_stage";die WRITE 5;
-      }
-    if ! { scene_publish modes "$MODES" && scene_publish categories "$CAT" &&
-           scene_publish games "$LIST" && scene_retire; }; then
-      scene_restore || die RECOVERY 5
-      die WRITE 5
-    fi
-  else
-    rm -rf "$_stage";die WRITE 5
-  fi
-  printf 'OK %s\n' "$#"
+  local op=set
+  [ "$_API_LOCK_HELD" = 1 ] || die WRITE 5
+  [ -x "$BIN" ] && [ ! -L "$BIN" ] || die NO_BIN 3
+  # A compact installation has no loose category fallback.
+  [ "$CAT_DEFAULT" != "$DATA/defaults/app_categories.conf" ] || op=set-catalog
+  "$BIN" scene-tx "$op" "$@" 8<&8
 }
 
 # 图标
@@ -1702,16 +1539,19 @@ cmd_ovr_show() {
 # 深度睡眠
 
 _ds_conf_init() {
-  mkdir -p "$DATA" "$RUN" 2>/dev/null
-  [ -f "$DS_CONF" ] && return 0
-  {
-    printf '%s\n' '# 深度睡眠配置'
-    printf '%s\n' '# enable=1 打开；0 关闭。新装默认开，升级保留原值。'
-    printf '%s\n' 'enable=1'
-    printf '%s\n' 'sleep_caps=auto'
-    printf '%s\n' '# 每行一条 white=包名，名单里的应用深睡时也允许被唤醒（等同系统电量设置里的「无限制」）。'
-    printf '%s\n' '# white=com.tencent.mm'
-  } | write_atomic "$DS_CONF"
+  ai_plain_path "$DS_CONF" || die WRITE 5
+  [ ! -f "$DS_CONF" ] || return 0
+  [ "$_API_LOCK_HELD" = 1 ] || api_write_lock
+  _ds_edit init
+}
+
+# 只给真正缺失的文件生成新装模板。旧版仅 Doze 配置不能借编辑补授权。
+_ds_defaults() {
+  printf '%s\n' '# 深度睡眠配置' \
+    '# enable=1 打开；0 关闭。新装默认开，升级保留原值。' \
+    'enable=1' 'sleep_caps=auto' \
+    '# 每行一条 white=包名，名单里的应用深睡时也允许被唤醒（等同系统电量设置里的「无限制」）。' \
+    '# white=com.tencent.mm'
 }
 
 _ds_enable() {
@@ -1820,7 +1660,7 @@ _ds_stop() {
 
 # full=带白名单（页面首次加载）；不带参数只给状态与榜单（2 秒轮询用）。
 _ds_dump() {
-  _ds_conf_init
+  _ds_conf_init || return $?
   local en alive paused external
   en=$(_ds_enable); alive=$(_ds_alive)
   paused=0; [ -f "$PAUSE" ] && paused=1
@@ -1859,21 +1699,14 @@ cmd_safemode_off() {
 }
 
 cmd_ds_set() {
-  local _k=${1:-} _v=${2:-} tmp
+  local _k=${1:-} _v=${2:-}
   [ "$#" = 2 ] || die BAD_ARGS
   case "$_k" in
     enable) is_switch "$_v" || die RANGE ;;
-    caps) [ -f "$DS_CONF" ] && [ "$(_ds_enable)" = 1 ] || die DISABLED 8 ;;
+    caps) ;;
     *) die BAD_KEY ;;
   esac
-  [ ! -L "$DS_CONF" ] && [ -x "$BIN" ] || die WRITE 5
-  _ds_conf_init || die WRITE 5
-  # One atomic file update for the switch, policy percentages and retained lists.
-  tmp=$(mktemp "$DATA/.ds-edit.XXXXXX") || die WRITE 5
-  if ! "$BIN" control sleep-edit "$_k" "$_v" < "$DS_CONF" > "$tmp" || [ ! -s "$tmp" ]; then
-    rm -f "$tmp"; die BAD_KV 7
-  fi
-  chmod 0644 "$tmp" && mv -f "$tmp" "$DS_CONF" || { rm -f "$tmp"; die WRITE 5; }
+  _ds_edit "$_k" "$_v" || return $?
   if [ "$_k" = "enable" ]; then
     [ "$(_ds_enable)" = "$_v" ] || die VERIFY 6
     # 打开时立即拉起；关闭时直接停掉，避免"刚关又开"时旧的空转进程和新进程抢 pid。
@@ -1894,87 +1727,97 @@ cmd_ds_set() {
   printf 'OK %s=%s\n' "$_k" "$_v"
 }
 
-# 一键恢复内置深睡白名单：把 builtin_white.txt 里"本机装了、但还没在名单里"的包补上。
-# 装机时只补当时已装的包，用户后来装的视频/社交/小说应用不会自动进来。
-cmd_ds_seed_builtin() {
-  _f="$ROOT/scripts/builtin_white.txt"
-  [ -f "$_f" ] || die "NO_LIST" 1
-  _ds_conf_init || die "WRITE" 5
-  _inst="$RUN/.inst.$$"
-  pm list packages 2>/dev/null | sed -n 's/^package://p' | tr -d '\r' | sort -u > "$_inst" || : > "$_inst"
-  _add=0
-  while IFS= read -r _line; do
-    case "$_line" in ''|'#'*) continue ;; esac
-    _p=${_line%%#*}
-    _p=$(printf '%s' "$_p" | tr -d ' \t\r')
-    [ -n "$_p" ] || continue
-    grep -qxF -- "$_p" "$_inst" || continue
-    tr -d '\r' < "$DS_CONF" | grep -qxF -- "white=$_p" && continue
-    ensure_final_newline "$DS_CONF"
-    if printf 'white=%s\n' "$_p" >> "$DS_CONF"; then
-      timeout 2 dumpsys deviceidle whitelist "+$_p" >/dev/null 2>&1
-      _add=$((_add + 1))
-    fi
-  done < "$_f"
-  # 视频 / 社交 / 阅读 / 新闻 / 音频一起放行：这类应用在前台时本来就要保持联网、
-  # 解码或及时刷新，深睡压住它们会表现为锁屏后媒体中断或消息延迟。
-  _cat="$DATA/defaults/app_categories.conf"
+# 先核实本机已安装，再按内置名单、分类表的原顺序补齐，跨表去重。
+_ds_seed_plan() {
+  local _cat="$DATA/defaults/app_categories.conf" installed
   [ -f "$_cat" ] || _cat="$ROOT/app_categories.conf"
-  if [ -f "$_cat" ]; then
-    while IFS= read -r _line; do
-      case "$_line" in
-        video=*|social=*|reading=*|news=*|audio=*) ;;
-        *) continue ;;
-      esac
-      _p=${_line#*=}
-      _p=$(printf '%s' "$_p" | tr -d ' \t\r')
-      [ -n "$_p" ] || continue
-      grep -qxF -- "$_p" "$_inst" || continue
-      tr -d '\r' < "$DS_CONF" | grep -qxF -- "white=$_p" && continue
-      ensure_final_newline "$DS_CONF"
-      if printf 'white=%s\n' "$_p" >> "$DS_CONF"; then
-        timeout 2 dumpsys deviceidle whitelist "+$_p" >/dev/null 2>&1
-        _add=$((_add + 1))
+  [ -f "$_cat" ] || _cat=/dev/null
+  # 不把私有文件描述符交给 Binder；pm 中途失败不能发布半份名单。
+  installed=$(pm list packages </dev/null 2>/dev/null) || die NO_PM 8
+  printf '%s\n' "$installed" >"$1/pm" || die WRITE 5
+  awk '
+    FILENAME==ARGV[1] { gsub(/\r/,""); if (sub(/^package:/,"")) installed[$0]=1; next }
+    FILENAME==ARGV[2] { gsub(/\r/,""); seen[$0]=1; next }
+    FILENAME==ARGV[3] { sub(/#.*/,"") }
+    FILENAME==ARGV[4] && !sub(/^(video|social|reading|news|audio)=/,"") { next }
+    { gsub(/[ \t\r]/,""); row="white=" $0
+      if (length($0) && ($0 in installed) && !seen[row]++) print row }
+  ' "$1/pm" "$1/old" "$ROOT/scripts/builtin_white.txt" "$_cat" >"$1/add" || die WRITE 5
+}
+
+# 一次调用至多提交一次（含首次初始化）。临时副本不作发布或出错回退。
+_ds_edit() (
+  local op=$1 value=${2:-} expected dir last result=OK count=0 row
+  expected=$(txn_stamp "$DS_CONF") || exit $?
+  if [ "$op" = init ] && [ "$expected" != absent ]; then return 0; fi
+  if [ "$op" = caps ]; then
+    [ "$expected" != absent ] && [ "$(_ds_enable)" = 1 ] || die DISABLED 8
+  fi
+  umask 077
+  dir=$(mktemp -d "$DATA/.ds-edit.XXXXXX") || die WRITE 5
+  trap 'rm -f -- "$dir/old" "$dir/new" "$dir/pm" "$dir/add"; rmdir "$dir"' EXIT
+  trap 'exit 1' HUP INT TERM
+  if [ "$expected" = absent ]; then
+    _ds_defaults >"$dir/old" || die WRITE 5
+  else
+    cat "$DS_CONF" >"$dir/old" || die WRITE 5
+  fi
+  case "$op" in
+    enable|caps)
+      "$BIN" control sleep-edit "$op" "$value" <"$dir/old" >"$dir/new" &&
+        [ -s "$dir/new" ] || die BAD_KV 7 ;;
+    init) ;;
+    seed) _ds_seed_plan "$dir" ;;
+    add|del)
+      # 只在匹配时忽略 CR；全文件去 CR 可能意外修复无效授权字段。
+      tr -d '\r' <"$dir/old" >"$dir/pm" || die WRITE 5
+      if grep -Fx -- "white=$value" "$dir/pm" >/dev/null; then
+        if [ "$op" = add ]; then result=DUP
+        else
+          awk -v row="white=$value" '{ key=$0; gsub(/\r/,"",key); if (key!=row) print }' \
+            "$dir/old" >"$dir/new" || die WRITE 5
+        fi
+      else
+        [ "$?" = 1 ] || die WRITE 5
+        if [ "$op" = del ]; then result=MISS
+        else printf 'white=%s\n' "$value" >"$dir/add" || die WRITE 5; fi
+      fi ;;
+    *) die BAD_ARGS ;;
+  esac
+  if [ -s "$dir/add" ]; then
+    last=$(tail -c 1 "$dir/old") || die WRITE 5
+    [ -z "$last" ] || printf '\n' >>"$dir/old" || die WRITE 5
+    cat "$dir/old" "$dir/add" >"$dir/new" || die WRITE 5
+  fi
+  if [ -f "$dir/new" ]; then
+    txn_commit sleep "$expected" "$op" "$value" <"$dir/new" || exit $?
+  elif [ "$expected" = absent ]; then
+    txn_commit sleep "$expected" "$op" "$value" <"$dir/old" || exit $?
+  fi
+  # 仅在文件确认后同步系统；DUP/MISS 不操作系统名单。
+  case "$op" in
+    add|del)
+      if [ "$result" = OK ]; then
+        if [ "$op" = add ]; then row="+$value"; else row="-$value"; fi
+        timeout 2 dumpsys deviceidle whitelist "$row" >/dev/null 2>&1
+        timeout 2 cmd deviceidle whitelist "$row" >/dev/null 2>&1
       fi
-    done < "$_cat"
-  fi
-  rm -f "$_inst"
-  printf 'OK %s\n' "$_add"
-}
+      printf '%s %s\n' "$result" "$value" ;;
+    seed)
+      while IFS= read -r row; do
+        timeout 2 dumpsys deviceidle whitelist "+${row#white=}" </dev/null >/dev/null 2>&1
+        count=$((count+1))
+      done <"$dir/add"
+      printf 'OK %s\n' "$count" ;;
+  esac
+)
 
-cmd_ds_white_add() {
-  _p=${1:-}
-  is_package "$_p" || die "BAD_PKG"
-  _ds_conf_init || die "WRITE" 5
-  if tr -d '\r' < "$DS_CONF" | grep -q -F -x -- "white=$_p"; then
-    printf 'DUP %s\n' "$_p"
-    return 0
-  fi
-  ensure_final_newline "$DS_CONF"
-  printf 'white=%s\n' "$_p" >> "$DS_CONF" || die "WRITE" 5
-  # "永久豁免"要立刻落到系统 Doze 白名单；不能等 ds_enter，
-  # 否则深睡关闭时名单只写模块配置，系统照样压通知。
-  timeout 2 dumpsys deviceidle whitelist "+$_p" >/dev/null 2>&1
-  timeout 2 cmd deviceidle whitelist "+$_p" >/dev/null 2>&1
-  printf 'OK %s\n' "$_p"
+cmd_ds_seed_builtin() {
+  [ -f "$ROOT/scripts/builtin_white.txt" ] || die NO_LIST 1
+  _ds_edit seed
 }
-
-cmd_ds_white_del() {
-  _p=${1:-}
-  is_package "$_p" || die "BAD_PKG"
-  _ds_conf_init || die "WRITE" 5
-  if ! tr -d '\r' < "$DS_CONF" | grep -q -F -x -- "white=$_p"; then
-    printf 'MISS %s\n' "$_p"
-    return 0
-  fi
-  tr -d '\r' < "$DS_CONF" | grep -v -F -x -- "white=$_p" \
-    | write_atomic "$DS_CONF" || die "WRITE" 5
-  # 配置删除必须同步到系统：active 时脚本只补新增、不撤永久项；
-  # ds_state 在进程崩溃后也可能残留，所以这里无条件撤掉模块登记的这项。
-  timeout 2 dumpsys deviceidle whitelist "-$_p" >/dev/null 2>&1
-  timeout 2 cmd deviceidle whitelist "-$_p" >/dev/null 2>&1
-  printf 'OK %s\n' "$_p"
-}
+cmd_ds_white_add() { is_package "$1" || die BAD_PKG; _ds_edit add "$1"; }
+cmd_ds_white_del() { is_package "$1" || die BAD_PKG; _ds_edit del "$1"; }
 
 # 守护控制
 
@@ -1985,13 +1828,26 @@ require_startable() {
   [ -x "$BIN" ] || die "NO_BIN" 3
 }
 
-# 只查核心确认的存活值，不信残留的 status PID。
-daemon_is() {
-  case "$("$BIN" version 2>/dev/null)" in
-    'socfreqd 2.6 R4 '*) _live=$("$BIN" owner-status 2>/dev/null) || _live=$("$BIN" export 2>/dev/null) || return 1 ;;
-    *) _live=$("$BIN" export 2>/dev/null) || return 1 ;;
+# Exact CLI identities, not module.prop strings or a version prefix.
+owner_version() {
+  case "$1" in
+    '2.6 R4 Preview 3'|'2.6 R4 Preview 4'|'R1 Next Preview1') return 0 ;;
+    *) return 1 ;;
   esac
-  printf '%s\n' "$_live" | grep -Fxq "alive=$1"
+}
+owner_alive() {
+  local reply
+  reply=$("$BIN" owner-status 2>/dev/null) && [ "$reply" = "alive=$1" ]
+}
+# Older CLIs can still report liveness. Never use this fallback to authorize a handoff.
+daemon_is() {
+  local stamp live
+  stamp=$("$BIN" version 2>/dev/null) || return 1
+  if [ "${stamp#socfreqd }" != "$stamp" ] && owner_version "${stamp#socfreqd }"; then
+    owner_alive "$1"; return $?
+  fi
+  live=$("$BIN" export 2>/dev/null) || return 1
+  printf '%s\n' "$live" | awk -v want="alive=$1" '/^alive=/{n++; ok=($0==want)} END{exit !(n==1 && ok)}'
 }
 wait_for_daemon() {
   _try=0
@@ -2007,24 +1863,97 @@ watchdog_start() {
   [ ! -e "$PAUSE" ] && [ ! -e "$SAFEMODE" ] && ! module_disabled || return 0
   sh "$ROOT/service.sh" --monitor 8<&- </dev/null >/dev/null 2>&1
 }
+# Pin start ticks, the actual flock holder and both file identities across probes.
+# A deleted worker legitimately reports alive=0 to the new executable.
+owner_identity() {
+  local pid=$1 lock="$DATA/socfreqd.lock" proc="/proc/$1" birth fd disk exe key held=0 inode
+  [ -f "$lock" ] && [ ! -L "$lock" ] && [ -f "$BIN" ] && [ ! -L "$BIN" ] || return 1
+  disk=$(stat -Lc '%d:%i' "$BIN") && exe=$(stat -Lc '%d:%i' "$proc/exe") &&
+    key=$(stat -Lc '%d:%i:%h' "$lock") || return 1
+  [ -n "$disk" ] && [ -n "$exe" ] && [ "${key##*:}" = 1 ] || return 1
+  inode=${key#*:}; inode=${inode%:*}
+  [ "$(stat -Lc %s "$lock")" = "$((${#pid}+1))" ] &&
+    [ "$(cat "$lock")" = "$pid" ] && [ "$(cat "$proc/comm")" = socfreqd ] || return 1
+  birth=$(awk -v p="$pid" 'NR==1 && $1==p && $2=="(socfreqd)" && $3 !~ /^[ZX]$/ && $22 ~ /^[1-9][0-9]*$/ {print $22}' "$proc/stat") || return 1
+  [ -n "$birth" ] || return 1
+  if [ "$exe" != "$disk" ]; then
+    [ "$(readlink "$proc/exe")" = "$BIN (deleted)" ] || return 1
+  fi
+  for fd in "$proc"/fd/*; do
+    [ "$fd" -ef "$lock" ] || continue
+    awk -v p="$pid" -v ino="$inode" '
+      $1=="lock:" && $3=="FLOCK" && $4=="ADVISORY" && $5=="WRITE" && $6==p && $8=="0" && $9=="EOF" {
+        if (split($7,a,":")==3 && ("i" a[3])==("i" ino)) ok++
+      }
+      END{exit ok!=1}' \
+      "$proc/fdinfo/${fd##*/}" || return 1
+    [ "$fd" -ef "$lock" ] || return 1
+    held=1; break
+  done
+  [ "$held" = 1 ] && [ "$(pidof socfreqd)" = "$pid" ] || return 1
+  if pidof powerd >/dev/null 2>&1; then return 1; else [ "$?" -eq 1 ] || return 1; fi
+  [ "$(stat -Lc '%d:%i:%h' "$lock")" = "$key" ] && [ "$(cat "$lock")" = "$pid" ] || return 1
+  printf '%s %s %s %s\n' "$disk" "$exe" "$key" "$birth"
+}
+
+# Read PID and version from one atomic frame, never two independent greps.
+owner_frame() {
+  local frame=/dev/soc_freqcap/status now=0 size
+  [ -f "$frame" ] && [ ! -L "$frame" ] || return 1
+  size=$(stat -Lc %s "$frame") && [ "$size" -gt 0 ] && [ "$size" -le 8191 ] || return 1
+  if [ "$2" = fresh ]; then
+    now=$("$BIN" monotonic) || return 1
+    case "$now" in ''|0*|*[!0-9]*) return 1 ;; esac
+  fi
+  LC_ALL=C awk -v pid="$1" -v now="$now" -v size="$size" '
+    { bytes+=length($0)+1; if (bytes>8191) exit 1 }
+    /^[[:space:]]*(pid|ver|snapshot_ms|snapshot_seq)[[:space:]]*=/ && !/^(pid|ver|snapshot_ms|snapshot_seq)=/ { bad=1 }
+    /^pid=/ { np++; match_pid=($0=="pid=" pid) }
+    /^ver=/ { nv++; version=substr($0,5) }
+    /^snapshot_seq=/ { ns++; seq=substr($0,14) }
+    /^snapshot_ms=/ { nt++; ms=substr($0,13) }
+    END {
+      if (bad || bytes!=size || np!=1 || !match_pid || nv!=1 || ns!=1 || nt!=1 || seq !~ /^[1-9][0-9]*$/ || ms !~ /^[1-9][0-9]*$/) exit 1
+      # monotonic returns whole seconds, snapshot_ms uses the same clock.
+      if (now && (ms+0 >= (now+1)*1000 || now*1000-ms>30000)) exit 1
+      print version
+    }' "$frame"
+}
+
+owner_ready() {
+  local marker
+  require_startable
+  [ ! -e "$PAUSE" ] && [ ! -L "$PAUSE" ] || die PAUSED 8
+  for marker in "$ROOT/disable" "$ROOT/remove" "$SAFEMODE" "$SCENE_TX"; do
+    [ ! -e "$marker" ] && [ ! -L "$marker" ] || die OWNER_CHANGED 8
+  done
+  [ "$_API_LOCK_HELD" = 1 ] && [ ! -L "$WRITE_LOCK" ] && [ ! -L "$WRITE_LOCK/pid" ] &&
+    [ "$(cat "$WRITE_LOCK/pid")" = "$$" ] && [ ! -L "$ROOT" ] && [ ! -L "$BIN" ] &&
+    [ ! -L "$DATA" ] && [ -f "$CONF" ] && [ ! -L "$CONF" ] || die OWNER_CHANGED 8
+}
+
 cmd_recover_stalled() {
-  local old=$1 beat now
+  local old=$1 beat now ident version
   case "$old" in ''|0*|1|*[!0-9]*) die BAD_ARGS ;; esac
   [ "$_API_LOCK_HELD" = 1 ] && [ "$DATA" = /data/adb/soc_freqcap ] &&
     [ "$ROOT" = /data/adb/modules/soc_freqcap ] && [ -z "$AI_ROOT" ] &&
     [ ! -e "$PAUSE" ] && [ ! -L "$PAUSE" ] || die PAUSED 8
-  require_startable
-  [ "$(cat "$DATA/socfreqd.lock")" = "$old" ] && [ "$(pidof socfreqd)" = "$old" ] &&
-    [ "$(cat /proc/"$old"/comm)" = socfreqd ] && [ "$BIN" -ef "/proc/$old/exe" ] &&
-    grep -Fxq "pid=$old" /dev/soc_freqcap/status && daemon_is 1 || die OWNER_CHANGED 8
+  owner_ready
+  ident=$(owner_identity "$old") && [ "$BIN" -ef "/proc/$old/exe" ] &&
+    version=$(owner_frame "$old" stalled) && owner_version "$version" &&
+    [ "$("$BIN" version)" = "socfreqd $version" ] && owner_alive 1 || die OWNER_CHANGED 8
   if [ -f "$RUN/heartbeat" ]; then
     beat=$(cat "$RUN/heartbeat"); now=$("$BIN" monotonic) || die OWNER_CHANGED 8
     case "$now:$beat" in :*|*:|*[!0-9:]*) die OWNER_CHANGED 8 ;; esac
     [ $((now-beat)) -gt 90 ] || return 0
   fi
-  [ "$(cat "$DATA/socfreqd.lock")" = "$old" ] || die OWNER_CHANGED 8
-  require_startable
-  [ ! -e "$PAUSE" ] && start_daemon || die START 7
+  [ "$(owner_frame "$old" stalled)" = "$version" ] && [ "$(owner_identity "$old")" = "$ident" ] || die OWNER_CHANGED 8
+  # A beat published during the identity probes cancels the stale recovery.
+  if [ -f "$RUN/heartbeat" ]; then
+    [ -n "${beat:-}" ] && [ "$(cat "$RUN/heartbeat")" = "$beat" ] || return 0
+  elif [ -n "${beat:-}" ]; then die OWNER_CHANGED 8; fi
+  owner_ready
+  start_daemon || die START 7
 }
 start_daemon() {
   if [ "$ROOT" = /data/adb/ap/modules/soc_freqcap ] && [ ! -x /data/adb/modules/soc_freqcap/socfreqd ]; then
@@ -2059,43 +1988,43 @@ cmd_restart() { cmd_start; }
 # leave the old process alive with a fresh heartbeat and an unlinked ELF.
 # Never signal by name, clear someone else's pause, or replace a busy lock.
 cmd_reconcile_owner() {
-  local old disk proc prev current after stamp
+  local old disk current after stamp ident version expected freshness lock
   [ "$#" -eq 1 ] && [ "$_API_LOCK_HELD" = 1 ] || die BAD_ARGS
   old=$1
   case "$old" in ''|0*|1|*[!0-9]*) die BAD_ARGS ;; esac
   [ "$ROOT" = /data/adb/modules/soc_freqcap ] && [ "$DATA" = /data/adb/soc_freqcap ] &&
     [ -z "$AI_ROOT" ] && [ -f "$CONF" ] && [ ! -L "$DATA" ] && [ ! -L "$BIN" ] || die MODDIR 8
-  require_startable
-  [ ! -e "$PAUSE" ] && [ ! -L "$PAUSE" ] || die PAUSED 8
-  proc=/proc/$old/exe
-  [ "$(cat "$DATA/socfreqd.lock" 2>/dev/null)" = "$old" ] &&
-    [ "$(cat "/proc/$old/comm" 2>/dev/null)" = socfreqd ] || die OWNER_CHANGED 8
-  disk=$(stat -Lc '%d:%i' "$BIN") || die NO_BIN 3
-  prev=$(stat -Lc '%d:%i' "$proc") || die OWNER_CHANGED 8
-  [ -n "$prev" ] && [ -n "$disk" ] || die OWNER_CHANGED 8
-  if [ "$prev" = "$disk" ]; then printf 'OK current\n'; return 0; fi
-  [ "$(readlink "$proc")" = "$BIN (deleted)" ] &&
-    [ "$(pidof socfreqd)" = "$old" ] && ! pidof powerd >/dev/null 2>&1 &&
-    grep -Fxq "pid=$old" /dev/soc_freqcap/status &&
-    grep -q '^ver=2[.]6 R4 ' /dev/soc_freqcap/status && daemon_is 0 || die OWNER_CHANGED 8
+  owner_ready
+  ident=$(owner_identity "$old") || die OWNER_CHANGED 8
+  # Only numeric identities from owner_identity; no status text is evaluated.
+  set -- $ident
+  disk=$1; lock=$3; expected=0; freshness=fresh
+  if [ "$disk" = "$2" ]; then expected=1; freshness=current; fi
   stamp=$("$BIN" version) || die NO_BIN 3
-  case "$stamp" in 'socfreqd 2.6 R4 '*) ;; *) die NO_BIN 3 ;; esac
-  [ "$(stat -Lc '%d:%i' "$BIN")" = "$disk" ] &&
-    [ "$(stat -Lc '%d:%i' "$proc")" = "$prev" ] &&
-    [ "$(cat "$DATA/socfreqd.lock")" = "$old" ] || die OWNER_CHANGED 8
-  require_startable
-  [ ! -e "$PAUSE" ] && [ ! -L "$PAUSE" ] || die PAUSED 8
+  [ "${stamp#socfreqd }" != "$stamp" ] && owner_version "${stamp#socfreqd }" || die NO_BIN 3
+  version=$(owner_frame "$old" "$freshness") && owner_version "$version" &&
+    owner_alive "$expected" && [ "$(owner_frame "$old" "$freshness")" = "$version" ] &&
+    [ "$(owner_identity "$old")" = "$ident" ] || die OWNER_CHANGED 8
+  owner_ready
+  if [ "$expected" = 1 ]; then
+    [ "socfreqd $version" = "$stamp" ] || die OWNER_CHANGED 8
+    printf 'OK current\n'; return 0
+  fi
+  # Preserve verified R4 upgrades, but never infer downgrade consent from a PID.
+  case "$version:$stamp" in
+    'R1 Next Preview1:socfreqd 2.6 R4 '*|'2.6 R4 Preview 4:socfreqd 2.6 R4 Preview 3') die OWNER_CHANGED 8 ;;
+  esac
   # restart uses the cooperative pause + flock path for another inode.
   # A failed handoff stays paused for inspection; never force a second writer.
   start_daemon || die START 7
   current=$(cat "$DATA/socfreqd.lock") || die OWNER_CHANGED 8
   case "$current" in ''|0*|1|*[!0-9]*) die OWNER_CHANGED 8 ;; esac
-  after=$(stat -Lc '%d:%i' "/proc/$current/exe") || die OWNER_CHANGED 8
-  [ "$old" != "$current" ] && [ "$after" = "$disk" ] &&
-    [ "$(stat -Lc '%d:%i' "$BIN")" = "$disk" ] &&
-    [ "$(pidof socfreqd)" = "$current" ] && [ ! -e "$PAUSE" ] &&
-    grep -Fxq "pid=$current" /dev/soc_freqcap/status &&
-    grep -Fxq "ver=${stamp#socfreqd }" /dev/soc_freqcap/status && daemon_is 1 || die OWNER_CHANGED 8
+  [ "$old" != "$current" ] && after=$(owner_identity "$current") || die OWNER_CHANGED 8
+  set -- $after
+  [ "$1" = "$disk" ] && [ "$2" = "$disk" ] && [ "$3" = "$lock" ] &&
+    owner_alive 1 && [ "$(owner_frame "$current" fresh)" = "${stamp#socfreqd }" ] &&
+    [ "$(owner_identity "$current")" = "$after" ] || die OWNER_CHANGED 8
+  owner_ready
   printf 'OK owner %s -> %s\n' "$old" "$current"
 }
 cmd_pause() { cmd_stop; }
@@ -2742,9 +2671,10 @@ cmd_ai_cap_apply() {
 }
 
 # 线程规则独立保存，不随普通配置导入或自动启用。解析、核号检查和分区共用守护实现。
-thread_rules() {
-  local dest="$DATA/thread_rules.conf" src=/dev/null hash tmp item
+thread_rules() (
+  local dest="$DATA/thread_rules.conf" src=/dev/null hash tmp item expected
   [ -d "$DATA" ] && [ ! -L "$DATA" ] && [ ! -L "$dest" ] && [ -x "$BIN" ] || die RULES 4
+  if [ "$1" = thread_rules_set ]; then expected=$(txn_stamp "$dest") || exit $?; fi
   if [ -e "$dest" ]; then
     [ -f "$dest" ] && [ "$(stat -c %h "$dest")" = 1 ] && [ "$(stat -c %s "$dest")" -le 98304 ] || die RULES 4
     src=$dest
@@ -2766,21 +2696,22 @@ thread_rules() {
   done
   umask 077
   tmp=$(mktemp "$DATA/.thread_rules.XXXXXX") || die WRITE 5
-  if { for item in "$@"; do printf '%s\n' "$item" || break; done; } >"$tmp" &&
-     [ "$(wc -l <"$tmp")" = "$#" ] && chmod 0600 "$tmp" &&
-     "$BIN" thread-rules-check <"$tmp" >/dev/null &&
-     [ ! -L "$dest" ] && mv -fT -- "$tmp" "$dest"; then
-    printf 'OK %s\n' "$#"
-  else
-    rm -f "$tmp"; die RULES 5
-  fi
-}
+  trap 'rm -f -- "$tmp"' EXIT
+  trap 'exit 1' HUP INT TERM
+  for item in "$@"; do printf '%s\n' "$item" || die RULES 5; done >"$tmp" || die RULES 5
+  [ "$(wc -l <"$tmp")" = "$#" ] && chmod 0600 "$tmp" &&
+    "$BIN" thread-rules-check <"$tmp" >/dev/null || die RULES 5
+  txn_commit rules "$expected" <"$tmp" || exit $?
+  printf 'OK %s\n' "$#"
+)
 
 # 内置线程方案配置文件：独立于自定义应用规则，按真实簇分区保存并热加载。
-thread_profile() {
+thread_profile() (
   local dest="$DATA/thread_profile.conf" default="$ROOT/scripts/thread_profile.conf"
-  local src hash tmp data builtin
+  local src hash tmp data builtin expected encoded=''
   [ -d "$DATA" ] && [ ! -L "$DATA" ] && [ ! -L "$dest" ] && [ -x "$BIN" ] || die PROFILE 4
+  # App 的 stamp 针对当前可见方案；事务只比较用户覆盖文件，不能删内置方案。
+  if [ "$1" != thread_profile_get ]; then expected=$(txn_stamp "$dest") || exit $?; fi
   builtin=1
   if [ -e "$dest" ]; then
     [ -f "$dest" ] && [ "$(stat -c %h "$dest")" = 1 ] && [ "$(stat -c %s "$dest")" -le 32768 ] || die PROFILE 4
@@ -2802,7 +2733,7 @@ thread_profile() {
   fi
   if [ "$1" = thread_profile_reset ]; then
     [ "$#" = 2 ] && [ "$2" = "$hash" ] || die STALE 8
-    [ ! -e "$dest" ] || rm -f "$dest" || die WRITE 5
+    txn_remove profile "$expected" || exit $?
     printf 'OK\n'
     return
   fi
@@ -2813,15 +2744,15 @@ thread_profile() {
   done
   umask 077
   tmp=$(mktemp "$DATA/.thread_profile.XXXXXX") || die WRITE 5
-  if { for data in "$@"; do printf '%s' "$data" || break; done; } | base64 -d >"$tmp" &&
-     [ -f "$tmp" ] && [ "$(stat -c %s "$tmp")" -le 32768 ] && chmod 0600 "$tmp" &&
-     "$BIN" thread-profile-check <"$tmp" >/dev/null &&
-     [ ! -L "$dest" ] && mv -fT -- "$tmp" "$dest"; then
-    printf 'OK\n'
-  else
-    rm -f "$tmp"; die PROFILE 5
-  fi
-}
+  trap 'rm -f -- "$tmp"; [ -z "$encoded" ] || rm -f -- "$encoded"' EXIT
+  trap 'exit 1' HUP INT TERM
+  encoded=$(mktemp "$DATA/.thread_b64.XXXXXX") || die WRITE 5
+  printf '%s' "$@" >"$encoded" && base64 -d <"$encoded" >"$tmp" &&
+    [ -f "$tmp" ] && [ "$(stat -c %s "$tmp")" -le 32768 ] && chmod 0600 "$tmp" &&
+    "$BIN" thread-profile-check <"$tmp" >/dev/null || die PROFILE 5
+  txn_commit profile "$expected" <"$tmp" || exit $?
+  printf 'OK\n'
+)
 
 # Kin and all AI mutations share the same authorization and lock checks.
 case "${1:-}" in
@@ -2845,16 +2776,17 @@ esac
 # 所有会改配置/名单/系统状态的入口共用一把锁，覆盖整个读改写过程。
 case "${1:-}" in
   thread_profile_get|thread_profile_set|thread_profile_reset|thread_rules_get|thread_rules_set|conf_sync|conf_set|conf_set_many|conf_import_many|ai_apply|ai_app_apply|ai_cap_apply|ai_domain_apply|kin_apply|preset_apply|games_add|games_del|fas_game|\
-  modes_set|modes_del|cat_set|cat_set_many|cat_move|app_scene_set|reset_all|pkg|ovr_clear|ds_set|\
+  about|kin_context|kin_prepare|cat_get|modes_set|modes_del|cat_set|cat_set_many|cat_move|app_scene_set|reset_all|pkg|ovr_clear|ds_set|\
   ds_white_add|ds_white_del|ds_seed_builtin|start|stop|restart|pause|resume|safemode_off|reconcile_owner|recover_stalled|scene_recover)
     api_write_lock ;;
+  ai_context) [ "$#" -ne 2 ] || api_write_lock ;;
 esac
 
 if [ -e "$SCENE_TX" ] || [ -L "$SCENE_TX" ]; then
   case "${1:-}" in
     stop|pause) ;;
     *) [ "$_API_LOCK_HELD" = 1 ] || api_write_lock
-       if [ -e "$SCENE_TX" ]; then scene_restore || die RECOVERY 5; fi ;;
+       if [ -e "$SCENE_TX" ] || [ -L "$SCENE_TX" ]; then scene_restore || die RECOVERY 5; fi ;;
   esac
 fi
 case "${1:-}" in
