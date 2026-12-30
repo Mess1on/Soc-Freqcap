@@ -1,4 +1,4 @@
-# FAS 帧感调频（R1 Next Preview1）
+# FAS 帧感调频（R1 Next）
 
 [文档目录](../README.md) · [配置字段](configuration.md)
 

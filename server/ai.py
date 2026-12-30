@@ -600,7 +600,7 @@ def contextual_prompt(payload, allowed):
 
 def domain_prompt(payload, allowed, current):
     domain = payload["domain"]
-    config = {key: current[key] for key in allowed}
+    config = {key: [current[key], *allowed[key]] for key in allowed}
     wire = {
         "domain": domain, "preference": payload["preference"],
         "telemetry": payload["telemetry"], "config": config,
@@ -630,9 +630,9 @@ def domain_prompt(payload, allowed, current):
         instructions += (
             'app=应用策略(应用分类): category cpu_little/cpu_big/gpu ceilings 0-100 (0=no extra cap). '
         )
-    limits = {key: list(value) for key, value in allowed.items()}
-    return (instructions + ' Keys [current,min,max]: ' + compact(limits)
-            + ' Output {"summary":"简短中文理由。","changes":{...}}.'), wire
+    # Pack each key once. All model output still passes the independent scalar whitelist.
+    return (instructions + ' config maps each key to [current,min,max]. Return 1-3 changed scalar integers, '
+            'never lists or additional fields. Example shape: {"summary":"简短中文理由。","changes":{"KEY":42}}.'), wire
 
 def validate_base(base, loopback_http=False):
     if (type(base) is not str or len(base) > 1024 or not base.isascii()
@@ -701,8 +701,8 @@ class Provider:
         body = compact(request).encode("utf-8")
         # One token per wire byte plus chat-template headroom. First reduce repeated
         # OPP points when the edited goal and a many-policy device fill the bound.
-        if 'context' in wire and len(body) + PROMPT_OVERHEAD > PROMPT_TOKEN_BOUND:
-            device = wire['context']['device']
+        if ('context' in wire or domain is not None) and len(body) + PROMPT_OVERHEAD > PROMPT_TOKEN_BOUND:
+            device = wire['device'] if domain is not None else wire['context']['device']
             gpu = device.get('gpu', {})
             for keep in (5, 3, 2, 0):
                 for row in device.get('cpu', []):

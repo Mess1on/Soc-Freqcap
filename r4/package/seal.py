@@ -31,7 +31,7 @@ def build(items, apk, expected):
 def seal(payload,flash,apk,sdk,dest):
     import zipfile
     assert __debug__ and not dest.exists() and 'Preview' in dest.name
-    verify(apk,sdk,'26017','R1 Next Preview1')
+    verify(apk,sdk,'26018','R1 Next')
     with zipfile.ZipFile(apk) as z:
         assert not z.testzip()
         native={k for k in z.namelist() if k.endswith('.so')}

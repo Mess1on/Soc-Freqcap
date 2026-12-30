@@ -56,7 +56,7 @@ pub(super) fn allowed(key: &str) -> bool {
         | "handoff_released" | "handoff_stale_boot" | "handoff_submitted" | "handoff_unresolved"
         | "health_age_s" | "health_pid" | "health_state" | "history_dropped" | "hr" | "hrh"
         | "hrs" | "hrv" | "kin_fresh" | "kin_loaded" | "kin_overlay" | "kin_profile" | "kin_protocol"
-        | "kin_tune_axes" | "kt_active" | "kt_cpuset_active" | "kt_cpuset_state" | "kt_writes"
+        | "kin_tune_axes" | "kt_active" | "kt_cpuset_presets" | "kt_cpuset_active" | "kt_cpuset_state" | "kt_writes"
         | "learn_gen" | "learn_note" | "learn_observations" | "learn_origin" | "learn_progress"
         | "learn_rate" | "learn_sessions" | "learning_weight" | "lim" | "liml0" | "liml1"
         | "liml2" | "limt0" | "limt1" | "limt2" | "lmsrc" | "lmwant" | "lmwhy" | "lrn" | "min_control"

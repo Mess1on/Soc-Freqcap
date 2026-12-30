@@ -38,7 +38,7 @@ mod overrides;
 #[cfg(test)]
 mod integration;
 #[cfg(feature = "preview")]
-pub const VERSION: &str = "R1 Next Preview1";
+pub const VERSION: &str = "R1 Next";
 #[cfg(not(feature = "preview"))]
 pub const VERSION: &str = "2.6 R3 Down Only";
 

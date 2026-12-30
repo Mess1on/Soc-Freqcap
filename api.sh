@@ -1577,7 +1577,7 @@ require_startable() {
 # Exact CLI identities, not module.prop strings or a version prefix.
 owner_version() {
   case "$1" in
-    '2.6 R4 Preview 3'|'2.6 R4 Preview 4'|'R1 Next Preview1') return 0 ;;
+    '2.6 R4 Preview 3'|'2.6 R4 Preview 4'|'R1 Next Preview1'|'R1 Next') return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -1760,6 +1760,7 @@ cmd_reconcile_owner() {
   fi
   # Preserve verified R4 upgrades, but never infer downgrade consent from a PID.
   case "$version:$stamp" in
+    'R1 Next:socfreqd R1 Next Preview1'|'R1 Next:socfreqd 2.6 R4 '*|\
     'R1 Next Preview1:socfreqd 2.6 R4 '*|'2.6 R4 Preview 4:socfreqd 2.6 R4 Preview 3') die OWNER_CHANGED 8 ;;
   esac
   # restart uses the cooperative pause + flock path for another inode.

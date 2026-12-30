@@ -1490,3 +1490,16 @@ fn game_feedback_uses_real_steps_and_releases_on_debt_or_external_cap() -> io::R
     }
     Ok(())
 }
+
+#[test]
+fn gpu_live_limit_is_independent_of_goal_and_daemon_ownership() -> io::Result<()> {
+    let m=Mirror::new()?;
+    let report=||crate::api_status::report_at(&m.0,&m.0.module,||100000);
+    m.put(G,"300000000")?;
+    contains_all(&report()?,&["gpu_max=900000000","gpu_limit_hz=300000000","gpu_ok=1"]);
+    m.put(G,"600000000")?;
+    contains_all(&report()?,&["gpu_limit_hz=600000000"]);
+    m.put(G,"invalid")?;
+    contains_all(&report()?,&["gpu_limit_hz=0"]);
+    Ok(())
+}

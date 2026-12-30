@@ -59,14 +59,14 @@ case "$(getprop ro.build.version.sdk 2>/dev/null)" in
   *) [ "$(getprop ro.build.version.sdk)" -ge 29 ] || abort '需要 Android 10 或更新系统' ;;
 esac
 set_perm "$MODPATH/socfreqd" 0 0 0755
-[ "$("$MODPATH/socfreqd" version 2>/dev/null)" = 'socfreqd R1 Next Preview1' ] || abort 'ARM64 守护无法启动；原有配置未变更'
+[ "$("$MODPATH/socfreqd" version 2>/dev/null)" = 'socfreqd R1 Next' ] || abort 'ARM64 守护无法启动；原有配置未变更'
 for _root in /data/adb/modules /data/adb/ap/modules /data/adb/ksu/modules /data/adb/modules_update /data/adb/ap/modules_update; do
   _ktu=$_root/powerd_freqcap
   if [ -d "$_ktu" ] && [ ! -f "$_ktu/disable" ] && [ ! -f "$_ktu/remove" ]; then
     abort '请先在管理器停用 KTU 动态智能限频，再安装本模块，避免两套守护同时写频率'
   fi
 done
-ui_print '  配套 App R1 Next Preview1 · CPU/GPU 超限下压 · 受控热更新可用，管理器刷入按提示重启'
+ui_print '  配套 App R1 Next · CPU/GPU 超限下压 · 受控热更新可用，管理器刷入按提示重启'
 # 提示
 MODEL="$(getprop ro.product.model 2>/dev/null)"
 . "$MODPATH/scripts/soc_preset.sh"
@@ -393,35 +393,14 @@ if [ -f "$DATA/socfreq.conf" ] && [ -f "$MODPATH/socfreq.conf" ]; then
     grep -q "^[[:space:]]*${_k}=" "$DATA/socfreq.conf" 2>/dev/null && continue
     printf '%s\n' "$_line" >> "$DATA/socfreq.conf" 2>/dev/null && _added=$((_added + 1))
   done < "$MODPATH/socfreq.conf"
-  # 熄屏轻巡检改为常开：存量用户不管原来选的是交还系统还是 keep，覆盖
-  ensure_final_newline "$DATA/socfreq.conf"
-  _CAP_MARK="$DATA/.screen_cap_default"
-  if [ ! -f "$_CAP_MARK" ]; then
-    if grep -qE '^[[:space:]]*SCREEN_POLICY[[:space:]]*=' "$DATA/socfreq.conf" 2>/dev/null; then
-      sed -i 's/^[[:space:]]*SCREEN_POLICY[[:space:]]*=.*/SCREEN_POLICY=cap/' \
-        "$DATA/socfreq.conf" 2>/dev/null
-    else
-      printf 'SCREEN_POLICY=cap\n' >> "$DATA/socfreq.conf" 2>/dev/null
-    fi
-    # 旧键同步成 0，避免以后看配置时误以为还在熄屏交还。
-    if grep -qE '^[[:space:]]*SCREEN_UNCAP[[:space:]]*=' "$DATA/socfreq.conf" 2>/dev/null; then
-      sed -i 's/^[[:space:]]*SCREEN_UNCAP[[:space:]]*=.*/SCREEN_UNCAP=0/' \
-        "$DATA/socfreq.conf" 2>/dev/null
-    fi
-    : > "$_CAP_MARK" 2>/dev/null
+  # Preserve the chosen screen policy, including legacy keep/uncap and warm-up settings.
+  if ! grep -qE '^[[:space:]]*SCREEN_POLICY[[:space:]]*=' "$DATA/socfreq.conf"; then
+    _screen=cap
+    if grep -qE '^[[:space:]]*SCREEN_UNCAP[[:space:]]*=[[:space:]]*1([[:space:]]|#|$)' "$DATA/socfreq.conf"; then _screen=uncap; fi
+    printf 'SCREEN_POLICY=%s\n' "$_screen" >> "$DATA/socfreq.conf" || abort '无法补齐熄屏策略'
     _added=$((_added + 1))
-    ui_print "  熄屏轻巡检已设为常开（SCREEN_POLICY=cap）"
   fi
   [ "$_added" -gt 0 ] && ui_print "  配置补齐新增项：$_added 条"
-  # 旧安装的切前台预热设置一次性迁到默认关闭。
-  _TIER_MARK="$DATA/.app_switch_tier_default0"
-  if [ ! -f "$_TIER_MARK" ]; then
-    if grep -qE '^[[:space:]]*APP_SWITCH_TIER[[:space:]]*=[[:space:]]*2[[:space:]]*$' "$DATA/socfreq.conf" 2>/dev/null; then
-      sed -i 's/^[[:space:]]*APP_SWITCH_TIER[[:space:]]*=.*/APP_SWITCH_TIER=0/' "$DATA/socfreq.conf" 2>/dev/null
-      ui_print "  APP_SWITCH_TIER: 2 -> 0（切前台预热已默认关闭）"
-    fi
-    : > "$_TIER_MARK" 2>/dev/null
-  fi
   # 删掉模块目录内原件：并存两份配置时改模块目录那份不会有任何效果
   rm -f "$MODPATH/socfreq.conf" 2>/dev/null
 fi

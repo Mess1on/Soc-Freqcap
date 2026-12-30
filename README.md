@@ -17,18 +17,24 @@
 Soc-Freqcap 可分别限制各 CPU 簇和 GPU 的最高频率。当名单内的游戏或标记为「满血」的应用进入前台时，模块撤回自己设置的上限，将调度交还系统。
 
 > [!IMPORTANT]
-> 本页介绍 **R1 Next Preview1**。设置方法见 [FAS 帧感调频](docs/reference/fas.md)和[深度睡眠与频率上限](docs/guide/deep-sleep.md)。
+> 本页介绍 **R1 Next**。设置方法见 [FAS 帧感调频](docs/reference/fas.md)和[深度睡眠与频率上限](docs/guide/deep-sleep.md)。
+
+**R1 Next 下载**：[夸克网盘](https://pan.quark.cn/s/6ac60896e81f) · [GitHub 发布页](https://github.com/Mess1on/Soc-Freqcap/releases/tag/r1-next)。完整 ZIP 已包含配套 App。
 
 ## 主要功能
 
 | 功能 | 使用方式 |
 | --- | --- |
 | 分簇限频 | 按百分比设置各 CPU 簇的上限，模块根据硬件最高频率和可用频点选档。GPU 上限可单独设置。 |
-| 调度模式 | 在「功能 → 调度模式」选择固定限频或智能调度。 |
-| 应用策略 | 在「应用」中为应用指定场景，在「功能 → 分类上限」设置各类应用的上限。 |
+| 调度模式 | 在「调控 → 调度模式」选择固定限频或智能调度。 |
+| 应用策略 | 在「应用」中为应用指定场景，在「调控 → 分类上限」设置各类应用的上限。 |
 | 游戏帧感调频 | 固定限频模式下打开 FAS 即可自动识别帧档。按呈现帧和线程负载逐档试降 CPU 上限，优先于该游戏的线程分配。 |
 | 状态监测 | 查看频率、负载、温度和能耗，区分采样、已确认调频和等待恢复。 |
 | 深度睡眠 | 在「应用 → 休眠」统一管理 Doze 和深睡频率，不冻结应用。各 CPU 簇与 GPU 可分别调节，0% 自动选择比本机省电档低一档的可用频点。 |
+
+### AI 调节与界面
+
+控制端支持液态玻璃和 COUI 两种风格。内置 AI 调节免登录，按安装标识每天免费提供 3 次有效建议，北京时间零点重置。发送前可核对数据，建议需预览并确认后才会写入。也可使用自己的 HTTPS 兼容服务，费用按服务商规则计算。
 
 ## 安装与升级
 
@@ -37,7 +43,7 @@ Soc-Freqcap 可分别限制各 CPU 簇和 GPU 的最高频率。当名单内的�
 1. **准备设备**：备份配置和名单。如果启用了 KTU 动态智能限频（`powerd_freqcap`）等同类模块，请先停用并重启，确保旧守护进程已停止。
 2. **安装模块**：在 KernelSU、Magisk 或 APatch 管理器中选择完整的模块 ZIP。不要解压，也不要刷入 GitHub 自动生成的 `Source code` 压缩包。
 3. **重启设备**：完整包内含配套 APK，安装脚本会尝试自动安装。仅安装 APK 不会安装或更新模块。
-4. **连接控制端**：打开「Soc智能限频」，按提示授权 Root 并连接本机模块。在「功能 → 上限明细」核对目标与实际读数。
+4. **连接控制端**：打开「Soc智能限频」，按提示授权 Root 并连接本机模块。在「调控 → 上限明细」核对目标与实际读数。
 
 升级时保留 `/data/adb/soc_freqcap/` 下的配置和名单。卸载模块时，请在管理器中移除模块并重启；独立 App、配置和名单会保留。仅卸载 App 不会停用模块。
 
@@ -91,9 +97,9 @@ sh gradlew --no-daemon \
 
 </details>
 
-## R1 Next Preview1 构建与验收
+## R1 Next 构建与验收
 
-[模块描述](module.prop)和[预览打包配置](rust/ci/bundle.py)对应 **R1 Next Preview1**。安装后用 `socfreqd version` 核对实际版本。预览构建使用 JDK 21、Android SDK 37、Gradle 9.6.1、AGP 9.3.1、Kotlin 2.4.10 和 Compose Multiplatform 1.11.1；控制端保留 COUI 17 与液态玻璃两种渲染器，共用同一套配置和 Kin 授权逻辑。
+[模块描述](module.prop)和[预览打包配置](rust/ci/bundle.py)对应 **R1 Next**。安装后用 `socfreqd version` 核对实际版本。预览构建使用 JDK 21、Android SDK 37、Gradle 9.6.1、AGP 9.3.1、Kotlin 2.4.10 和 Compose Multiplatform 1.11.1；控制端保留 COUI 17 与液态玻璃两种渲染器，共用同一套配置和 Kin 授权逻辑。
 
 - R4 守护从白名单 Rust 源码直接构建，不链接项目自有 C。冻结的 C 对照实现和迁移台架保存在 [`legacy/c-reference`](https://github.com/Mess1on/Soc-Freqcap/tree/legacy/c-reference)，用于历史复核，不属于 main 生产构建。
 - FAS 由同一个 Rust 守护采样和执行，不引入独立帧探针。高级选项只有目标帧率微调（‰）、实时修正、余量偏移（MHz）。

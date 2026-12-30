@@ -630,10 +630,17 @@ impl Controls {
         }
         Some(wanted)
     }
+    fn cpuset_requested(c: &Config) -> bool {
+        // Do not awaken a previously inert switch left in a legacy preset.
+        c.opted("KERNEL_TUNE") && c.enabled("KT_CPUSET") && match c.fields.get("KERNEL_TUNE") {
+            Some("3") => true,
+            Some("1" | "2") => c.opted("KT_PRESETS"),
+            _ => false,
+        }
+    }
     pub(crate) fn cpuset_change(&self, p: &Paths, c: &Config, topo: &[Policy]) -> bool {
-        let requested = c.opted("KERNEL_TUNE")
-            && c.fields.get("KERNEL_TUNE") == Some("3")
-            && c.enabled("KT_CPUSET")
+        let requested = Self::cpuset_requested(c)
+            && !self.scene_only && self.scene_core == 0
             && !c.enabled("BIG_OFFLINE")
             && self.offline() == 0;
         let plan = requested.then(|| self.cpuset_wanted(p, topo)).flatten();
@@ -716,10 +723,8 @@ impl Controls {
                 }
             }
         }
-        // cpuset is deliberately narrower than the other optional controls:
-        // only an explicitly opted-in mode-3 transaction may touch it, and it
-        // never runs alongside the offline layer.
-        let cpuset_requested = mode == 3 && c.enabled("KT_CPUSET");
+        // Use the same decision as the pre-affinity handback check above.
+        let cpuset_requested = mode != 0 && Self::cpuset_requested(c);
         // The cpuset layer is mutually exclusive with the offline request;
         // pause it rather than compose two CPU-placement transactions.
         let cpuset_allowed = cpuset_requested && self.scene_core == 0 && !self.scene_only && !c.enabled("BIG_OFFLINE") && self.offline() == 0;
@@ -845,7 +850,7 @@ impl Controls {
             .owned
             .keys()
             .any(|k| matches!(k, Key::Kernel(..) | Key::Cpuset(_)));
-        let _=writeln!(out,"r4_boost={}\nr4_boost_scene={}\nr4_offline={}\nr4_min={}\nr4_kernel={}\nr4_cpuset={}\nr4_limiter=1\nr4_threads=1\nr4_fas=1",
+        let _=writeln!(out,"r4_boost={}\nr4_boost_scene={}\nr4_offline={}\nr4_min={}\nr4_kernel={}\nr4_cpuset={}\nkt_cpuset_presets=1\nr4_limiter=1\nr4_threads=1\nr4_fas=1",
             u8::from(!self.boost.is_empty()),u8::from(!self.boost.is_empty()),u8::from(self.online),u8::from(self.min),u8::from(!self.kernel.is_empty()),u8::from(self.cpuset_supported));
         let _=writeln!(out,"gbo={}\nr4_offline_state={}\nr4_min_state={min_state}\nkt_active={}\nkt_writes={}\nkt_cpuset_active={}\nkt_cpuset_state={}",
             if self.gpu_state.is_empty(){"off"}else{self.gpu_state},if self.offline_state.is_empty(){"off"}else{self.offline_state},u8::from(kt),self.writes,u8::from(self.cpuset_active),if self.cpuset_state.is_empty(){"off"}else{self.cpuset_state});
@@ -985,7 +990,7 @@ mod tests {
     }
 
     #[test]
-    fn cpuset_step_requires_mode_three_and_updates_only_whitelisted_groups() -> io::Result<()> {
+    fn legacy_cpuset_requires_mode_three_and_updates_only_whitelisted_groups() -> io::Result<()> {
         let (p, root) = fixture()?;
         let topo = [
             policy(0, 0b0000_1111, 0, 400),
@@ -1040,6 +1045,32 @@ mod tests {
         );
         fs::remove_dir_all(root)?;
         Ok(())
+    }
+
+    #[test]
+    fn authorized_cpuset_does_not_override_kernel_preset_or_top_app() -> io::Result<()> {
+        let (p, root) = fixture()?;
+        let topo = [policy(0,15,0,400),policy(4,240,3,100)];
+        let dir=p.cpus().join("cpufreq/policy4");
+        fs::create_dir_all(dir.join("walt"))?;
+        fs::write(dir.join("scaling_governor"),"walt")?;
+        let up=dir.join("walt/up_rate_limit_us");
+        fs::write(&up,"200")?;
+        let mut k=Controls {cpuset:(0..CPUSET_GROUPS.len()).map(Key::Cpuset).collect(),
+            cpuset_supported:true,kernel:vec![Key::Kernel(4,0,0)],..Default::default()};
+        let cfg=|mode,grant|Config::parse(crate::config::Fields::parse(&format!(
+            "STRATEGY=cap\nKERNEL_TUNE={mode}\nR4_OPT_KERNEL_TUNE=1\nKT_UP1=635\nKT_CPUSET=1\nR4_OPT_KT_CPUSET=1\nR4_OPT_KT_PRESETS={grant}\n")));
+        for (mode,grant,group,rate) in [(1,0,false,"500"),(1,1,true,"500"),(2,1,true,"750"),
+            (3,1,true,"635"),(2,0,false,"750"),(0,1,false,"200")] {
+            let c=cfg(mode,grant);
+            assert_eq!(k.cpuset_change(&p,&c,&topo),group!=k.cpuset_active);
+            k.step(&p,&c,&topo,||true)?;
+            assert_eq!(k.cpuset_active,group);
+            assert_eq!(fs::read_to_string(&up)?.trim(),rate);
+            assert_eq!(fs::read_to_string(root.join("dev/cpuset/top-app/cpus"))?.trim(),"0-7");
+        }
+        k.release(&p)?;
+        fs::remove_dir_all(root)
     }
 
     #[test]

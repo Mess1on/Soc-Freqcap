@@ -55,6 +55,11 @@ pub(super) fn render(text: &str, export: bool) -> String {
     else if !export { values.entry(EVIDENCE).or_insert("0"); }
     if !export { values.entry("CHG_UNCAP").or_insert("1"); }
 
+    // A dormant legacy switch is not enabled in a preset without a local grant.
+    if !export && matches!(values.get("KERNEL_TUNE"), Some(&"1" | &"2"))
+        && crate::config::Fields::parse(text).get("R4_OPT_KT_PRESETS") != Some("1") {
+        values.insert("KT_CPUSET", "0");
+    }
     let mut output = String::new();
     for key in &keys {
         let k = key.as_str();

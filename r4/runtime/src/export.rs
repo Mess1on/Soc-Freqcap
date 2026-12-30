@@ -150,7 +150,13 @@ pub(crate) fn render(p:&Paths,cfg:&Config,e:&Engine,topo:&[Policy],status:&[u8],
     cpu_rows(&mut b,p,cfg,e,topo,probe);
     if probe {b.push_str("=== cap backend ===\n");backend(&mut b);b.push_str("=== GPU ===\n");}
     // GPU 探测失败不应吞掉 CPU/进程状态；以不可用行降级，写入端仍会拒绝。
-    gpu_rows(&mut b,status,cfg,e.gpu().ok().flatten(),probe);
+    let gpu=e.gpu().ok().flatten();
+    if app && !probe {
+        // A current node sample, independent of the last daemon request/receipt.
+        let live=gpu.as_ref().and_then(|g|g.max_hz.filter(|hz| (1..=g.hw_max).contains(hz)));
+        let _=writeln!(b,"gpu_limit_hz={}",live.unwrap_or(0));
+    }
+    gpu_rows(&mut b,status,cfg,gpu,probe);
     b
 }
 

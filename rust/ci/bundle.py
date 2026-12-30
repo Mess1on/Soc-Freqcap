@@ -4,10 +4,10 @@ from pathlib import Path
 import hashlib, io, stat, struct
 
 TOP='''module.prop service.sh post-fs-data.sh action.sh api.sh uninstall.sh customize.sh socfreq.conf app_modes.conf app_categories.conf games.txt vendors.txt LICENSE NOTICE.md META-INF/com/google/android/update-binary META-INF/com/google/android/updater-script tools/collect_crash.sh tools/safemode.sh tools/fix_metamodule.sh'''.split()
-NAME='R1 Next Preview1'
-CODE='2601225'
+NAME='R1 Next'
+CODE='2601230'
 VERSION='socfreqd '+NAME
-PROP_SHA256='c5dd26971cfa0788606b90369f656fa3404661e03a9b2700d0439bc0da5041db'
+PROP_SHA256='e766ae809e831a8b8fe8549331fe190993ff38514861b19675433054effe7b4f'
 VERSION_GUARD=f'''[ "$("$MODPATH/socfreqd" version 2>/dev/null)" = '{VERSION}' ] || abort '''
 APP='soc_freqcap.apk'
 BIN=['socfreqd']

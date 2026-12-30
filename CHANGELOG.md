@@ -1,5 +1,17 @@
 # 更新日志
 
+## R1 Next ｜ 模块 2601230 · App 26018
+
+**下载：[夸克网盘](https://pan.quark.cn/s/6ac60896e81f) · [GitHub 发布页](https://github.com/Mess1on/Soc-Freqcap/releases/tag/r1-next)**
+
+- 用 Rust 重构核心守护、调频交权、深睡、名单和配置事务。日常按真实 CPU/GPU 频点限制上限，遇到更低的系统限制不抬高。游戏默认交还系统，FAS 可按需单独开启。
+- 独立 App 提供液态玻璃和 COUI 两种风格，统一分段标签。概览改为显示 GPU 实测上限，减少切换时的空白和误报。
+- 内置 AI 调节免登录，按安装标识每天免费提供 3 次有效建议，北京时间零点重置。发送前可核对数据，建议需预览并确认后才会写入。也可使用自己的 HTTPS 兼容服务，费用按服务商规则计算。
+- 自适配 cpuset 独立于均衡、省电、自定义预设。自定义页根据设备实际核心展示内核读数。
+- 保留已有熄屏策略、应用预热选择和旧版深睡授权边界，补充新旧守护交接与降级保护。管理器可通过云端清单检查更新。
+
+**安装**：Android 10+、ARM64、Root。请备份后在 Magisk、KernelSU 或 APatch 中选择完整 ZIP，按管理器提示重启。ZIP 内置配套 App，不要刷入 Source code。请勿与其他控制同一频率节点的调度工具同时使用。不同机型的可用选项取决于内核和驱动。
+
 ## V2.6 Beta4 ｜ versionCode 26004
 
 **下载：[夸克网盘](https://pan.quark.cn/s/d5b3b91c03e2) · [模块 ZIP](https://github.com/Mess1on/Soc-Freqcap/releases/download/v2.6-beta4/Soc._V2.6_Beta4.zip) · [独立 App](https://github.com/Mess1on/Soc-Freqcap/releases/download/v2.6-beta4/Soc._V2.6_Beta4.apk)**

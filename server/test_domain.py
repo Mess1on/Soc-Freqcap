@@ -49,6 +49,31 @@ class DomainTuningTest(unittest.TestCase):
                                            {"role": "user", "content": A.compact(wire)}]})
             self.assertLessEqual(len(body.encode()) + A.PROMPT_OVERHEAD, A.PROMPT_TOKEN_BOUND)
 
+    def test_complete_smart_prompt_keeps_all_keys_and_real_opp_endpoints(self):
+        data = copy.deepcopy(request('smart', SMART, goal='稳' * 160))
+        dev = data['context']['device']
+        for row in dev['cpu']:
+            row['oppsKHz'] = [row['minKHz'] + 100000 * i for i in range(12)]
+        dev['gpu']['oppsMHz'] = list(range(100, 700, 50))
+        original = copy.deepcopy(data)
+        payload = A.tune_input(data)[1]
+        provider = A.Provider('https://opencode.ai/inference/go/openai/v1', A.GO_MODEL, 'fixture')
+        def mock(body):
+            self.assertLessEqual(len(body) + A.PROMPT_OVERHEAD, A.PROMPT_TOKEN_BOUND)
+            wire = json.loads(json.loads(body)['messages'][1]['content'])
+            self.assertEqual(wire['goal'], data['goal'])
+            self.assertEqual(wire['config'], {k: [v, *A.DOMAIN_SMART[k]] for k, v in SMART.items()})
+            for raw, packed in zip(dev['cpu'], wire['device']['cpu']):
+                if packed[4]:
+                    self.assertEqual(packed[4][::len(packed[4])-1], raw['oppsKHz'][::11])
+                    self.assertTrue(set(packed[4]) <= set(raw['oppsKHz']))
+            return A.compact({'usage': {'total_tokens': 100}, 'opencode': {'billing_source': 'go'},
+                              'model': A.GO_MODEL, 'choices': [{'finish_reason': 'stop', 'message': {
+                                  'content': A.compact({'summary': '小幅调整。', 'changes': {'FSM_LEARN_RATE': 90}})}}]}).encode()
+        provider.call = mock
+        self.assertEqual(provider.suggest(payload)[0]['changes'], {'FSM_LEARN_RATE': 90})
+        self.assertEqual(data, original)
+
     def test_domain_recommendation_allows_multiple_valid_changes(self):
         changed = dict(LIMIT)
         changed["CPU_PCT_BIG"] = 60

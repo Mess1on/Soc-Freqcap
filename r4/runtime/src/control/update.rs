@@ -109,13 +109,22 @@ pub(super) fn plan(text: &str, cmd: &str, args: &[&str]) -> Result<(usize, Strin
         order.push("PERF_STRENGTH");
     }
 
+    // This private grant is not importable. A local preset change may retain
+    // an already authorized custom cpuset, but must not enable a dormant one.
+    let old = crate::config::Fields::parse(text);
+    let cpuset_edit = edits.get("KT_CPUSET").copied();
+    let retain = !import && cpuset_edit.is_none() && edits.contains_key("KERNEL_TUNE")
+        && old.get("KERNEL_TUNE")==Some("3") && old.get("R4_OPT_KERNEL_TUNE")==Some("1")
+        && old.get("KT_CPUSET")==Some("1") && old.get("R4_OPT_KT_CPUSET")==Some("1")
+        && old.get("STRATEGY")==Some("cap");
+    let renew = cpuset_edit.is_some() || retain;
     // Remove every older spelling of a touched field, including indented
     // duplicates. Leave unrelated directives, comments and blank lines intact.
     let mut body = String::with_capacity(text.len());
     for line in text.split_terminator('\n') {
         if let Some((raw, _)) = line.split_once('=') {
             let key = raw.trim_ascii();
-            if edits.contains_key(key)
+            if (renew && key=="R4_OPT_KT_PRESETS") || edits.contains_key(key)
                 || key.strip_prefix("R4_OPT_").is_some_and(|k| schema::opt_in(k) && edits.contains_key(k))
                 || key.strip_prefix("AI_CAP_").is_some_and(|k| schema::cap(k) && edits.contains_key(k)) {
                 continue;
@@ -128,6 +137,7 @@ pub(super) fn plan(text: &str, cmd: &str, args: &[&str]) -> Result<(usize, Strin
         let _ = writeln!(body, "{key}={}", edits[key]);
         if schema::opt_in(key) { let _ = writeln!(body, "R4_OPT_{key}={}", u8::from(!import)); }
     }
+    if retain || (!import && cpuset_edit==Some("1")) { body.push_str("R4_OPT_KT_PRESETS=1\n"); }
     let fields = crate::config::Fields::parse(&body);
     if ["BIG_MIN", "BIG_OFFLINE"].iter().all(|k| fields.get(k)==Some("1") && fields.get(&format!("R4_OPT_{k}"))==Some("1")) {
         return Err(error("BAD_KV"));

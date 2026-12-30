@@ -142,3 +142,19 @@ fn frequency_headroom_is_not_a_frame_rate() {
         assert!(execute(&["conf_set_many",&item,&item],old.as_bytes()).is_err());
     }
 }
+
+#[test]
+fn independent_cpuset_is_local_and_preserves_the_selected_preset() {
+    let old="STRATEGY=cap\nKERNEL_TUNE=2\nR4_OPT_KERNEL_TUNE=1\nKT_CPUSET=1\nR4_OPT_KT_CPUSET=1\n";
+    assert!(call(&["conf_get"],old).contains("KT_CPUSET=0\n"));
+    let saved=call(&["conf_set_many","KT_CPUSET=1"],old);
+    let next=saved.strip_prefix("OK 1\n").unwrap();
+    assert!(next.contains("KERNEL_TUNE=2\n") && next.contains("R4_OPT_KT_PRESETS=1\n"));
+    assert!(call(&["conf_get"],next).contains("KT_CPUSET=1\n"));
+    assert!(!call(&["conf_export"],next).contains("R4_OPT_"));
+    assert!(!call(&["conf_import_many","KT_CPUSET=1"],next).contains("R4_OPT_KT_PRESETS="));
+    let custom=old.replace("TUNE=2","TUNE=3");
+    let switched=call(&["conf_set_many","KERNEL_TUNE=1"],&custom);
+    assert!(switched.contains("R4_OPT_KT_PRESETS=1\n"));
+    assert!(execute(&["conf_set_many","R4_OPT_KT_PRESETS=1"],old.as_bytes()).is_err());
+}
