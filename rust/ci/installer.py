@@ -77,3 +77,11 @@ with tempfile.TemporaryDirectory() as tmp:
     run(1,'app','Failure [INSTALL_FAILED_VERSION_DOWNGRADE]',1);assert not (mod/'.apk_pending').exists()
     run(1,'app','Failure [transient]',1);assert (mod/'.apk_pending').exists()
     print('PASS installer: tamper refusal, KTU conflict, disabled KTU, cold boot defer, retry, upgrade retention, PM signature and downgrade refusal, transient pending; simulated PM, QEMU ELF')
+    # A legacy kernel-only journal is not proof of a failed handback.
+    # Preserve it and the user's pause until a verified subsequent boot.
+    old = data/'run/nodes.saved'
+    old.write_text('fixture-only\n'); (data/'pause').touch()
+    prepare(); run(1)
+    assert old.read_text()=='fixture-only\n' and (data/'pause').exists()
+    assert (mod/'.sfc-upgrade-boot').read_text().strip()==Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+    print('PASS legacy upgrade staged; journal and pause retained')

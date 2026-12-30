@@ -508,6 +508,7 @@ pub(crate) fn command(p: &Paths, cmd: &[u8]) -> i32 {
         }
         b"sleep-recover" => run(p, true),
         b"sleep-stop" => stop(p),
+        b"sleep-worker" if lifecycle::upgrade_pending(p) => return 1,
         b"sleep-worker" => {
             // pidof on Android may match argv[0] as well as comm. Never make
             // this auxiliary mode look like a second frequency writer.

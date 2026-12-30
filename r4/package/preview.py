@@ -23,11 +23,7 @@ def preview_installer(b):
 ui_print '  {NAME} / {CODE} · Rust 守护测试版，仅供测试。'
 ui_print '  管理器刷入按提示重启；同系列受控热更新须先备份、停止旧守护并确认交权。'
 (cd "$MODPATH" && printf '%s  module.prop\\n' '{PROP_SHA256}' | sha256sum -c - >/dev/null 2>&1) || abort '预览版模块标识不匹配'
-for _legacy in gpu_mtk.saved threads.saved ktune.saved gpu_boost.saved msm.owned.saved soc-walt.saved msm.last uclamp.saved cpuset.saved bigoffline.saved govs.saved nodes.saved; do
-  for _old_dir in /data/adb/soc_freqcap/run /dev/soc_freqcap; do
-    [ ! -s "$_old_dir/$_legacy" ] || abort '发现旧版待恢复记录，请先用原版完成交权后再安装'
-  done
-done''')
+''')
     s=update(s,'  请核对其他调度模块是否也在控制 GPU 上限，避免冲突','  请核对其他调度模块是否也在控制 CPU/GPU 上限，避免冲突')
     s=update(s,'  日志：/data/adb/soc_freqcap/socfreqd.log','  启动日志：/data/adb/soc_freqcap/service.log')
     return s.encode()

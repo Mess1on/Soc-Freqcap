@@ -70,6 +70,29 @@ ui_print '  配套 App R1 Next · CPU/GPU 超限下压 · 受控热更新可用�
 # 提示
 MODEL="$(getprop ro.product.model 2>/dev/null)"
 . "$MODPATH/scripts/soc_preset.sh"
+# Old live owners retain their journals. Require a different kernel boot
+# before the new service may take ownership, including a paused upgrade.
+_sf_defer=0
+for _dir in /data/adb/soc_freqcap /data/adb/soc_freqcap/run /dev/soc_freqcap; do
+  [ ! -L "$_dir" ] || abort '运行目录为异常链接，未变更原有配置'
+done
+for _dir in /data/adb/soc_freqcap/run /dev/soc_freqcap; do
+  for _name in $sfc_legacy_names; do
+    _item="$_dir/$_name"
+    if [ -e "$_item" ] || [ -L "$_item" ]; then
+      [ -f "$_item" ] && [ ! -L "$_item" ] || abort '旧版记录类型异常，未变更原有配置'
+      _sf_defer=1
+    fi
+  done
+done
+if [ "$_sf_defer" = 1 ]; then
+  _bid=$(sfc_boot_uuid) || abort '无法识别本次系统启动，未变更原有配置'
+  _ticket=$(mktemp "$MODPATH/.upgrade.XXXXXX") || abort '不能暂存升级标记'
+  [ ! -L "$MODPATH/.sfc-upgrade-boot" ] && [ ! -d "$MODPATH/.sfc-upgrade-boot" ] &&
+    printf '%s\n' "$_bid" >"$_ticket" && mv -f "$_ticket" "$MODPATH/.sfc-upgrade-boot" || abort '无法保存升级标记'
+  unset MODULE_HOT_INSTALL_REQUEST MODULE_HOT_RUN_SCRIPT
+  ui_print '  检测到旧版运行记录，允许覆盖。刷完请正常重启手机，新版将在重启后接管。'
+fi
 SOC="$(soc_detect)"
 SOC="${SOC:-$(getprop ro.board.platform 2>/dev/null)}"
 
@@ -601,4 +624,8 @@ ui_print "  $install_msg"
 
 # A disable marker does not stop a legacy KTU process until reboot.
 unset MODULE_HOT_INSTALL_REQUEST MODULE_HOT_RUN_SCRIPT
-ui_print "  安装完成：同系列受控热更新可不重启；首次安装/管理器要求待生效目录请按提示重启。"
+if [ "$_sf_defer" = 1 ]; then
+  ui_print '  覆盖安装完成，请重启手机一次。无需卸载、清数据或手动删除记录。'
+else
+  ui_print '  安装完成：请按管理器提示重启。'
+fi

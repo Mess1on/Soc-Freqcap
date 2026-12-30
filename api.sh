@@ -38,6 +38,11 @@ BOOT_GUARD="$DATA/boot_guard"
 STATUS="$RUN/status"
 BIN="$ROOT/socfreqd"          # 二进制仍然在模块目录里（那是解包出来的，不是用户数据）
 
+# Never let app actions restart or mutate the old worker during installation.
+if [ -e "$ROOT/.sfc-upgrade-boot" ] || [ -L "$ROOT/.sfc-upgrade-boot" ]; then
+  echo 'E/REBOOT_REQUIRED' >&2; exit 8
+fi
+
 # Diagnostic: bypass first-run data migration and call the read-only native path.
 if [ "${1:-}" = ktune_info ]; then
   [ -x "$BIN" ] || { echo 'E/NO_BIN' >&2; exit 3; }

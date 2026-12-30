@@ -153,7 +153,7 @@ fn off_period(c:&Config,cycles:i32,hour:Option<i32>)->i32 {
 
 pub(crate) fn run(p:&Paths)->io::Result<()> {
     if lifecycle::paused(p) {println!("paused");return Ok(());}
-    if lifecycle::blocked(p){return Err(io::ErrorKind::PermissionDenied.into());}
+    if lifecycle::upgrade_pending(p) || lifecycle::blocked(p){return Err(io::ErrorKind::PermissionDenied.into());}
     let mut daemon=Daemon::claim(p)?;
     let mut sampler=Sampler::default();
     let result=(||->io::Result<()> {

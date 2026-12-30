@@ -36,6 +36,13 @@ allowed() {
 DS_PID="$DATA/run/dsleep.pid"
 DS_SH="$MODDIR/scripts/deep_sleep.sh"
 
+# This gate runs before APK retry, legacy sleep handling and the watchdog.
+if [ -e "$MODDIR/.sfc-upgrade-boot" ] || [ -L "$MODDIR/.sfc-upgrade-boot" ]; then
+  [ "${1:-}" != --monitor ] || exit 1
+  . "$MODDIR/scripts/soc_preset.sh" || exit 1
+  sfc_finish_upgrade || { echo 'Soc智能限频：等待完整重启或旧运行记录核验，未启动新版守护。' >&2; exit 1; }
+fi
+
 # A paused daemon still needs its companion APK after a recovery install.
 if [ -f "$PAUSE" ] && [ -f "$MODDIR/.apk_pending" ] && [ ! -f "$DATA/safemode" ]; then
   (

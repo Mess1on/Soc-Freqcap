@@ -59,6 +59,71 @@ EOF
   printf '%s' "$fallback"
 }
 
+# The installer leaves all current-boot ownership evidence intact. Only the
+# new module's boot entry can retire obsolete, boot-local hardware records.
+# Never interpret paths/values from these files or write to sysfs here.
+sfc_legacy_names='gpu_mtk.saved threads.saved ktune.saved gpu_boost.saved msm.owned.saved soc-walt.saved msm.last uclamp.saved cpuset.saved bigoffline.saved govs.saved nodes.saved'
+sfc_boot_uuid() {
+  local id
+  id=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null) || return 1
+  [ "${#id}" -eq 36 ] && [ "$id" != 00000000-0000-0000-0000-000000000000 ] &&
+    printf '%s\n' "$id" | grep -Eq '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' || return 1
+  printf '%s\n' "$id"
+}
+sfc_finish_upgrade() (
+  umask 077
+  ticket="$MODDIR/.sfc-upgrade-boot"
+  [ -f "$ticket" ] && [ ! -L "$ticket" ] && [ "$(stat -c %s "$ticket")" = 37 ] || exit 1
+  old=$(cat "$ticket") || exit 1
+  printf '%s\n' "$old" | grep -Eq '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' || exit 1
+  [ "$old" != 00000000-0000-0000-0000-000000000000 ] || exit 1
+  current=$(sfc_boot_uuid) && [ "$current" != "$old" ] || exit 1
+  for d in "$DATA" "$DATA/run"; do
+    [ -d "$d" ] && [ ! -L "$d" ] && [ "$(stat -c %u "$d")" = "$(id -u)" ] || exit 1
+  done
+  exec 8<"$DATA" || exit 1
+  flock -n 8 8>&8 || exit 1
+  exec 9<"$DATA/run" || exit 1
+  flock -n 9 9>&9 || exit 1
+  if [ -e "$LOCK" ] || [ -L "$LOCK" ]; then
+    [ -f "$LOCK" ] && [ ! -L "$LOCK" ] || exit 1
+    exec 7<"$LOCK" || exit 1
+    flock -n 7 7>&7 || exit 1
+  fi
+  if "$PIDOF" socfreqd >/dev/null 2>&1; then exit 1; else [ "$?" = 1 ] || exit 1; fi
+  for f in "$DATA/.scene.pending" "$DATA/.reset.pending"; do
+    [ ! -e "$f" ] && [ ! -L "$f" ] || exit 1
+  done
+  # /dev belongs to this boot. A file there is never a previous-boot leftover.
+  for k in $sfc_legacy_names; do
+    f="/dev/soc_freqcap/$k"
+    [ ! -e "$f" ] && [ ! -L "$f" ] || exit 1
+    f="$DATA/run/$k"
+    if [ -e "$f" ] || [ -L "$f" ]; then
+      [ -f "$f" ] && [ ! -L "$f" ] && [ "$(stat -c %h "$f")" = 1 ] &&
+        [ "$(stat -c %u "$f")" = "$(id -u)" ] || exit 1
+    fi
+  done
+  dest=
+  for k in $sfc_legacy_names; do
+    f="$DATA/run/$k"
+    [ -e "$f" ] || continue
+    if [ -z "$dest" ]; then
+      dest=$(mktemp -d "$DATA/.legacy-archive.XXXXXX") || exit 1
+      chmod 0700 "$dest" || exit 1
+    fi
+    [ ! -L "$f" ] && [ -f "$f" ] && [ "$(stat -c %h "$f")" = 1 ] || exit 1
+    mv "$f" "$dest/$k" || exit 1
+  done
+  for k in $sfc_legacy_names; do
+    for f in "$DATA/run/$k" "/dev/soc_freqcap/$k";do
+      [ ! -e "$f" ] && [ ! -L "$f" ] || exit 1
+    done
+  done
+  [ "$(cat "$ticket")" = "$old" ] && rm "$ticket" || exit 1
+  printf 'Previous boot: legacy hardware records archived; user settings retained.\n' >>"$DATA/service.log" 2>/dev/null || :
+)
+
 # Prints the most specific match. The rules are ANDed; keep first on a tie.
 soc_preset_file() {
   local dir="$1" soc="$2" cores="$3" brand model f score best= best_score=0

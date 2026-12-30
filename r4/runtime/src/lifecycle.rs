@@ -58,6 +58,10 @@ fn compat_link(target:&Path,link:&Path)->io::Result<()> {
         _=>Err(fail("unexpected status/heartbeat link")),
     }
 }
+pub(crate) fn upgrade_pending(p:&Paths)->bool {
+    !matches!(p.module.join(".sfc-upgrade-boot").symlink_metadata(),
+        Err(e) if e.kind()==io::ErrorKind::NotFound)
+}
 pub fn blocked(paths:&Paths)->bool {
     [paths.data.join("safemode"),paths.module.join("disable"),paths.module.join("remove")].iter().any(|p|p.try_exists().unwrap_or(true))
 }
@@ -222,7 +226,7 @@ fn quiesce(paths:&Paths,uninstall:bool,restart:bool)->io::Result<()> {
 pub fn restart(p:&Paths)->io::Result<()> {
     use std::process::{Command,Stdio};
     use std::os::unix::process::CommandExt;
-    if p.root!=Path::new("/") || blocked(p) {return Err(fail("restart unavailable"));}
+    if p.root!=Path::new("/") || upgrade_pending(p) || blocked(p) {return Err(fail("restart unavailable"));}
     let exe=std::env::current_exe()?;
     let st=exe.symlink_metadata()?;
     if !st.is_file() || st.mode()&0o022!=0 || !super::same_object(&st,&fs::metadata("/proc/self/exe")?) {
@@ -257,6 +261,20 @@ mod tests {
         let p=Paths::at(&std::env::temp_dir().join(format!("sf-life-{test}-{}",std::process::id())));
         fs::create_dir(&p.root).unwrap();fs::create_dir_all(p.data.parent().unwrap()).unwrap();
         fs::create_dir_all(p.runtime.parent().unwrap()).unwrap();p
+    }
+    #[test]
+    fn upgrade_ticket_cannot_start_a_second_owner() {
+        let p=fixture("legacy-ticket");
+        fs::create_dir_all(&p.module).unwrap();
+        let ticket=p.module.join(".sfc-upgrade-boot");
+        assert!(!upgrade_pending(&p));
+        fs::write(&ticket,"boot").unwrap();
+        assert!(upgrade_pending(&p));
+        assert!(crate::service::run(&p).is_err() && !p.lock().exists());
+        fs::remove_file(&ticket).unwrap();
+        std::os::unix::fs::symlink("missing",&ticket).unwrap();
+        assert!(upgrade_pending(&p));
+        fs::remove_dir_all(&p.root).unwrap();
     }
     #[test]
     fn pidfd_error_policy(){
