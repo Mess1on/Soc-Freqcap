@@ -27,7 +27,7 @@ fn main(){
      extern "C" { fn setrlimit(resource:i32, limit:*const u64)->i32; fn signal(sig:i32,handler:usize)->usize; }
      unsafe {signal(25,1);assert_eq!(setrlimit(1,[24u64,24].as_ptr()),0);}
  }
- assert!(matches!(args.first().and_then(|s|s.to_str()),Some("control"|"file-tx"|"thread-rules-check"|"thread-profile-check")));
+ assert!(matches!(args.first().and_then(|s|s.to_str()),Some("ai-probe"|"control"|"file-tx"|"thread-rules-check"|"thread-profile-check")));
  std::process::exit(dispatch(&p,&args).unwrap());
 }
 '''
@@ -96,6 +96,25 @@ def main():
             assert r.returncode==rc,(words,r.returncode,r.stdout,r.stderr)
             assert not (d/'.api-write.lock').exists() and not list(d.glob('.soc-tx.*'))
             return r.stdout,r.stderr
+        # Paused, no live owner. The hardware-only domain preview may read
+        # the mirror, but neither legacy AI context nor domain writes may pass.
+        (root/'scripts').mkdir()
+        (root/'scripts/ai_domain.sh').write_bytes(Path('scripts/ai_domain.sh').read_bytes())
+        pol=cpu/'cpufreq/policy7';pol.mkdir(parents=True)
+        for key,value in [('cpuinfo_min_freq',500000),('cpuinfo_max_freq',4210000),('scaling_max_freq',2600000),('related_cpus',7)]:
+            (pol/key).write_text(str(value))
+        for label,fmt in [('source',str),('compact',compact_api)]:
+            script.write_text(fmt(Path('api.sh').read_text()))
+            original=b'STRATEGY=cap\nGPU_PCT=27\nCPU_PCT_BIG=50\n'
+            cfg.write_bytes(original)
+            raw=call('ai_domain_context')[0]
+            assert b'context_version=2\n' in raw and b'cpu_7=1,500000,4210000,2600000,' in raw,raw
+            assert all(k not in raw for k in [b'token=',b'strategy=',b'active_',b'app_package='])
+            assert call('ai_context',rc=8)[1]==b'E/AI_INACTIVE\n'
+            assert b'current_GPU_PCT=27\n' in call('ai_domain_get','limit')[0]
+            assert call('ai_domain_apply','limit',hashlib.sha256(original).hexdigest(),'CPU_PCT_BIG=50:45',rc=8)[1]==b'E/AI_INACTIVE\n'
+            assert cfg.read_bytes()==original and (d/'pause').exists()
+            print(label,'AI domain facts independent of live owner; paused apply refused: PASS')
         init=b'# retained\nSTRATEGY=cap\nGPU_PCT=41\n GPU_PCT=42\nTH_LOW=60\nTH_HIGH=80\n'
         for label,fmt in [('source',str),('compact',compact_api)]:
             new=fmt(Path('api.sh').read_text());script.write_text(new);cfg.write_bytes(init)

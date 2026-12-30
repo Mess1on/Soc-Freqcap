@@ -186,6 +186,8 @@ cmd_ai_domain_apply() {
   _domain=$1; _token=$2; shift 2
   ai_domain_valid "$_domain" || die BAD_ARGS
   ai_token_valid "$_token" || die BAD_ARGS
+  # A hardware-only preview does not grant permission to commit.
+  ai_live_strategy >/dev/null || return $?
   [ "$(ai_domain_stamp "$_domain")" = "$_token" ] || die AI_STALE 8
   case "$_domain" in
     limit|smart) ai_domain_apply_conf "$_domain" "$@" ;;

@@ -13,6 +13,10 @@
 //!    state only, pass each fresh policy ceiling to `apply_cpu(id, khz)` or
 //!    `apply_gpu(hz)`. One write at most; never pass a Cur sample as a cap.
 //!    Re-evaluate Pending on the next patrol (>=210 ms for baseline checks).
+//!    The second member returned by `gpu_display()` is the read-only answer for a UI frame: the
+//!    ceiling backed by the limit node (or gpufreqv2's combined ceiling), or
+//!    `None` when the frame holds no such evidence. It never authorizes a
+//!    write and is never a goal, hardware peak or instantaneous clock.
 //! 3. On pause, game, full, stop or error stop submitting, then `handoff()`.
 //!    Drop does NOT restore. `defer_cpu(Duration::from_secs(3))` on game exit
 //!    or reload recovery. `set_screen_off` controls non-boost attribution;

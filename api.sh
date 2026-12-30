@@ -62,7 +62,7 @@ esac
 
 # AI operations only work on a configured installation, never trigger migration.
 case "${1:-}" in
-  ai_snapshot|ai_apply|ai_context|ai_mode|ai_app_apply|ai_cap_apply|ai_domain_get|ai_domain_apply)
+  ai_domain_context|ai_snapshot|ai_apply|ai_context|ai_mode|ai_app_apply|ai_cap_apply|ai_domain_get|ai_domain_apply)
     [ -f "$CONF" ] || { echo 'E/NO_CONF' >&2; exit 4; } ;;
 esac
 
@@ -168,7 +168,7 @@ fi
 fi
 # run/ 由守护写（journal、status），list_installed 也要在此放临时文件，
 case "${1:-}" in
-  ai_snapshot|ai_apply|ai_context|ai_mode|ai_app_apply|ai_cap_apply|ai_domain_get|ai_domain_apply|fas_*|kin_*) ;;
+  ai_domain_context|ai_snapshot|ai_apply|ai_context|ai_mode|ai_app_apply|ai_cap_apply|ai_domain_get|ai_domain_apply|fas_*|kin_*) ;;
   *)
     mkdir -p "$RUN" 2>/dev/null
     chmod 0700 "$RUN" 2>/dev/null ;;
@@ -2116,6 +2116,16 @@ cmd_ai_context() (
       printf 'active_%s=%s\n' "$ai_k" "${ai_v#*:}"
     done
   fi
+  ai_device_facts || exit $?
+  if [ "$#" -eq 1 ]; then
+    printf 'app_package=%s\napp_category=%s\napp_mode=%s\napp_caps=%s\n' "$ai_pkg" "$ai_category" "$ai_mode" "$ai_caps"
+    [ -z "$ai_token" ] || printf 'app_state_token=%s\n' "$ai_token"
+  fi
+)
+
+# v4 previews only need hardware facts; no owner claim, app data, write token or strategy.
+ai_device_facts() (
+  LC_ALL=C; export LC_ALL
   ai_model=$(getprop ro.product.model 2>/dev/null | ai_label)
   ai_soc=$(getprop ro.soc.model 2>/dev/null | ai_label)
   [ -n "$ai_soc" ] || ai_soc=$(getprop ro.board.platform 2>/dev/null | ai_label)
@@ -2127,10 +2137,6 @@ cmd_ai_context() (
   [ -z "$ai_sdk" ] || printf 'android_sdk=%s\n' "$ai_sdk"
   [ -z "$ai_ram" ] || printf 'ram_mib=%s\n' "$ai_ram"
   "$BIN" ai-probe context || exit $?
-  if [ "$#" -eq 1 ]; then
-    printf 'app_package=%s\napp_category=%s\napp_mode=%s\napp_caps=%s\n' "$ai_pkg" "$ai_category" "$ai_mode" "$ai_caps"
-    [ -z "$ai_token" ] || printf 'app_state_token=%s\n' "$ai_token"
-  fi
 )
 
 # Rust binds the preview to the locked inode and loader identity. Shell still
@@ -2332,6 +2338,11 @@ case "${1:-}" in
   kin_context) shift; cmd_kin_context "$@" ;;
   kin_prepare) shift; cmd_kin_prepare "$@" ;;
   kin_apply) shift; cmd_kin_apply "$@" ;;
+  ai_domain_context)
+    [ "$#" -eq 1 ] || die BAD_ARGS
+    [ -z "$AI_ROOT" ] || ai_fixture_ok || die AI_INACTIVE 8
+    printf 'context_version=2\n'
+    ai_device_facts || exit $? ;;
   ai_snapshot) shift; cmd_ai_snapshot "$@" ;;
   ai_apply) shift; cmd_ai_apply "$@" ;;
   ai_context) shift; cmd_ai_context "$@" ;;

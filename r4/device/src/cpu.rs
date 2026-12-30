@@ -186,6 +186,21 @@ impl Engine {
             })
     }
 
+    /// Display only. On some drivers cpuinfo_cur_freq sticks at the hardware
+    /// peak. Check another real sample against this policy's max, never clamp.
+    pub fn cpu_display(&self, id: u32) -> io::Result<CpuSnapshot> {
+        if id >= 16 { return Err(invalid()); }
+        let reader = self.root.reader(&dir(id)).ok();
+        let mut sample = snapshot(reader.as_ref(), id);
+        if let Some(max) = sample.max_khz {
+            if sample.cur_khz.is_some_and(|v| v > max) {
+                sample.cur_khz = reader.and_then(|d| d.number("scaling_cur_freq").ok())
+                    .filter(|v| (1..=max).contains(v));
+            }
+        }
+        Ok(sample)
+    }
+
     pub fn cpu(&self, id: u32) -> io::Result<CpuSnapshot> {
         if id >= 16 {
             return Err(invalid());

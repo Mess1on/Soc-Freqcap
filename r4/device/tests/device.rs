@@ -566,6 +566,127 @@ fn replaced_node_is_released_without_touching_the_new_node() -> io::Result<()> {
 }
 
 #[test]
+fn mtk_v2_display_cap_reads_the_combined_ceiling_when_the_layer_is_unset() -> io::Result<()> {
+    // MT6993 shape: the request layer we own carries no ceiling at all, while
+    // the driver's combined ceiling is in force. The peak is still reported by
+    // the probe; only the display value needs the second statement.
+    let f = Fixture::new()?;
+    let limit = "proc/gpufreqv2/limit_table";
+    let table = "proc/gpufreqv2/stack_working_opp_table";
+    f.put(table, "[00] freq: 1716000, volt: 9\n[01] freq: 1380000, volt: 8\n[02] freq: 754000, volt: 7\n")?;
+    let rows = "0 SYSTEM 10 -1 -1 0 0\n1 DEBUG 20 -1 -1 0 0\n";
+    let text = format!("{rows}current_ceiling: 1\n");
+    f.put(limit, &text)?;
+    let mut e = f.engine()?;
+    let g = e.gpu()?.unwrap();
+    assert_eq!((g.path, g.axis, g.hw_max), ("/proc/gpufreqv2/limit_table", GpuAxis::MtkV2, 1_716_000_000));
+    assert_eq!(g.max_hz, None);
+    assert_eq!(e.gpu_display()?.unwrap().1, Some(1_380_000_000));
+    // Display only: probing, the read-only backend and the node text stay put.
+    assert_eq!(e.apply_gpu(800_000_000)?.status, Status::Unsupported);
+    assert_eq!(f.read(limit)?, text);
+    Ok(())
+}
+
+#[test]
+fn mtk_v2_display_cap_is_none_without_usable_ceiling_evidence() -> io::Result<()> {
+    let f = Fixture::new()?;
+    let limit = "proc/gpufreqv2/limit_table";
+    // Sparse working OPP indices: the index printed by the driver is the OPP
+    // id, so an id that is absent from the table is not a frequency.
+    f.put("proc/gpufreqv2/stack_working_opp_table",
+        "[00] freq: 1716000, volt: 9\n[02] freq: 754000, volt: 7\n")?;
+    let e = f.engine()?;
+    f.put(limit, "current_ceiling: 2\n")?;
+    assert_eq!(e.gpu_display()?.unwrap().1, Some(754_000_000));
+    assert!(e.gpu().is_err()); // display cannot grant write access
+    let row = "1 DEBUG 20 -1 -1 0 0\n";
+    for (extra, want) in [
+        ("", None),                                   // layer unset, no summary
+        ("current_ceiling: 0\n", Some(1_716_000_000)),
+        ("current_ceiling: 2\n", Some(754_000_000)),
+        ("current_ceiling: 1\n", None),               // id 1 is not in the table
+        ("current_ceiling: -1\n", None),              // unset, not an index
+        ("current_ceiling:\n", None),
+        ("current_ceiling: \n", None),
+        ("current_ceiling: x\n", None),
+        ("current_ceiling: 0\ncurrent_ceiling: 2\n", None), // two different caps
+        ("current_ceiling: 0\ncurrent_ceiling: 0\n", Some(1_716_000_000)),
+        ("current_ceiling_enable: 1\n", None),        // a sibling key, not a cap
+        ("current_floor: 2\n", None),
+        ("Current_Ceiling = 2\n", Some(754_000_000)),
+        ("current ceiling: 0\n", Some(1_716_000_000)),
+    ] {
+        f.put(limit, &format!("{row}{extra}"))?;
+        let g = e.gpu()?.unwrap();
+        assert_eq!(g.max_hz, None, "extra={extra:?}");
+        assert_eq!(e.gpu_display()?.unwrap().1, want, "extra={extra:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn combined_ceiling_wins_over_the_layer_row_and_leaves_it_untouched() -> io::Result<()> {
+    let f = Fixture::new()?;
+    let limit = "proc/gpufreqv2/limit_table";
+    f.put("proc/gpufreqv2/stack_working_opp_table",
+        "[00] freq: 1716000, volt: 9\n[01] freq: 1380000, volt: 8\n[02] freq: 754000, volt: 7\n")?;
+    let row = "1 DEBUG 20 2 -1 1 0\n";
+    let e = f.engine()?;
+    f.put(limit, row)?;
+    let g = e.gpu()?.unwrap();
+    // Without a summary the layer value stays the only evidence, as before.
+    assert_eq!((g.max_hz, e.gpu_display()?.unwrap().1), (Some(754_000_000), Some(754_000_000)));
+    // With one, the driver's combined ceiling is the current limit; the layer
+    // row and `max_hz` are not rewritten from it.
+    let text = format!("{row}current_ceiling: 1\n");
+    f.put(limit, &text)?;
+    let g = e.gpu()?.unwrap();
+    assert_eq!(g.max_hz, Some(754_000_000));
+    assert_eq!(e.gpu_display()?.unwrap().1, Some(1_380_000_000));
+    assert_eq!(f.read(limit)?, text);
+    Ok(())
+}
+
+#[test]
+fn display_cap_for_other_backends_is_the_limit_node_not_a_clock() -> io::Result<()> {
+    // Mali Hz: the cap is the max_freq node, never cur_freq or the peak.
+    let f = Fixture::new()?;
+    let base = "sys/class/devfreq/13000000.mali";
+    f.put(&format!("{base}/available_frequencies"), "400000000, 1000000000 700000000\n")?;
+    f.put(&format!("{base}/max_freq"), "700000000\n")?;
+    f.put(&format!("{base}/min_freq"), "400000000\n")?;
+    f.put(&format!("{base}/cur_freq"), "400000000\n")?;
+    let e = f.engine()?;
+    let g = e.gpu()?.unwrap();
+    assert_eq!((g.max_hz, e.gpu_display()?.unwrap().1), (Some(700_000_000), Some(700_000_000)));
+    drop(e);
+
+    // KGSL MHz with a reversed power-level axis: the selected axis is the cap.
+    let f = Fixture::new()?;
+    f.put(&format!("{KGSL}/freq_table_mhz"), "300 900 600")?;
+    f.put(&format!("{KGSL}/max_clock_mhz"), "900\n")?;
+    f.put(&format!("{KGSL}/max_pwrlevel"), "2\n")?;
+    f.put(&format!("{KGSL}/gpuclk"), "300000000\n")?;
+    let e = f.engine()?;
+    let g = e.gpu()?.unwrap();
+    assert_eq!((g.axis, g.max_hz, e.gpu_display()?.unwrap().1),
+        (GpuAxis::Mhz, Some(900_000_000), Some(900_000_000)));
+    drop(e);
+
+    // Old MTK GED: the cap is the OPP index stored in the upbound node.
+    let f = Fixture::new()?;
+    let ged = "sys/kernel/ged/hal/custom_upbound_gpu_freq";
+    f.put(ged, "7\n")?;
+    f.put("proc/gpufreq/gpufreq_opp_dump", "[07] freq = 600000, volt = 12\n[00] freq = 900000, volt = 24\n")?;
+    let e = f.engine()?;
+    let g = e.gpu()?.unwrap();
+    assert_eq!((g.axis, g.max_hz, e.gpu_display()?.unwrap().1),
+        (GpuAxis::Ged, Some(600_000_000), Some(600_000_000)));
+    Ok(())
+}
+
+#[test]
 fn submitted_restore_stays_pending_until_readback_matches_baseline() -> io::Result<()> {
     let f = Fixture::cpu()?;
     f.put(MAX0, "2112000\n")?;
@@ -584,5 +705,23 @@ fn submitted_restore_stays_pending_until_readback_matches_baseline() -> io::Resu
     let r = e.handoff_report();
     assert_eq!((r.submitted, r.matched), (0, 1));
     assert_eq!(f.read(MAX0)?.trim(), "3628800");
+    Ok(())
+}
+
+#[test]
+fn stale_cpuinfo_peak_falls_back_to_a_live_policy_sample_not_the_limit() -> io::Result<()> {
+    let f = Fixture::cpu()?;
+    let e = f.engine()?;
+    f.put(MAX6, "2600000")?;
+    f.put(&MAX6.replace("scaling_max", "cpuinfo_cur"), "4210000")?;
+    assert_eq!(e.cpu(6)?.cur_khz, Some(4210000));
+    let scaling = MAX6.replace("max_freq", "cur_freq");
+    f.put(&scaling, "1830000")?;
+    assert_eq!(e.cpu_display(6)?.cur_khz, Some(1830000));
+    f.put(&scaling, "4210000")?;
+    assert_eq!(e.cpu_display(6)?.cur_khz, None);
+    assert_eq!(e.cpu_display(6)?.max_khz, Some(2600000));
+    f.put(&scaling, "2600000")?;
+    assert_eq!(e.cpu_display(6)?.cur_khz, Some(2600000));
     Ok(())
 }

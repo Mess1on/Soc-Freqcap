@@ -191,6 +191,51 @@ fn mtk_row(text: &str) -> io::Result<(i64, i64)> {
     row.ok_or_else(invalid)
 }
 
+/// Newer gpufreqv2 kernels print one combined ceiling in the same `limit_table`
+/// we read (`current_ceiling: <opp index>`). It is the driver's own statement
+/// of the cap it enforces now; a single request layer can be unset while that
+/// combined ceiling is still active, so it is the only per-frame evidence of
+/// the effective limit on those kernels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ceiling {
+    /// This kernel prints no combined ceiling line at all.
+    Absent,
+    /// The line exists but is not one usable OPP index.
+    Unusable,
+    Index(i64),
+}
+
+fn mtk_ceiling(text: &str) -> Ceiling {
+    let mut found = None;
+    for line in text.lines() {
+        let lower = line.to_ascii_lowercase();
+        let Some(rest) = lower.trim_matches([' ', '\t']).strip_prefix("current") else { continue };
+        if !rest.starts_with([' ', '_']) {
+            continue;
+        }
+        let Some(rest) = rest.trim_start_matches([' ', '_']).strip_prefix("ceiling") else {
+            continue;
+        };
+        if rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
+            // A sibling key that merely shares the prefix, e.g. ceiling_enable.
+            continue;
+        }
+        let rest = rest.trim_start_matches([' ', '\t']);
+        let value = rest.strip_prefix(':').or_else(|| rest.strip_prefix('=')).unwrap_or(rest);
+        let value = value.trim_matches([' ', '\t']);
+        let Ok(index) = decimal(value) else { return Ceiling::Unusable };
+        if index > i64::from(i32::MAX) {
+            return Ceiling::Unusable;
+        }
+        match found {
+            None => found = Some(index),
+            Some(seen) if seen == index => {}
+            Some(_) => return Ceiling::Unusable,
+        }
+    }
+    found.map_or(Ceiling::Absent, Ceiling::Index)
+}
+
 fn min_clock(root: &Root, path: &str) -> io::Result<Option<i64>> {
     let read = |path: &str, mhz| -> io::Result<Option<i64>> {
         let Some(raw) = optional(root.number(path))? else { return Ok(None) };
@@ -354,6 +399,35 @@ impl Engine {
             "/sys/class/kgsl/kgsl-3d0/gpuclk".to_owned()
         } else { return None };
         self.root.number(&path).ok().filter(|v| (0..=LIMIT).contains(v))
+    }
+
+    /// UI only. Read both MediaTek limits from one frame. The DEBUG row is
+    /// optional for display, not for probing control capability. No table or
+    /// index guess, and no competing fallback when a combined line is invalid.
+    pub fn gpu_display(&self) -> io::Result<Option<(GpuSnapshot, Option<i64>)>> {
+        if !self.journal.rows.iter().any(|r| !r.cpu && !r.obsolete())
+            && self.root.exists(MTK)? && self.root.exists(OPP)? {
+            let (freq, idx) = mtk_table(&self.root.text(OPP, 16383)?, false)?;
+            let text = self.root.text(MTK, 16383)?;
+            let summary = mtk_ceiling(&text);
+            let (raw, floor) = match mtk_row(&text) {
+                Ok(row) => row,
+                Err(_) if matches!(summary, Ceiling::Index(_)) => (-1, -1),
+                Err(e) => return Err(e),
+            };
+            let mut g = snapshot(MTK, freq, idx, raw, None)?;
+            g.min_hz = g.decode(floor);
+            let limit = match summary {
+                Ceiling::Index(index) => g.decode(index),
+                Ceiling::Unusable => None,
+                Ceiling::Absent => g.max_hz,
+            };
+            return Ok(Some((g, limit)));
+        }
+        Ok(self.gpu()?.map(|g| {
+            let limit = g.max_hz.filter(|hz| (1..=g.hw_max).contains(hz));
+            (g, limit)
+        }))
     }
 
     /// Use the pinned axis and its native units. A missing floor, foreign

@@ -79,7 +79,7 @@ fn backend(out:&mut String){out.push_str("cpu_downonly=1\ncapbe_cfg=sysfs\ncapbe
 fn cpu_rows(out:&mut String,p:&Paths,c:&Config,eng:&Engine,pols:&[Policy],probe:bool){
     let topo=cores::topology(p);
     for policy in pols {
-        let i=policy.id;let Ok(sample)=eng.cpu(i)else{continue;};
+        let i=policy.id;let Ok(sample)=eng.cpu_display(i)else{continue;};
         let max=sample.max_khz.unwrap_or(0);
         if !probe {let _=writeln!(out,"cpu_{i}={}\ncpucur_{i}={max}",policy.hw_max);}
         let _=writeln!(out,"cpu_min_khz_{i}={}\ncpu_max_khz_{i}={max}\ncpu_cur_khz_{i}={}",sample.min_khz.unwrap_or(0),sample.cur_khz.unwrap_or(0));
@@ -150,12 +150,12 @@ pub(crate) fn render(p:&Paths,cfg:&Config,e:&Engine,topo:&[Policy],status:&[u8],
     cpu_rows(&mut b,p,cfg,e,topo,probe);
     if probe {b.push_str("=== cap backend ===\n");backend(&mut b);b.push_str("=== GPU ===\n");}
     // GPU 探测失败不应吞掉 CPU/进程状态；以不可用行降级，写入端仍会拒绝。
-    let gpu=e.gpu().ok().flatten();
-    if app && !probe {
-        // A current node sample, independent of the last daemon request/receipt.
-        let live=gpu.as_ref().and_then(|g|g.max_hz.filter(|hz| (1..=g.hw_max).contains(hz)));
+    let gpu=if app && !probe {
+        let sample=e.gpu_display().ok().flatten();
+        let live=sample.as_ref().and_then(|(_,limit)|*limit);
         let _=writeln!(b,"gpu_limit_hz={}",live.unwrap_or(0));
-    }
+        sample.map(|(gpu,_)|gpu)
+    } else {e.gpu().ok().flatten()};
     gpu_rows(&mut b,status,cfg,gpu,probe);
     b
 }

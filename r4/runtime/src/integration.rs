@@ -1503,3 +1503,16 @@ fn gpu_live_limit_is_independent_of_goal_and_daemon_ownership() -> io::Result<()
     contains_all(&report()?,&["gpu_limit_hz=0"]);
     Ok(())
 }
+
+#[test]
+fn mtk_overview_uses_combined_limit_and_valid_current_clock() -> io::Result<()> {
+    let m=Mirror::new()?;
+    m.put("proc/gpufreqv2/stack_working_opp_table","[00] freq: 1716000, volt: 9\n[05] freq: 546000, volt: 6\n")?;
+    m.put("proc/gpufreqv2/limit_table","1 DEBUG 20 -1 -1 0 0\ncurrent_ceiling: 5\n")?;
+    for (node,value) in [("cpuinfo_max_freq","4210000"),("scaling_max_freq","2600000"),("cpuinfo_cur_freq","4210000"),("scaling_cur_freq","1830000")] {
+        m.put(&format!("{C}/policy6/{node}"),value)?;
+    }
+    let status=crate::api_status::report_at(&m.0,&m.0.module,||100000)?;
+    contains_all(&status,&["gpu_kind=MTK","gpu_limit_hz=546000000","gpu_max=1716000000","cpu_max_khz_6=2600000","cpu_cur_khz_6=1830000"]);
+    Ok(())
+}
