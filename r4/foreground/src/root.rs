@@ -86,6 +86,20 @@ impl Root {
         Ok(buf)
     }
 
+    // The proc directory handle is local to one scan. No handle, PID or
+    // command result is carried into the second or pre-submit snapshot.
+    pub(crate) fn proc_dir(&self) -> io::Result<File> {
+        child(&self.dir, OsStr::new("proc"), DIR)
+    }
+    pub(crate) fn process(dir:&File, pid:u32) -> io::Result<File> {
+        child(dir,OsStr::new(&pid.to_string()),DIR)
+    }
+    pub(crate) fn process_file(dir:&File, name:&str) -> io::Result<File> {
+        let f=child(dir,OsStr::new(name),libc::O_RDONLY)?;
+        if !f.metadata()?.is_file(){return Err(invalid());}
+        Ok(f)
+    }
+
     pub fn panels(&self) -> Vec<String> {
         let Ok(dir) = self.open("sys/class/backlight", libc::O_DIRECTORY) else {
             return Vec::new();

@@ -873,3 +873,67 @@ fn monitored_policy_requires_fresh_matching_evidence_and_no_msm_veto() -> io::Re
     assert_eq!(e.cpu_gate(6),"msm_vote");assert!(!e.owns_cpu_request(6));
     Ok(())
 }
+
+#[test]
+fn expired_monitor_backoff_is_negative_only_and_cannot_extend_itself() -> io::Result<()> {
+    let f=Fixture::cpu()?; let mut e=f.engine()?;
+    let dump="proc/oplus_freqreq_monitor/fqm_dump";
+    f.put("proc/oplus_freqreq_monitor/fqm_enable","enabled=1\n")?;
+    f.put("proc/oplus_freqreq_monitor/fqm_dump_enable","1\n")?;
+    let head="cnt, 1\nreq, index, timestamp, cluster, pid, larget_min, smallest_max, min, max, max_cluster, comm, utc, stack\n";
+    let row=|t|format!("{head}7, 3, {t}, 1, 44, 0, 42, 0, 4396800, 1, fixture, time, freq_qos_update_request<-store_scaling_max_freq<-other\n");
+    let mut t=libc::timespec{tv_sec:0,tv_nsec:0};
+    // SAFETY: valid writable Linux timespec.
+    assert_eq!(unsafe {libc::clock_gettime(libc::CLOCK_MONOTONIC,&mut t)},0);
+    let now=t.tv_sec*1000+t.tv_nsec/1000000;
+    // Hosts booted <60s cannot manufacture a real expired timestamp. The
+    // pure timing test covers the expiry boundary independently of uptime.
+    let old=row(1);let fresh=row(now);
+    f.put(dump,&old)?;
+    let check=|e:&mut Engine,target,why:&str|->io::Result<()>{
+        let r=e.apply_cpu(6,target)?;
+        assert!(!r.submitted && !e.owns_cpu_request(6));
+        assert_eq!(e.cpu_gate(6),why);assert_eq!(f.read(MAX6)?.trim(),"4396800");Ok(())
+    };
+    if now>60001 {
+        for _ in 0..3{check(&mut e,2438400,"fqm_expired")?;}
+        f.put(dump,&fresh)?;
+        check(&mut e,2438400,"fqm_deferred")?;
+        assert_eq!(e.fqm_deferred(),1);
+        check(&mut e,2112000,"stabilizing")?;
+        f.put(dump,&old)?;
+        for _ in 0..3{check(&mut e,2438400,"fqm_expired")?;}
+        f.put(MSM,"6:4396800 7:4396800")?;
+        check(&mut e,2438400,"msm_vote")?;
+        f.put(MSM,"6:2147483647 7:2147483647")?;
+        for _ in 0..3{check(&mut e,2438400,"fqm_expired")?;}
+        e.handoff()?;
+    }
+    f.put(dump,&fresh)?;check(&mut e,2438400,"stabilizing")?;
+    f.put(dump,"invalid\n")?;check(&mut e,2438400,"fqm_format")?;
+    assert!(!e.has_records()); Ok(())
+}
+
+#[test]
+fn changing_target_needs_two_new_consistent_samples() -> io::Result<()> {
+    let f=Fixture::cpu()?;let mut e=f.engine()?;
+    assert_eq!(e.apply_cpu(6,2112000)?.status,Status::Pending);
+    std::thread::sleep(Duration::from_millis(215));
+    let changed=e.apply_cpu(6,2438400)?;
+    assert!(!changed.submitted && changed.status==Status::Pending);
+    assert_eq!(f.read(MAX6)?.trim(),"4396800");
+    std::thread::sleep(Duration::from_millis(215));
+    assert_eq!(e.apply_cpu(6,2438400)?.status,Status::Applied);
+    assert!(e.handoff()?.is_empty());assert_eq!(f.read(MAX6)?.trim(),"4396800");Ok(())
+}
+
+#[test]
+fn broken_topology_breaks_a_pending_sample() -> io::Result<()> {
+    let f=Fixture::cpu()?;let mut e=f.engine()?;
+    assert_eq!(e.apply_cpu(6,2112000)?.status,Status::Pending);
+    let key=MAX6.replace("scaling_max_freq","cpuinfo_max_freq");let list=MAX6.replace("scaling_max_freq","scaling_available_frequencies");let saved=f.read(&list)?;f.put(&list,"bad")?;
+    f.put(&key,"oops")?;assert!(e.apply_cpu(6,2112000).is_err());f.put(&key,"4608000")?;f.put(&list,&saved)?;
+    std::thread::sleep(Duration::from_millis(215));
+    assert_eq!(e.apply_cpu(6,2112000)?.status,Status::Pending);
+    assert!(!e.owns_cpu_request(6));Ok(())
+}

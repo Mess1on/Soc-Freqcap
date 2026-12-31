@@ -86,7 +86,7 @@ impl Query {
 
     #[cfg(all(target_os = "android", not(test)))]
     fn android(self, feed: &mut Feed<impl FnMut(&str)>, keep: impl Fn() -> bool) -> bool {
-        use std::os::fd::AsRawFd;
+        use std::os::fd::{AsRawFd,FromRawFd,OwnedFd};
         use std::os::unix::process::CommandExt;
         use std::process::{Child, Command, Stdio};
         use std::sync::Mutex;
@@ -121,11 +121,22 @@ impl Query {
             let mut out = child.stdout.take().ok_or(io::ErrorKind::BrokenPipe)?;
             let fd = out.as_raw_fd();
             if unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) } < 0 { return Err(io::Error::last_os_error()); }
+            // Only open a pidfd if stdout has closed but the child has not
+            // yet exited. Older kernels retain the bounded polling fallback.
+            let mut exit_fd=None;
+            let mut tried=false;
             let mut eof = false;
             while Instant::now() < deadline {
                 if !keep() { return Err(io::ErrorKind::Interrupted.into()); }
                 if eof {
                     if let Some(status) = child.try_wait()? { return Ok(status.success()); }
+                    if !tried {
+                        tried=true;
+                        // SAFETY: this unreaped child is still ours. The syscall
+                        // takes two scalars and returns a new fd on success.
+                        let raw=unsafe{libc::syscall(libc::SYS_pidfd_open,child.id() as i32,0)};
+                        if raw>=0 {exit_fd=Some(unsafe{OwnedFd::from_raw_fd(raw as i32)});}
+                    }
                 } else {
                     match feed.read(&mut out) {
                         Ok(done) => { eof = done; continue; }
@@ -134,9 +145,11 @@ impl Query {
                         Err(e) => return Err(e),
                     }
                 }
-                let mut p = libc::pollfd { fd: if eof { -1 } else { fd }, events: libc::POLLIN, revents: 0 };
+                let mut p = libc::pollfd { fd: if eof { exit_fd.as_ref().map_or(-1,AsRawFd::as_raw_fd) } else { fd }, events: libc::POLLIN, revents: 0 };
                 let ms = deadline.saturating_duration_since(Instant::now()).as_millis().min(8);
-                if unsafe { libc::poll(&mut p, 1, ms as i32) } < 0 {
+                let ready=unsafe { libc::poll(&mut p, 1, ms as i32) };
+                if eof && ready>0 {exit_fd=None;}
+                if ready < 0 {
                     let err = io::Error::last_os_error();
                     if err.kind() != io::ErrorKind::Interrupted { return Err(err); }
                 }
@@ -163,21 +176,29 @@ impl<F: FnMut(&str)> Feed<F> {
         self.remaining = self.remaining.checked_sub(n).ok_or(io::ErrorKind::InvalidData)?;
         for bytes in buf[..n].split_inclusive(|&b| b == b'\n') {
             if self.partial.len() + bytes.len() > 16384 || bytes.contains(&0) { return Err(io::ErrorKind::InvalidData.into()); }
-            self.partial.extend_from_slice(bytes);
-            if bytes.ends_with(b"\n") { self.emit()?; }
+            if self.partial.is_empty() && bytes.ends_with(b"\n") {
+                Self::line(&mut self.line,bytes)?;
+            } else {
+                self.partial.extend_from_slice(bytes);
+                if bytes.ends_with(b"\n") { self.emit()?; }
+            }
         }
         if n == 0 && !self.partial.is_empty() { self.emit()?; }
         Ok(n == 0)
     }
     fn emit(&mut self) -> io::Result<()> {
-        if let Ok(s) = std::str::from_utf8(&self.partial) {
+        Self::line(&mut self.line,&self.partial)?;
+        self.partial.clear();
+        Ok(())
+    }
+    fn line(accept: &mut F, bytes: &[u8]) -> io::Result<()> {
+        if let Ok(s) = std::str::from_utf8(bytes) {
             let line = s.trim();
             if line.starts_with("Permission Denial:") || (line.starts_with("***") && line.contains("DUMP TIMEOUT")) {
                 return Err(io::ErrorKind::InvalidData.into());
             }
-            (self.line)(line);
+            accept(line);
         }
-        self.partial.clear();
         Ok(())
     }
 }
@@ -195,6 +216,17 @@ mod tests {
         assert_eq!(lines, ["mCurrentFocus=null"]);
     }
 
+    #[test]
+    fn whole_and_fragmented_lines_obey_identical_safety_limits() {
+        for n in [1,2,7,64,8192] {
+            let mut got=Vec::new();
+            let mut feed=Feed{line:|s:&str|got.push(s.to_owned()),partial:Vec::new(),remaining:1024};
+            for mut chunk in b"  first  \nsecond\r\nlast".chunks(n){assert!(!feed.read(&mut chunk).unwrap());}
+            assert!(feed.read(&mut &b""[..]).unwrap());assert_eq!(got,["first","second","last"]);
+            let mut bad=Feed{line:|_:&str|{},partial:Vec::new(),remaining:1024};
+            assert!(b"one\nPermission Denial: no\n".chunks(n).any(|mut buf|bad.read(&mut buf).is_err()));
+        }
+    }
     #[test]
     fn costs_count_calls_failures_and_elapsed_per_slot() {
         let root = std::env::temp_dir().join(format!("r4-costs-{}", std::process::id()));

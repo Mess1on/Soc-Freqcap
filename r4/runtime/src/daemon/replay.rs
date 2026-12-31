@@ -363,6 +363,27 @@ fn repeated_msm_only_saves_redundant_wakes_and_changed_facts_abort() ->io::Resul
     }
     assert_eq!(text,fs::read_to_string(p.status())?);
     assert_eq!(fs::read_to_string(&max)?,"2100000");
+    // One real application, an IME and a native worker. A duplicate may
+    // wait but the signature must NEVER become a confirmed focus itself.
+    let stat=|i,stamp|format!("{i} (task) S {}{stamp} 0", "0 ".repeat(18));
+    for (id,name) in [(33,"dev.daily"),(34,"com.android.systemui"),(35,"system_server")] {
+        let dir=p.root.join(format!("proc/{id}"));fs::create_dir_all(&dir)?;
+        fs::write(dir.join("cmdline"),name)?;fs::write(dir.join("stat"),stat(id,99))?;
+    }
+    fs::write(&tasks,"33 34 35")?;
+    fs::write(p.runtime.join("dumpsys_window"),"mCurrentFocus=Window{1 u0 dev.daily/.A}")?;
+    input.source="window".into();input.overlay_valid=true;
+    for _ in 0..4 {input.now+=400;d.sampled(p,&input,true)?;}
+    let now=mono_ms();assert_eq!(focus.sample(&p.root,now,false).source,"window");
+    assert!(!focus.stable_lit(&p.root));
+    assert!(!d.replay_duplicate(p,1,now,&focus,false));
+    assert!(d.replay_duplicate(p,1,now,&focus,true));
+    fs::write(p.root.join("proc/35/stat"),stat(35,100))?;
+    assert!(!d.replay_duplicate(p,1,now,&focus,true));
+    fs::write(p.root.join("proc/35/cmdline"),"dev.other")?;
+    assert!(focus.sample(&p.root,now,false).confirmed);
+    assert!(!d.replay_duplicate(p,1,now,&focus,true));
+    fs::write(&tasks,"33")?;assert!(focus.sample(&p.root,now,false).confirmed);
     fs::write(p.config(),format!("{CONF}LIMITER=1\n"))?;
     assert!(!d.redundant_vote(p,1,now,&focus));
     assert!(d.finish()?.is_empty()); Ok(())
@@ -388,6 +409,7 @@ fn shadow_observer_never_submits_and_focus_edges_clear_the_candidate() -> io::Re
         if i>1 {assert!(!d.submitted[0]);}
         input.now+=500;
     }
+    assert!(frame.contains("eff_observer=1,0,0,0,"));
     assert!(frame.contains("eff_shadow=candidate,0,1800000,1700000,1,0,0"),"{frame}");
     input.sample.psi_total_us=Some(60000);
     fs::write(p.root.join("proc/stat"),"cpu0 60 0 0 540 0 0 0 0\n")?;
@@ -395,9 +417,35 @@ fn shadow_observer_never_submits_and_focus_edges_clear_the_candidate() -> io::Re
     assert!(busy.contains("eff_shadow=rebound,0,0,0,1,0,1"));
     assert_eq!(d.e.pending().settling,0);
     input.package=Some("dev.other".into());input.now+=500;
-    assert!(d.sampled(p,&input,true)?.contains("eff_shadow=guard,0,0,0,0,0,0"));
+    let changed=d.sampled(p,&input,true)?;
+    assert!(changed.contains("eff_shadow=guard,0,0,0,0,0,0"));
+    assert!(changed.contains("eff_observer=1,0,1,0,"));
     input.confirmed=false;input.now+=500;
     assert!(d.sampled(p,&input,true)?.contains("eff_shadow=protected,0,0,0,0,0,0"));
     assert!(d.finish()?.is_empty());
     assert_eq!(fs::read_to_string(p.root.join(CPU).join("scaling_max_freq"))?.trim(),"3000000");Ok(())
+}
+
+#[test]
+fn transient_return_to_peak_rechecks_pending_without_stealing_vote() ->io::Result<()> {
+    let m=Mirror::new()?;let p=&m.0;
+    let msm=p.root.join("sys/kernel/msm_performance/parameters/cpu_max_freq");
+    let max=p.root.join(CPU).join("scaling_max_freq");
+    fs::create_dir_all(msm.parent().unwrap())?;
+    fs::write(&msm,"0:2100000")?;fs::write(&max,"2100000")?;
+    let mut d=Daemon::claim(p)?;assert!(d.prepare(p).is_some());
+    let mut input=Input{screen:Some(true),confirmed:true,package:Some("dev.daily".into()),source:"window".into(),..Input::default()};
+    input.sample.stat_power="on";
+    input.now=1000; let a=d.sampled(p,&input,true)?;
+    assert!(a.contains("cpu_gate_0=msm_vote\n"));
+    input.now+=60;let same=d.sampled(p,&input,true)?;
+    assert!(same.contains("cpu_submitted_0=0\n"));
+    fs::write(&max,"2400000")?;input.now+=40;
+    d.sampled(p,&input,true)?; assert!(!d.submitted[0]);
+    fs::write(&msm,"0:3000000")?;fs::write(&max,"3000000")?;
+    input.now+=70;let b=d.sampled(p,&input,true)?;
+    assert!(b.contains("cpu_submitted_0=1\n"));
+    assert!(b.contains("eff_routes=0,0,0,0,0,1,1\n"));
+    assert_eq!(fs::read_to_string(&max)?.trim(),"1800000");
+    assert!(d.finish()?.is_empty());assert_eq!(fs::read_to_string(max)?.trim(),"3000000");Ok(())
 }

@@ -183,7 +183,12 @@ impl Daemon {
         self.submitted.fill(false);
         self.e.clear_patrol_diagnostics();
         self.gpu_before = None;
+        if decision.reset_drift || self.scene!=Scene::Normal || !input.confirmed || input.sample.charging || !decision.loaded {
+            self.e.clear_expired();
+        }
         if decision.reset_drift {
+            self.e.reset_cpu_observations();
+            for plan in &mut self.plans {plan.forget_denial();}
             self.eff.invalidate();
             self.drift.iter_mut().for_each(super::drift::Drift::reset);
         }
@@ -340,6 +345,7 @@ impl Daemon {
         }
         for i in 0..self.plans.len() {
             if seen & (1 << i) == 0 {
+                self.e.forget_cpu_observation(i);
                 self.plans[i] = CpuPlan::default();
                 self.cpu[i] = Report::default();
             }
@@ -478,9 +484,20 @@ impl Daemon {
             half_step: eligible && trial.is_none(),
             random: policy_ok,
         };
-        let proposal = self.plans[i].propose(&self.cfg, policy, target, now, gate, || {
+        let mut proposal = self.plans[i].propose(&self.cfg, policy, target, now, gate, || {
             self.e.holding_cpu(policy.id, target)
         });
+        // Reopen a short window ONLY when the former non-owner veto has
+        // cleared to hardware peak. Never bypass a write/restore/lock retry.
+        // The cheap read is only a hint: patrol reopens and validates again.
+        let mut retry_peak=false;
+        if proposal==Proposal::Backoff && self.plans[i].retry_peak(policy)
+            && !park && trial.is_none() && !self.e.owns_cpu_request(policy.id)
+            && self.e.cpu_max_at_peak(policy) {
+            retry_peak=true;
+            self.eff.peak_checks=self.eff.peak_checks.saturating_add(1);
+            proposal=Proposal::Patrol{half_step:gate.half_step && self.cfg.cpumax_half_step,extra:None};
+        }
         self.cpu[i] = match proposal {
             Proposal::Waiting => Report::idle(target, "matched"),
             Proposal::Backoff => Report::idle(target, "pending"),
@@ -488,6 +505,7 @@ impl Daemon {
                 let Some(r) = self.patrol(p, policy.id, target, park, half_step, extra)? else {
                     return Ok(false);
                 };
+                if retry_peak && r.submitted {self.eff.peak_submits=self.eff.peak_submits.saturating_add(1);}
                 if trial.is_some() && r.submitted {
                     self.temporary[i] = Some(super::Temporary {applied:r.target,baseline,members:policy.members,park});
                 }
@@ -513,6 +531,7 @@ impl Daemon {
                 self.plans[i].record(&self.cfg, policy, now, gate, r, || {
                     self.e.owns_cpu_request(policy.id)
                 });
+                self.plans[i].remember_denial(policy,r,self.e.cpu_gate(policy.id));
                 Report::cpu(target, r)
             }
         };

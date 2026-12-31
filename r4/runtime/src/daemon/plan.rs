@@ -50,6 +50,8 @@ pub(super) struct CpuPlan {
     dwell: RandomDrop,
     goal: i64,
     retry_at: i64,
+    // No permission is cached. A source veto differs from an in-flight write.
+    denied: Option<(u32, i64)>,
     failures: u8,
 }
 
@@ -69,6 +71,14 @@ pub(super) enum Proposal {
 }
 
 impl CpuPlan {
+    pub fn remember_denial(&mut self,p:&Policy, o:Outcome, why:&str) {
+        self.denied = (o.status==Status::Pending && !o.submitted && o.target==self.goal
+            && matches!(why,"msm_vote"|"fqm_expired"|"fqm_deferred"|"fqm_missing"|"fqm_mismatch")
+            && o.actual.is_some_and(|v|v>self.goal && v<p.hw_max))
+            .then_some((p.members,p.hw_max));
+    }
+    pub fn forget_denial(&mut self) {self.denied=None;}
+    pub fn retry_peak(&self,p:&Policy)->bool { self.denied==Some((p.members,p.hw_max)) }
     pub fn clear_dwell(&mut self) { self.dwell = RandomDrop::default(); }
 
     pub fn propose(&mut self, c: &Config, p: &Policy, goal: i64, now: i64,

@@ -31,8 +31,16 @@ struct Watch {
     start: i64,
     load: u32,
 }
+// Lives only in daemon memory. Never carries a policy id, package name,
+// load history or a proposed cap between sessions. Counters are not authority.
+#[derive(Default)]
+struct Totals {
+    attempts:u64, steady:u64, rebound:u64, interrupted:u64,
+    unowned:u64, no_step:u64, low:u64, frames:u64,
+}
 #[derive(Default)]
 pub(super) struct Shadow {
+    totals:Totals,
     track: [Track; 16],
     quiet: QuietLoad,
     since: i64,
@@ -49,21 +57,27 @@ pub(super) struct Shadow {
 }
 impl Shadow {
     pub(super) fn reset(&mut self) {
-        *self = Self::default();
+        self.clear("guard");
+        *self=Self{totals:std::mem::take(&mut self.totals),..Self::default()};
     }
     fn clear(&mut self, why: &'static str) {
         self.track.fill(Track::default());
-        self.watching = None;
+        if self.watching.take().is_some(){
+            self.totals.interrupted=self.totals.interrupted.saturating_add(1);
+        }
         self.status = why;
         self.last_check = 0;
         self.previous_psi = None;
         self.quiet.clear();
     }
     fn finish(&mut self, now: i64, busy: bool) {
+        self.watching=None;
         if busy {
+            self.totals.rebound=self.totals.rebound.saturating_add(1);
             self.rebound = self.rebound.saturating_add(1);
             self.streak = (self.streak + 1).min(3);
         } else {
+            self.totals.steady=self.totals.steady.saturating_add(1);
             self.steady = self.steady.saturating_add(1);
             self.streak = 0;
         }
@@ -178,7 +192,11 @@ impl Shadow {
                 return;
             }
         }
+        self.totals.frames=self.totals.frames.saturating_add(1);
         if domains.iter().all(Option::is_none) {
+            let t=&mut self.totals;
+            let c=if !owner{&mut t.unowned}else if !fits{&mut t.no_step}else{&mut t.low};
+            *c=c.saturating_add(1);
             self.clear(if !owner {
                 "unowned"
             } else if !fits {
@@ -204,7 +222,9 @@ impl Shadow {
             .replace(total)
             .and_then(|old| wait_pct(old, total, dt));
         if self.quiet.check(paths, now, online).is_err() || wait.is_none() || dt > 1500 {
-            self.watching = None;
+            if self.watching.take().is_some(){
+                self.totals.interrupted=self.totals.interrupted.saturating_add(1);
+            }
             self.track.fill(Track::default());
             self.status = "warmup";
             return;
@@ -266,9 +286,14 @@ impl Shadow {
         if let Some((_, w)) = best {
             self.watching = Some(w);
             self.status = "candidate";
+            self.totals.attempts=self.totals.attempts.saturating_add(1);
             self.attempts = self.attempts.saturating_add(1);
             self.track.fill(Track::default());
         }
+    }
+    pub(super) fn render_totals(&self,out:&mut String,deferred:u64){
+        let t=&self.totals;
+        let _=writeln!(out,"eff_observer={},{},{},{},{},{},{},{},{}",t.attempts,t.steady,t.rebound,t.interrupted,t.frames,t.unowned,t.no_step,t.low,deferred);
     }
     pub(super) fn render(&self, out: &mut String) {
         let w = self.watching.unwrap_or_default();
@@ -330,6 +355,17 @@ mod tests {
         s.decide(4700, &a, 12, 0);
         s.decide(5700, &a, 12, 0);
         assert!(s.watching.is_none());
+    }
+    #[test]
+    fn totals_survive_focus_change_but_candidate_and_lease_do_not() {
+        let a=choices();let mut s=Shadow::default();
+        for t in [10,1010,2010,3010]{s.decide(t,&a,12,0);}
+        s.reset();s.reset();assert!(s.watching.is_none());assert_eq!(s.attempts,0);
+        let mut out=String::new();s.render_totals(&mut out,5);
+        assert_eq!(out,"eff_observer=1,0,0,1,0,0,0,0,5\n");
+        for t in [4010,5010,6010,7010,8210]{s.decide(t,&a,12,0);}
+        s.reset();out.clear();s.render_totals(&mut out,7);
+        assert_eq!(out,"eff_observer=2,1,0,1,0,0,0,0,7\n");
     }
     #[test]
     fn busy_sibling_and_short_psi_veto_or_end_the_observation() {

@@ -144,6 +144,8 @@ pub struct Engine {
     cpu_gate: [&'static str;16],
     observed_max: [Option<i64>;16],
     vote_nodes: [Option<(fs::Node, String)>;16],
+    expired: [Option<cpu::Expired>;16],
+    fqm_deferred: u64,
     gpu_retry: i64,
     gpu_errors: u8,
     handoff: HandoffReport,
@@ -159,7 +161,7 @@ impl Engine {
         Ok(Self {
             startup: !journal.rows.is_empty(), root, journal,
             screen_off: false, resume_at: 0, samples: [None; 16],
-            cpu_gate: ["-";16],observed_max: [None;16], vote_nodes:Default::default(), gpu_retry: 0, gpu_errors: 0, handoff: HandoffReport::default(),
+            cpu_gate: ["-";16],observed_max: [None;16], vote_nodes:Default::default(), expired:Default::default(),fqm_deferred:0, gpu_retry: 0, gpu_errors: 0, handoff: HandoffReport::default(),
         })
     }
 
@@ -185,14 +187,27 @@ impl Engine {
     pub fn owns_gpu_request(&self)->bool {
         self.journal.rows.iter().any(|r|!r.cpu && r.valid() && r.until==0)
     }
+    pub fn clear_expired(&mut self){self.expired.fill(None);}
+    /// Cancel only volatile evidence; never discard a live restoration record.
+    pub fn reset_cpu_observations(&mut self) {
+        self.clear_expired();
+        self.samples.fill(None);
+        self.vote_nodes.fill(None);
+    }
+    pub fn forget_cpu_observation(&mut self,id:usize) {
+        if id<16 { self.samples[id]=None; self.vote_nodes[id]=None; self.expired[id]=None; }
+    }
+    pub fn fqm_deferred(&self)->u64{self.fqm_deferred}
     pub fn set_screen_off(&mut self, off: bool) {
         if self.screen_off != off {
+            self.clear_expired();
             self.samples.fill(None);
         }
         self.screen_off = off;
     }
 
     pub fn defer_cpu(&mut self, duration: Duration) {
+        self.clear_expired();
         self.samples.fill(None);
         let ms = i64::try_from(duration.as_millis()).unwrap_or(i64::MAX);
         self.resume_at = now_ms().saturating_add(ms);
@@ -212,6 +227,7 @@ impl Engine {
     }
 
     pub fn handoff(&mut self) -> io::Result<Pending> {
+        self.clear_expired();
         self.samples.fill(None);
         self.gpu_retry = 0;
         self.gpu_errors = 0;

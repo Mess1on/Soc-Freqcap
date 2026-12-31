@@ -250,6 +250,7 @@ impl Daemon {
             || gpu.is_none()
             || matches!(result, "pending" | "unconfirmed" | "invalid");
         let kin = self.sample_kin(paths, input, &policies, &rows, gpu.as_ref(), blocked);
+        self.eff.deferred=self.e.fqm_deferred();
         self.eff.queries=sf_foreground::query_costs();
         let journal=self.e.owns_gpu_request();
         self.eff.observe(observed,daily_metrics && active && self.action==ControlAction::Apply,16,super::efficiency::Evidence{
@@ -257,6 +258,10 @@ impl Daemon {
             confirmed:journal && measured==goal && gpu_held,
         });
         self.eff.eligible=daily_metrics && self.allow_coalescing(input,restoring) && journal_ok;
+        self.eff.window_frame=self.eff.eligible && input.source=="window" && input.overlay_valid
+            && !self.cfg.cpumax_half_step && self.cfg.cpumax_random_drop_pct==0
+            && !self.submitted[16] && matches!(result,"matched"|"lower"|"inactive")
+            && !matches!(input.frame.category, Some(0|5));
         // Phase 2 is post-action observation only. No proposed ceiling is
         // returned to apply_cpu and no input stream is opened.
         let sample=&input.sample;

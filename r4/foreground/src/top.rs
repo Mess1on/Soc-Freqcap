@@ -50,11 +50,17 @@ fn group(root: &Root) -> Option<(&'static str, Vec<u32>)> {
 struct Identity {
     start: Option<u64>,
     argv0: String,
+    native: bool,
 }
 
-fn identity(root: &Root, pid: u32) -> Option<Identity> {
-    let start = match root.text(&format!("proc/{pid}/stat"), 4096) {
-        Ok(s) => {
+fn identity(dir:&std::fs::File, live:bool, pid: u32) -> Option<Identity> {
+    // Bind stat and argv0 to the same task directory even across PID reuse.
+    let task=Root::process(dir,pid).ok()?;
+    let start = match Root::process_file(&task,"stat") {
+        Ok(file) => {
+            let mut s=String::with_capacity(512);
+            file.take(4097).read_to_string(&mut s).ok()?;
+            if s.len()>4096 || s.contains('\0'){return None;}
             let (id, stat) = s.split_once(" (")?;
             if id.parse::<u32>().ok()? != pid { return None; }
             let (_, tail) = stat.rsplit_once(") ")?;
@@ -63,16 +69,21 @@ fn identity(root: &Root, pid: u32) -> Option<Identity> {
             if matches!(fields.next()?, "Z" | "X" | "x") { return None; }
             Some(fields.nth(18)?.parse().ok()?)
         }
-        Err(e) if !root.live && e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) if !live && e.kind() == io::ErrorKind::NotFound => None,
         Err(_) => return None,
     };
     let mut command = Vec::with_capacity(256);
-    root.file(&format!("proc/{pid}/cmdline")).ok()?.take(256).read_to_end(&mut command).ok()?;
+    Root::process_file(&task,"cmdline").ok()?.take(256).read_to_end(&mut command).ok()?;
     let end = command.iter().position(|&c| c == 0).unwrap_or(command.len());
     if end == 0 || end >= 256 { return None; }
     let name = std::str::from_utf8(&command[..end]).ok()?;
     // Keep neither arguments nor non-package command lines in the observer.
     // A web renderer is not another candidate; an unclassified pid is unknown.
+    // Only keep a negative identity (PID + start). Never grant a package
+    // or make a previously incomplete snapshot eligible for a direct pick.
+    if name=="system_server" || name.starts_with("/system/bin/") || name.starts_with("/vendor/bin/") {
+        return Some(Identity{start,argv0:String::new(),native:true});
+    }
     let argv0 = if package::base(name).is_some() {
         name.to_owned()
     } else {
@@ -81,7 +92,7 @@ fn identity(root: &Root, pid: u32) -> Option<Identity> {
         if !package::valid(pkg) || !renderer { return None; }
         String::new()
     };
-    Some(Identity { start, argv0 })
+    Some(Identity { start, argv0, native:false })
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -90,6 +101,7 @@ pub(crate) struct Top {
     entries: Vec<(u32, Option<Identity>)>,
     pub mixed: bool,
     ambiguous: bool,
+    has_main: bool,
     best: Option<String>,
 }
 
@@ -97,8 +109,9 @@ impl Top {
     fn scan(root: &Root) -> Self {
         let Some((source, list)) = group(root) else { return Self::default() };
         let mut top = Self { source: Some(source), entries: Vec::with_capacity(list.len()), ..Self::default() };
+        let dir=root.proc_dir().ok();
         for pid in list {
-            let entry = identity(root, pid);
+            let entry = dir.as_ref().and_then(|base|identity(base,root.live,pid));
             if let Some(name) = entry.as_ref().and_then(|p| package::base(&p.argv0)) {
                 if package::auxiliary(name) {
                     top.mixed = true;
@@ -107,6 +120,10 @@ impl Top {
                 } else {
                     top.best = Some(name.to_owned());
                 }
+            }
+            // A package:service in top-app does not prove a foreground activity.
+            if let (Some(id),Some(best))=(&entry,&top.best) {
+                top.has_main |= id.argv0 == *best;
             }
             top.entries.push((pid, entry));
         }
@@ -120,17 +137,28 @@ impl Top {
             .filter_map(|p| package::base(&p.argv0)).any(game)
     }
 
+    pub fn only_window_hint(&self, app:&str, game:&impl Fn(&str)->bool) -> bool {
+        // Mixed groups still need a real fresh window for every decision.
+        // A stable signature may only defer one unsolicited duplicate event.
+        self.source.is_some_and(|s|s!=TASKS) && !self.ambiguous && self.has_main
+            && self.best.as_deref()==Some(app) && !package::home(app)
+            && !self.contains_game(game) && self.entries.iter().all(|(_,p)|
+                p.as_ref().is_some_and(|id|id.start.is_some_and(|v|v>0)))
+    }
+    fn classified(&self)->bool {
+        self.entries.iter().all(|(_,p)|p.as_ref().is_some_and(|id| !id.native))
+    }
     pub fn complete(&self) -> bool {
         self.source != Some(TASKS) && !self.entries.is_empty()
-            && self.entries.iter().all(|(_, p)| p.is_some())
+            && self.classified()
     }
 
     pub fn candidate(&self) -> Option<&str> {
-        self.best.as_deref().filter(|_| !self.ambiguous && self.entries.iter().all(|(_, p)| p.is_some()))
+        self.best.as_deref().filter(|_| !self.ambiguous && self.classified())
     }
 
     pub fn clean(&self) -> Option<&str> {
-        self.candidate().filter(|_| self.complete() && !self.mixed)
+        self.candidate().filter(|_| self.complete() && self.has_main && !self.mixed)
     }
 }
 

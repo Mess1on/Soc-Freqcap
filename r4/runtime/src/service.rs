@@ -136,6 +136,7 @@ impl Sampler {
             self.sensors.discard_meter_interval(meter_before);
         }
         d.meter_frame(self.sensors.meter_summary());
+        d.window_causes(self.foreground.window_causes());
         let tick_end=mono_ms();d.cost_sample(tick_end,tick_end.saturating_sub(now));
         d.watch_panel(panel);
         d.sampled(p,&input,valid)?;

@@ -171,6 +171,14 @@ impl Engine {
             .filter(|v| (1..=MAX).contains(v))
     }
 
+    /// Scheduling hint only; no journal, no ownership and no write.
+    pub fn cpu_max_at_peak(&self,p:&Policy)->bool {
+        p.id<16 && p.hw_max>0 && !p.frequencies.is_empty()
+            && self.root.number(&format!("{}/cpuinfo_max_freq",dir(p.id))).ok()==Some(p.hw_max)
+            && self.journal.get(&max_path(p.id)).is_none()
+            && self.root.number(&max_path(p.id)).ok()==Some(p.hw_max)
+    }
+
     /// Cheap continuity check during the optional dwell. Never authorizes a
     /// write: the actual decision reopens the node and synchronizes ownership.
     pub fn holding_cpu(&self, id: u32, target: i64) -> bool {
@@ -301,8 +309,25 @@ enum Evidence {
     Fqm,
 }
 
+// Negative observations only. An expired proof never establishes a baseline,
+// extends the retry deadline or counts towards the two-sample permission.
+#[derive(Clone, Copy)]
+pub(crate) struct Expired { node:Node, members:u32, goal:i64, cluster:i64, first:i64, last:i64, n:u8 }
+impl Expired {
+    fn same(&self,other:&Self)->bool{
+        self.node==other.node && self.members==other.members && self.goal==other.goal
+            && self.cluster==other.cluster && self.last>0 && (0..=1500).contains(&(other.last-self.last))
+    }
+    fn defer(&self, now:i64)->bool {
+        Self::window(self.n,self.first,self.last,now)
+    }
+    fn window(n:u8,first:i64,last:i64,now:i64)->bool{
+        n>=3 && first>0 && first<=last && (0..1000).contains(&now.saturating_sub(last))
+    }
+}
+struct Denial<'a> { old:Option<Expired>, key:Expired, slot:&'a mut Option<Expired> }
 /// Neither the monitor nor MSM supplies a restore value. They can only veto.
-fn evidence(root: &Root, p: &Policy, current: i64, off: bool, gate: &mut &'static str, veto: &mut Option<String>) -> io::Result<Evidence> {
+fn evidence(root: &Root, p: &Policy, current: i64, off: bool, gate: &mut &'static str, veto: &mut Option<String>, mut denied:Option<Denial<'_>>) -> io::Result<Evidence> {
     *gate="source_io";
     let msm = match optional(root.text(MSM[0], 1023))? {
         Some(t) => Some(t),
@@ -349,10 +374,27 @@ fn evidence(root: &Root, p: &Policy, current: i64, off: bool, gate: &mut &'stati
                     }
                 }
             }
+            let cluster=cluster.ok_or_else(invalid)?;
+            let mut prior=None;
+            if let Some(t)=denied.as_mut(){
+                t.key.cluster=cluster;
+                prior=t.old.filter(|old|old.same(&t.key));
+                if let Some(old)=prior.filter(|old|old.defer(t.key.last)) {
+                    *t.slot=Some(old); *gate="fqm_deferred"; return Err(invalid());
+                }
+            }
             *gate="fqm_dump";
             let text = root.text(&format!("{FQM}/fqm_dump"), 2050 * 511)?;
             *gate="fqm_proof";
-            fqm(&text, cluster.ok_or_else(invalid)?, current, now_ms(),gate)?;
+            if let Err(err)=fqm(&text, cluster, current, now_ms(),gate){
+                if *gate=="fqm_expired" {
+                    if let Some(mut t)=denied {
+                        if let Some(old)=prior { t.key.first=old.first;t.key.n=old.n.saturating_add(1); }
+                        *t.slot=Some(t.key);
+                    }
+                }
+                return Err(err);
+            }
             Ok(Evidence::Fqm)
         }
         _ => Err(invalid()),
@@ -365,6 +407,7 @@ pub(crate) struct Sample {
     id: Id,
     value: i64,
     evidence: Evidence,
+    goal: i64,
     mask: u32,
 }
 
@@ -522,6 +565,10 @@ impl Engine {
         }
         let path = max_path(id);
         let index = id as usize;
+        // Consume the earlier observation even on I/O failure. Only a new
+        // fully qualified observation can arm the next attempt.
+        let mut earlier=self.samples[index].take();
+        let last_expired=self.expired[index].take();
         self.vote_nodes[index]=None;
         self.cpu_gate[index]="-";
         self.observed_max[index]=None;
@@ -580,14 +627,18 @@ impl Engine {
         let proof = if matches!(owner, super::Ownership::New) && node.raw != p.hw_max {
             let mut why="-";
             let mut veto=None;
-            let Ok(proof) = evidence(&self.root, &p, node.raw, off, &mut why, &mut veto) else {
+            let denial=(!off && !park && extra.is_none()).then_some(Denial{
+                old:last_expired, key:Expired{node,members:p.members,goal,cluster:-1,first:now,last:now,n:1},slot:&mut self.expired[index]});
+            let Ok(proof) = evidence(&self.root, &p, node.raw, off, &mut why, &mut veto,denial) else {
+                if why=="fqm_deferred" {self.fqm_deferred=self.fqm_deferred.saturating_add(1);}
                 self.cpu_gate[index]=why;
                 self.vote_nodes[index]=veto.map(|text|(node,text));
                 self.samples[index] = None;
                 return result(Status::Pending);
             };
-            let sample = Sample { since: now, id: node.id, value: node.raw, evidence: proof, mask: p.members };
-            if !stable(&mut self.samples[index], sample, now) {
+            let sample = Sample { since: now, id: node.id, value: node.raw, evidence: proof, goal, mask: p.members };
+            if !stable(&mut earlier, sample, now) {
+                self.samples[index]=earlier;
                 self.cpu_gate[index]="stabilizing";
                 return result(Status::Pending);
             }
@@ -602,7 +653,7 @@ impl Engine {
                 return Err(invalid());
             }
             if let Some(expected) = proof {
-                if evidence(root, &p, node.raw, off, &mut "-",&mut None)? != expected {
+                if evidence(root, &p, node.raw, off, &mut "-",&mut None,None)? != expected {
                     return Err(invalid());
                 }
             }
@@ -668,6 +719,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn negative_deadline_is_bounded_even_without_a_valid_clock() {
+        fn defer(n:u8,from:i64,last:i64,now:i64)->bool{Expired::window(n,from,last,now)}
+        assert!(!defer(2,10,100,101));assert!(!defer(3,10,100,99));
+        assert!(defer(3,10,100,1099));assert!(!defer(3,10,100,1100));
+        assert!(!defer(3,100,99,100));assert!(!defer(3,0,0,1));
+    }
+    #[test]
     fn ring_uses_latest_independent_max_only() {
         let row = |stamp, max| format!("7, 3, {stamp}, 1, 44, 0, 42, 0, {max}, 1, owner, time, freq_qos_update_request<-store_scaling_max_freq<-other\n");
         let dump = format!("cnt, 2\n{HEADER}\n{}{}", row(90, 54), row(70, 42));
@@ -682,7 +740,7 @@ mod tests {
     #[test]
     fn stable_sample_is_bound_to_time_and_identity() {
         let mut slot = None;
-        let s = Sample { since: 100, id: Id(1, 2), value: 54, mask: 3, evidence: Evidence::Regular };
+        let s = Sample { since: 100, id: Id(1, 2), value: 54, goal: 43, mask: 3, evidence: Evidence::Regular };
         assert!(!stable(&mut slot, s, 100));
         assert!(!stable(&mut slot, s, 299));
         assert!(stable(&mut slot, s, 300));

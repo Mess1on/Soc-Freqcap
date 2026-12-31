@@ -275,3 +275,75 @@ fn late_app_change_invalidates_only_identity_and_no_dark_grant() {
     f.write(PANEL,"0");assert_eq!(o.recheck(&f.0),Err(None));
     assert!(o.dark_panel(&f.0).is_none());
 }
+
+#[test]
+fn mixed_group_does_not_reuse_focus_or_pid_directory() {
+    let f=Fixture::new();f.write(PANEL,"88");f.write(POWER,"mWakefulness=Awake");
+    f.write(GROUP,"31 32 33");f.write("proc/31/cmdline","dev.first");f.write("proc/32/cmdline","dev.second");f.write("proc/33/cmdline","system_server");
+    let mut o=Observer::default();
+    for (k,who) in ["dev.first","dev.second","dev.first"].iter().enumerate(){
+        f.write(WINDOW,&format!("mCurrentFocus=Window{{u0 {who}/.Ui}}\n"));
+        let a=o.sample(&f.0,100+k as i64,false);
+        assert!(a.confirmed && a.source=="window" && !o.stable_lit(&f.0));assert_eq!(a.package.as_deref(),Some(*who));
+    }
+    fs::rename(f.0.join("proc/31"),f.0.join("proc/old")).unwrap();
+    symlink("old",f.0.join("proc/31")).unwrap();assert!(o.changed(&f.0));
+    f.remove(WINDOW);assert!(!o.sample(&f.0,120,false).confirmed);
+}
+
+#[test]
+fn child_process_needs_live_window_not_just_its_base_name() {
+    let f=Fixture::new(); let mut o=Observer::default();
+    f.write(PANEL,"200"); f.write(GROUP,"33"); f.write("proc/33/cmdline","dev.chat:push\0");
+    let weak=o.sample(&f.0,100,false);
+    assert!(!weak.confirmed && !o.stable_lit(&f.0));
+    f.write(WINDOW,"mCurrentFocus=Window{1 u0 dev.real/.Home}");
+    let live=o.sample(&f.0,200,false);
+    assert_eq!(live.package.as_deref(),Some("dev.real"));assert_eq!(live.source,"window");
+    f.write("proc/33/cmdline","dev.chat");f.write(PUSH,"dev.chat\nwindow\n");
+    assert_eq!(o.sample(&f.0,350,false).source,"acc");
+    f.remove(WINDOW);
+    assert!(!o.sample(&f.0,360,true).confirmed,"forced query failed; a hint is not a fresh window");
+}
+
+#[test]
+fn revoked_hint_cannot_win_after_failed_forced_window() {
+    let f=Fixture::new();let mut o=Observer::default();f.write(PANEL,"9");f.write(GROUP,"32");
+    f.write("proc/32/cmdline","dev.mail"); f.write(PUSH,"dev.mail\nwindow\n");
+    assert!(!o.sample(&f.0,100,true).confirmed);
+}
+
+#[test]
+fn contradictory_default_focus_never_confirms_an_app(){
+    let f=Fixture::new();let mut o=Observer::default();f.write(PANEL,"9");f.write(GROUP,"32 33");
+    f.write("proc/32/cmdline","dev.first");f.write("proc/33/cmdline","dev.next");
+    f.write(INPUT,"FocusedWindows:\n displayId=0, name='abc dev.first/.Ui'\n");
+    for second in ["Window{u0 dev.next/.Main}","null","Window{u0 NotificationShade}"] {
+        f.write(WINDOW,&format!("mCurrentFocus=Window{{u0 dev.first/.Ui}}\nmCurrentFocus={second}\n"));
+        let x=o.sample(&f.0,100,true);assert!(!x.confirmed && x.package.is_none());
+    }
+    f.write(WINDOW,"mCurrentFocus=Window{u0 dev.next/.Ui}\nmCurrentFocus=Window{u0 dev.next/.Ui}");
+    assert_eq!(o.sample(&f.0,101,true).package.as_deref(),Some("dev.next"));
+}
+
+#[test]
+fn mixed_recheck_does_not_issue_authority_or_cross_a_focus_edge(){
+    let f=Fixture::new(); let mut o=Observer::default();
+    f.write(GROUP,"33 34 35 36");f.write(PANEL,"99");f.write(POWER,"mWakefulness=Awake");
+    for (pid,app) in [(33,"dev.daily"),(34,"com.android.systemui"),(35,"system_server"),(36,"dev.web:sandboxed_process0")] {
+        f.write(&format!("proc/{pid}/cmdline"),app);
+        f.write(&format!("proc/{pid}/stat"),&format!("{pid} (t) S {}103 0", "0 ".repeat(18)));
+    }
+    f.write(WINDOW,"mCurrentFocus=Window{f u0 dev.daily/.Ui}");
+    let x=o.sample(&f.0,100,false);assert!(x.confirmed && x.source=="window");
+    assert_eq!(o.window_causes(),[0,0,0,1,0]);
+    assert!(!o.stable_package(&f.0,"dev.daily"));
+    assert!(o.unchanged_window_group(&f.0,"dev.daily",|_|false));
+    assert!(!o.unchanged_window_group(&f.0,"dev.daily",|_|true));
+    f.write(PUSH,"dev.next\n");assert!(!o.unchanged_window_group(&f.0,"dev.daily",|_|false));
+    f.remove(PUSH);f.remove(WINDOW);assert!(!o.sample(&f.0,450,false).confirmed);
+    f.write(GROUP,"33 35");assert!(!o.sample(&f.0,850,false).confirmed);
+    f.write(GROUP,"33");assert!(o.sample(&f.0,1200,false).confirmed);
+    assert!(!o.stable_package(&f.0,"dev.next"));
+    assert_eq!(o.window_causes(),[0,0,0,3,0]);
+}

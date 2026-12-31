@@ -107,7 +107,12 @@ pub(super) struct Efficiency {
     axes: [Axis; 17],
     pub(super) shadow:super::shadow::Shadow,
     pub(super) eligible: bool,
+    pub(super) window_frame: bool,
+    pub(super) deferred:u64,
     coalesced: u64,
+    paths: [u64;5],
+    pub(super) peak_checks:u64,
+    pub(super) peak_submits:u64,
     late: u64,
     last_cost: i64,
     usage: Option<(u64, u64)>,
@@ -153,6 +158,7 @@ fn classify(
 impl Efficiency {
     pub(super) fn invalidate(&mut self) {
         self.eligible = false;
+        self.window_frame=false;
         self.shadow.reset();
         for axis in &mut self.axes {
             axis.at = 0;
@@ -192,6 +198,9 @@ impl Efficiency {
             );
         }
         self.shadow.render(extra);
+        self.shadow.render_totals(extra,self.deferred);
+        let [forced,game,hint,mixed,home]=self.paths;
+        let _=writeln!(extra,"eff_routes={forced},{game},{hint},{mixed},{home},{},{}",self.peak_checks,self.peak_submits);
         if out.len() > 8191 {
             out.truncate(start);
         }
@@ -322,6 +331,12 @@ impl Daemon {
         let Some((id, x)) = self.eff.veto_domain(mask, now) else {
             return false;
         };
+        let repeated=self.events.stream.repeated_only(x.members,x.effective);
+        if self.events.enabled && !repeated {return false;}
+        self.check_duplicate(p,focus,id,x,repeated)
+    }
+
+    fn check_duplicate(&self,p:&Paths,focus:&sf_foreground::Observer,id:u32,x:Axis,repeated:bool)->bool {
         if self.owner.should_stop()
             || !self.e.same_vote_veto(id, x.effective, x.members)
             || sf_sensors::charging_now(&p.root) != Some(false)
@@ -335,12 +350,18 @@ impl Daemon {
             || pending.msm
             || pending.mtk
             || pending.walt
-            || !focus.stable_lit(&p.root)
+            || !self.session.as_ref().is_some_and(|pkg|focus.stable_package(&p.root,pkg)
+                || (repeated && self.eff.window_frame && focus.unchanged_window_group(&p.root,pkg,|name|self.cfg.is_game(name))))
             || !self.permitted(p))
+    }
+    #[cfg(test)]
+    pub(super) fn replay_duplicate(&self,p:&Paths,mask:u32,now:i64,focus:&sf_foreground::Observer,repeated:bool)->bool {
+        self.eff.veto_domain(mask,now).is_some_and(|(id,x)|self.check_duplicate(p,focus,id,x,repeated))
     }
     pub(crate) fn count_merge(&mut self) {
         self.eff.coalesced = self.eff.coalesced.saturating_add(1);
     }
+    pub(crate) fn window_causes(&mut self,paths:[u64;5]){self.eff.paths=paths;}
     pub(crate) fn meter_frame(&mut self, m: sf_sensors::MeterSummary) {
         self.eff.meter = m;
     }

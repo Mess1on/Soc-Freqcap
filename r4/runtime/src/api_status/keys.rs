@@ -78,7 +78,7 @@ pub(super) fn allowed(key: &str) -> bool {
         | "temp" | "th" | "tick" | "walt_cap_active" | "walt_cap_pending"
     ) || ["cpu_plan_", "cpu_device_", "cpu_submitted_", "cpu_convergence_", "cpu_goal_", "cpu_result_", "cpu_cap"]
         .iter().any(|p| numbered(key, p))
-        || matches!(key, "eff_shadow"|"eff_energy"|"eff_cost"|"eff_events"|"eff_axis_16"|"eff_query_0"|"eff_query_1"|"eff_query_2"|"eff_query_3")
+        || matches!(key, "eff_routes"|"eff_observer"|"eff_shadow"|"eff_energy"|"eff_cost"|"eff_events"|"eff_axis_16"|"eff_query_0"|"eff_query_1"|"eff_query_2"|"eff_query_3")
         || ["eff_axis_", "cpu_gate_", "drift_cpu_", "rnd_policy_"].iter().any(|p| {
             key.strip_prefix(p).is_some_and(|n| matches!(n.as_bytes(), [b'0'..=b'9'] | [b'1', b'0'..=b'5']))
         })

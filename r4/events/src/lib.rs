@@ -44,8 +44,26 @@ struct Slot {
 }
 
 #[derive(Default)]
+struct Batch { cpus:u32, maximum:Option<u32>, mixed:bool }
+impl Batch {
+    fn record(&mut self,cpu:u32,maximum:u32){
+        if cpu>=N as u32 || maximum==0 {self.mixed=true;return;}
+        self.cpus|=1<<cpu;
+        self.mixed|=self.maximum.is_some_and(|v|v!=maximum);
+        self.maximum=Some(maximum);
+    }
+    fn only(&self,domain:u32,maximum:i64)->bool {
+        !self.mixed && self.cpus!=0 && self.cpus & !domain==0
+            && self.maximum.is_some_and(|v|i64::from(v)==maximum)
+    }
+}
+
+#[derive(Default)]
 struct State {
     slots: [Slot; N],
+    // Per-drain diagnostics only. Even suppressed siblings invalidate an
+    // equality proof. Never use these values to issue frequency requests.
+    batch: Batch,
     error: i32,
     seen: u64,
     lost: u64,
@@ -53,6 +71,7 @@ struct State {
 
 impl State {
     fn filter(&mut self, cpu: u32, maximum: u32, now: u64, raw: bool) -> u32 {
+        self.batch.record(cpu, maximum);
         let Some(slot) = self.slots.get_mut(cpu as usize) else {
             return 0;
         };
@@ -280,6 +299,7 @@ impl Events {
     /// One bounded snapshot per source. Preserve already accepted bits even
     /// if the rest is malformed; runtime failure closes the stream immediately.
     pub fn drain(&mut self) -> u32 {
+        self.state.batch = Batch::default();
         let mut mask = 0;
         if let Some(stream) = &mut self.stream {
             if let Err(e) = stream.drain(&mut self.state, &mut mask) {
@@ -287,6 +307,11 @@ impl Events {
             }
         }
         mask
+    }
+
+    /// True only for an entire successfully drained, nonempty equal-value batch.
+    pub fn repeated_only(&self,domain:u32,maximum:i64)->bool {
+        self.stream.is_some() && self.state.batch.only(domain,maximum)
     }
 
     pub fn error(&self) -> i32 {
@@ -357,6 +382,17 @@ mod tests {
             assert_eq!(got, expected);
             assert_eq!(path, calls);
         }
+    }
+
+    #[test]
+    fn batch_identity_includes_events_filtered_by_gap(){
+        let mut s=State::default(); s.slots[0].goal=1000;
+        assert!(!s.batch.only(1,2000));assert_eq!(s.filter(0,2000,10,true),1);
+        assert_eq!(s.filter(0,2000,11,true),0);assert!(s.batch.only(1,2000));
+        assert_eq!(s.filter(0,3000,12,true),0);assert!(!s.batch.only(1,2000));
+        assert!(!s.batch.only(1,3000));s.batch=Batch::default();
+        s.filter(0,2000,13,true);s.filter(6,2000,13,true);assert!(!s.batch.only(1,2000));
+        s.filter(17,2000,14,true);assert!(!s.batch.only(u32::MAX,2000));
     }
 
     #[test]

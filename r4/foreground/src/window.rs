@@ -61,6 +61,8 @@ struct Windows {
     floats: Vec<String>,
     unknown_float: bool,
     conflict: bool,
+    seen_focus: bool,
+    torn_focus: bool,
     shade: bool,
 }
 
@@ -88,6 +90,8 @@ impl Windows {
             return;
         }
         let slot = if s.starts_with("mCurrentFocus=") {
+            if self.seen_focus && component(s)!=self.focus.as_deref(){self.torn_focus=true;}
+            self.seen_focus=true;
             self.shade |= s.contains("NotificationShade") || s.contains("StatusBar") || s.contains("InputMethod");
             &mut self.focus
         } else if s.starts_with("mFocusedApp=") {
@@ -153,6 +157,7 @@ impl Windows {
     }
 
     fn pick(&self, game: &impl Fn(&str) -> bool) -> Option<Pick> {
+        if self.torn_focus {return None;}
         let focus = self.focus.as_deref();
         if focus == Some("com.omarea.vtools") { return self.monitor_window(game); }
         let app = self.app.as_deref();
@@ -220,7 +225,7 @@ pub(crate) fn probe(root: &Root, game: &impl Fn(&str) -> bool) -> (Option<Pick>,
             return (Some(pick), overlay);
         }
         // Do not convert a floating window into a confirmed exit via input.
-        if windows.overlay() { return (None, true); }
+        if windows.torn_focus || windows.overlay() { return (None, true); }
     }
     let mut input = Input::default();
     if Query::Input.run(root, |line| input.line(line)) {

@@ -233,6 +233,7 @@ impl Daemon {
                 self.drift.iter_mut().for_each(drift::Drift::reset);
                 self.quiet.clear();
                 self.eff.invalidate();
+                self.e.reset_cpu_observations();
                 self.cfg=cfg;self.stamp=Some(before);self.failures=0;self.last_daily=None;
                 self.plans=[CpuPlan::default();16];return true;
             }
