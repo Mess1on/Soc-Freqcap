@@ -134,11 +134,12 @@ fn gpu_rows(out:&mut String,bytes:&[u8],c:&Config,gpu:Option<GpuSnapshot>,probe:
 pub fn report(p:&Paths,probe:bool)->std::io::Result<String> {
     let cfg=Config::cli_snapshot(p)?;let e=Engine::new(&p.root)?;let topo=e.topology()?;
     let status=super::read_small(&p.status(),8192).unwrap_or_default();
-    Ok(render(p, &cfg, &e, &topo, &status, probe, false))
+    Ok(render(p, &cfg, &e, &topo, &status, probe, None))
 }
 
 /// Share the same frame and hardware sample with the app protocol verifier.
-pub(crate) fn render(p:&Paths,cfg:&Config,e:&Engine,topo:&[Policy],status:&[u8],probe:bool,app:bool)->String {
+pub(crate) fn render(p:&Paths,cfg:&Config,e:&Engine,topo:&[Policy],status:&[u8],probe:bool,gpu_hint:Option<&str>)->String {
+    let app=gpu_hint.is_some();
     let mut b=String::with_capacity(4096);
     if probe{b.push_str("=== CPU: down only (kHz); Min and WALT: system ===\n");}
     else {
@@ -150,9 +151,22 @@ pub(crate) fn render(p:&Paths,cfg:&Config,e:&Engine,topo:&[Policy],status:&[u8],
     cpu_rows(&mut b,p,cfg,e,topo,probe);
     if probe {b.push_str("=== cap backend ===\n");backend(&mut b);b.push_str("=== GPU ===\n");}
     // GPU 探测失败不应吞掉 CPU/进程状态；以不可用行降级，写入端仍会拒绝。
-    let gpu=if app && !probe {
-        let sample=e.gpu_display().ok().flatten();
+    let gpu=if let Some(hint)=gpu_hint {
+        let sample=e.gpu_display().ok().flatten().filter(|(gpu,_)|gpu.hw_max>=10_000_000);
         let live=sample.as_ref().and_then(|(_,limit)|*limit);
+        if let Some((gpu,_))=&sample {
+            let current=if matches!(gpu.axis,GpuAxis::MtkV2|GpuAxis::Ged) {
+                let peer=e.gpu_peer(hint,&gpu.frequencies);
+                let _=writeln!(b,"gpu_hint={}",peer.as_ref().map_or("none",|v|v.hint.as_str()));
+                peer.and_then(|v|v.current_hz)
+            } else {e.gpu_cur_hz(gpu)};
+            if let Some(cur)=current{let _=writeln!(b,"gpu_cur_hz={cur}");}
+        } else if let Some(read)=e.gpu_observe(hint) {
+            // Dedicated keys: a diagnostic table never authorizes config or AI writes.
+            let _=writeln!(b,"gpu_observed_hz={}\ngpu_observed_limit_hz={}\ngpu_cur_hz={}\ngpu_observed_steps={}\ngpu_hint={}",
+                read.steps[0],read.limit_hz.unwrap_or(0),read.current_hz.unwrap_or(0),
+                read.steps.iter().map(i64::to_string).collect::<Vec<_>>().join(" "),read.hint);
+        } else { b.push_str("gpu_hint=none\n"); }
         let _=writeln!(b,"gpu_limit_hz={}",live.unwrap_or(0));
         sample.map(|(gpu,_)|gpu)
     } else {e.gpu().ok().flatten()};

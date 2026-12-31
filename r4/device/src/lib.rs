@@ -33,7 +33,7 @@ mod gpu;
 mod ledger;
 
 pub use cpu::{CpuSnapshot, Policy};
-pub use gpu::{GpuAxis, GpuSnapshot};
+pub use gpu::{GpuAxis, GpuSnapshot, ObservedGpu};
 use fs::{now_ms, Root};
 use ledger::{Journal, Row};
 use std::io;
@@ -143,6 +143,7 @@ pub struct Engine {
     samples: [Option<cpu::Sample>; 16],
     cpu_gate: [&'static str;16],
     observed_max: [Option<i64>;16],
+    vote_nodes: [Option<(fs::Node, String)>;16],
     gpu_retry: i64,
     gpu_errors: u8,
     handoff: HandoffReport,
@@ -158,7 +159,7 @@ impl Engine {
         Ok(Self {
             startup: !journal.rows.is_empty(), root, journal,
             screen_off: false, resume_at: 0, samples: [None; 16],
-            cpu_gate: ["-";16],observed_max: [None;16], gpu_retry: 0, gpu_errors: 0, handoff: HandoffReport::default(),
+            cpu_gate: ["-";16],observed_max: [None;16], vote_nodes:Default::default(), gpu_retry: 0, gpu_errors: 0, handoff: HandoffReport::default(),
         })
     }
 

@@ -237,7 +237,9 @@ st_status() {
   [ -f "$BIN" ] || die "NO_BIN" 3
   # One complete response. An incompatible binary must not downgrade verification.
   local result
-  result=$("$BIN" api-status "$ROOT" 2>/dev/null) || die "DUMP" 3
+  # Optional bounded leaf hint from the foreground UI. Not a filesystem path.
+  case "${1:-}" in *[!A-Za-z0-9_,.-]*) die BAD_ARGS ;; esac
+  result=$("$BIN" api-status "$ROOT" "$@" 2>/dev/null) || die "DUMP" 3
   [ -n "$result" ] || die "DUMP" 3
   printf '%s\n' "$result"
 }
@@ -1217,6 +1219,7 @@ cmd_pkg() {
     ls -1 /sys/class/devfreq/ 2>/dev/null | sed 's/^/  devfreq 下有: /'
     for f in /sys/class/kgsl/kgsl-3d0/max_gpuclk /sys/class/kgsl/kgsl-3d0/min_gpuclk \
              /sys/class/kgsl/kgsl-3d0/gpu_available_frequencies \
+             /sys/class/kgsl/kgsl-3d0/gpuclk /sys/class/kgsl/kgsl-3d0/gpu_cur_freq \
              /sys/class/kgsl/kgsl-3d0/gpu_clock_stats /sys/class/kgsl/kgsl-3d0/clock_mhz \
              /sys/kernel/gpu/gpu_max_clock /sys/class/devfreq/*kgsl*/max_freq \
              /sys/class/devfreq/*mali*/max_freq /sys/class/devfreq/*mali*/available_frequencies; do
@@ -1228,7 +1231,8 @@ cmd_pkg() {
     done
     # MTK 不走 devfreq：频率表和上限在 procfs。这里只读，不写。
     for f in /proc/gpufreq/gpufreq_opp_dump /proc/gpufreq/gpufreq_var_dump \
-             /proc/gpufreqv2/stack_working_opp_table /proc/gpufreqv2/gpufreq_status \
+             /proc/gpufreqv2/stack_working_opp_table /proc/gpufreqv2/gpu_working_opp_table \
+             /proc/gpufreqv2/gpufreq_opp_dump /proc/gpufreqv2/gpufreq_status \
              /proc/gpufreqv2/limit_table /proc/gpufreqv2/fix_target_opp_index; do
       [ -e "$f" ] || continue
       printf '  在 %s（%s）:\n' "$f" "$(ls -l "$f" 2>/dev/null | awk '{print $1}')"
@@ -1582,7 +1586,7 @@ require_startable() {
 # Exact CLI identities, not module.prop strings or a version prefix.
 owner_version() {
   case "$1" in
-    '2.6 R4 Preview 3'|'2.6 R4 Preview 4'|'R1 Next Preview1'|'R1 Next') return 0 ;;
+    '2.6 R4 Preview 3'|'2.6 R4 Preview 4'|'R1 Next Preview1'|'R1 Next'|'R1.0.1 Next') return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -1765,6 +1769,7 @@ cmd_reconcile_owner() {
   fi
   # Preserve verified R4 upgrades, but never infer downgrade consent from a PID.
   case "$version:$stamp" in
+    'R1.0.1 Next:socfreqd R1 Next'|'R1.0.1 Next:socfreqd R1 Next Preview1'|'R1.0.1 Next:socfreqd 2.6 R4 '*|\
     'R1 Next:socfreqd R1 Next Preview1'|'R1 Next:socfreqd 2.6 R4 '*|\
     'R1 Next Preview1:socfreqd 2.6 R4 '*|'2.6 R4 Preview 4:socfreqd 2.6 R4 Preview 3') die OWNER_CHANGED 8 ;;
   esac
@@ -2327,7 +2332,7 @@ case "${1:-}" in
   thread_profile_get|thread_profile_set|thread_profile_reset) thread_profile "$@" ;;
   thread_rules_get|thread_rules_set) thread_rules "$@" ;;
   ping)       cmd_ping ;;
-  status)     st_status ;;
+  status)     shift; [ "$#" -le 1 ] || die BAD_ARGS; st_status "$@" ;;
   log)        st_log "${2:-}" ;;
   logs)       shift; cmd_logs "$@" ;;
   log_export) cmd_log_export ;;

@@ -158,11 +158,16 @@ fn held(p: &Paths, engine: &Engine, policies: &[Policy], claim: &Claim) -> bool 
         && engine.frame_receipt(pol.id, claim.base, claim.target)
 }
 
-pub(crate) fn report(p: &Paths, arg: &Path) -> io::Result<String> {
-    report_at(p, arg, service::elapsed_ms)
+pub(crate) fn report(p: &Paths, arg: &Path, hint: &str) -> io::Result<String> {
+    render_at(p, arg, service::elapsed_ms, hint)
 }
 
+#[cfg(test)]
 pub(super) fn report_at(p: &Paths, arg: &Path, now: impl FnOnce() -> i64) -> io::Result<String> {
+    render_at(p, arg, now, "")
+}
+
+fn render_at(p: &Paths, arg: &Path, now: impl FnOnce() -> i64, hint: &str) -> io::Result<String> {
     let module = module_dir(p, arg)?;
     let before = owner(p);
     let status_generation = stamp(&p.status());
@@ -181,7 +186,7 @@ pub(super) fn report_at(p: &Paths, arg: &Path, now: impl FnOnce() -> i64) -> io:
     } else {
         &[]
     };
-    let export = export::render(p, &cfg, &engine, &policies, sample, false, true);
+    let export = export::render(p, &cfg, &engine, &policies, sample, false, Some(hint));
     let hw = Rows::parse(&export, true).ok_or_else(invalid)?;
     let disabled = marker(module.join("disable")) || marker(module.join("remove"));
     let safe = marker(p.data.join("safemode"));

@@ -171,6 +171,25 @@ impl Node {
 pub(crate) struct Reader(File);
 
 impl Reader {
+    pub(crate) fn identity(&self) -> io::Result<Id> {
+        let id = Id::of(&self.0.metadata()?);
+        if !id.known() { return Err(invalid()); }
+        Ok(id)
+    }
+
+    // Enumerate the pinned directory, not an app-supplied path or an untrusted
+    // mirror's symlink. Names are separately allowlisted before reopening.
+    pub(crate) fn entry_names(&self, max: usize) -> io::Result<Vec<String>> {
+        let path = format!("/proc/self/fd/{}", self.0.as_raw_fd());
+        let mut names = Vec::new();
+        for (i, entry) in fs::read_dir(path)?.enumerate() {
+            if i >= max { return Err(invalid()); }
+            if let Ok(name) = entry?.file_name().into_string() { names.push(name); }
+        }
+        names.sort_unstable();
+        Ok(names)
+    }
+
     pub fn child(&self, name: &str) -> io::Result<Self> {
         open(&self.0, name, DIRECTORY).map(Self)
     }
@@ -179,6 +198,11 @@ impl Reader {
         read(&open(&self.0, name, libc::O_RDONLY)?, limit)
     }
 
+    pub fn identified(&self,name:&str)->io::Result<(i64,Option<Node>)>{
+        let f=open(&self.0,name,libc::O_RDONLY)?;
+        let value=number(&f)?;
+        Ok((value,Node::from(&f,value).ok()))
+    }
     pub fn number(&self, name: &str) -> io::Result<i64> {
         number(&open(&self.0, name, libc::O_RDONLY)?)
     }

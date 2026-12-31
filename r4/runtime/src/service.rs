@@ -42,11 +42,14 @@ impl Sampler {
         let held=gaming || d.current_scene()==Scene::FocusGap;
         let Some((c,device,identity))=d.prepare(p) else {
             self.snapshot=None;
+            self.sensors.interrupt_meter();
+            d.meter_frame(self.sensors.meter_summary());
             self.sleep_events.observe(p,None,false);
             d.sampled(p,&Input{now,..Input::default()},false)?;
             return Ok(500);
         };
         if self.snapshot!=Some(identity) {
+            if self.snapshot.is_some() { self.sensors.interrupt_meter(); }
             self.foreground.invalidate();
             self.overrides=crate::overrides::Overrides::load(p,c,device)?;
             self.idle_cycles=0;
@@ -81,6 +84,7 @@ impl Sampler {
         let category=if daily {c.category(name)} else {None};
         self.sensors.set_classified(category.is_some());
         // Monitor 已按配置和场景计算过 PSI、电量与温控，不能用另一套历史算法覆盖。
+        let meter_before=self.sensors.meter_summary();
         let mut sample=self.sensors.step_prepared(&p.root,self.parsed.as_ref(),ts,off,daily,changed);
         if game && confirmed && !has_app_mode && !off && !boot && sample.stat_power=="handback" && c.enabled("FAS_ENABLED")
             && c.opted("FAS_OBSERVE") && c.fields.get("FAS_OBSERVE")==Some("0") {
@@ -120,6 +124,13 @@ impl Sampler {
         let panel=if valid && input.screen==Some(false) && input.sample.stat_power=="off" && d.refresh_sleep(p) {
             self.foreground.dark_panel(&p.root)
         }else{None};
+        // A torn focus or invalidated generation must not credit this interval.
+        if !valid || ts<=0 || input.screen.is_none() || (!off && (game || camera || scan || focus.overlay
+            || !confirmed || changed || gaming || boot || !eligible)) {
+            self.sensors.discard_meter_interval(meter_before);
+        }
+        d.meter_frame(self.sensors.meter_summary());
+        let tick_end=mono_ms();d.cost_sample(tick_end,tick_end.saturating_sub(now));
         d.watch_panel(panel);
         d.sampled(p,&input,valid)?;
         if d.current_scene()==Scene::Recovery {return Ok(500);}
@@ -164,10 +175,19 @@ pub(crate) fn run(p:&Paths)->io::Result<()> {
             // power and config signals separately. BOOTTIME includes suspend.
             let deadline=elapsed_ms().saturating_add(i64::from(delay));
             let mut left=delay;
+            let mut merged=false;
             while !daemon.stopping() {
                 let part=left.min(1600);
                 let sleeping=daemon.sleeping();
-                daemon.idle_once(p,part)?;
+                let mask=daemon.idle_mask(p,part)?;
+                // A single-domain early signal can only be merged up to the
+                // *original* 350 ms deadline. A second event always goes full.
+                if !merged && delay==350 && mask!=0 && !sleeping && !daemon.stopping()
+                    && elapsed_ms()<deadline && !daemon.idle_changed(p)
+                    && daemon.redundant_vote(p,mask,mono_ms(),&sampler.foreground) {
+                    left=deadline.saturating_sub(elapsed_ms()).clamp(0, i64::from(part)) as i32;
+                    if left>0 {daemon.count_merge();merged=true;continue;}
+                }
                 if sleeping && !daemon.sleeping() {
                     sampler.sleep_events.observe(p,None,false);
                     break;
@@ -176,6 +196,7 @@ pub(crate) fn run(p:&Paths)->io::Result<()> {
                 // Deep sleep must exit on power even with CHG_UNCAP disabled.
                 // Reuse this sample for the cap patrol rather than probing twice.
                 let plugged=sf_sensors::charging_now(&p.root);
+                if plugged!=Some(false) {sampler.sensors.interrupt_meter();}
                 if plugged==Some(true) {sampler.sleep_events.observe(p,Some(false),true);}
                 if daemon.patrol_due(p,plugged) || daemon.idle_changed(p) {break;}
                 if !sampler.foreground.still_dark(&p.root,mono_ms()) {

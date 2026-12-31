@@ -1516,3 +1516,52 @@ fn mtk_overview_uses_combined_limit_and_valid_current_clock() -> io::Result<()> 
     contains_all(&status,&["gpu_kind=MTK","gpu_limit_hz=546000000","gpu_max=1716000000","cpu_max_khz_6=2600000","cpu_cur_khz_6=1830000"]);
     Ok(())
 }
+
+#[test]
+fn gpu_fallback_reaches_status_without_changing_control_or_legacy_exports() -> io::Result<()> {
+    let m=Mirror::new()?;
+    fs::remove_dir_all(m.0.root.join("sys/class/kgsl"))?;
+    m.put("sys/class/devfreq/kgsl-busmon/available_frequencies","1000000000 900000000")?;
+    let path="sys/class/devfreq/98760000.mali";
+    m.put(&format!("{path}/available_frequencies"),"320000000 546000000 1716000000")?;
+    m.put(&format!("{path}/cur_freq"),"320000000")?;
+    m.put(&format!("{path}/max_freq"),"546000000")?;
+    let report=||crate::api_status::report_at(&m.0,&m.0.module,||100000);
+    let frame=report()?;
+    contains_all(&frame,&["gpu_observed_hz=1716000000","gpu_observed_steps=1716000000 546000000 320000000",
+        "gpu_observed_limit_hz=546000000","gpu_cur_hz=320000000","gpu_hint=98760000.mali","gpu_ok=0","gpu_max=0","gpu_limit_hz=0"]);
+    assert!(!frame.contains("gpufreq="));
+    let old=crate::export::report(&m.0,false)?;
+    assert!(!old.contains("gpu_observed") && !old.contains("gpu_cur_hz="));
+    m.put(&format!("{path}/cur_freq"),"546000000")?;
+    let again=crate::api_status::report(&m.0,&m.0.module,"98760000.mali")?;
+    contains_all(&again,&["gpu_cur_hz=546000000","gpu_ok=0"]);
+    let skip=crate::api_status::report(&m.0,&m.0.module,"none")?;
+    assert!(!skip.contains("gpu_observed_hz="));
+    assert_eq!(crate::dispatch(&m.0,&["api-status".into(),m.0.module.as_os_str().to_owned(),"../../bad".into()]),Some(2));
+    Ok(())
+}
+
+#[test]
+fn gpu_status_has_distinct_clock_cap_and_peak() -> io::Result<()> {
+    let m=Mirror::new()?;
+    m.put(G,"600000000")?;
+    m.put(&G.replace("max_gpuclk","gpuclk"),"300000000")?;
+    let frame=crate::api_status::report_at(&m.0,&m.0.module,||100000)?;
+    contains_all(&frame,&["gpu_ok=1","gpu_cur_hz=300000000","gpu_limit_hz=600000000","gpu_max=900000000"]);
+    assert!(!frame.contains("gpu_observed_"));
+    Ok(())
+}
+
+#[test]
+fn devfreq_khz_is_diagnostic_only_even_on_a_known_path() -> io::Result<()> {
+    let m=Mirror::new()?;
+    fs::remove_dir_all(m.0.root.join("sys/class/kgsl"))?;
+    let path="sys/class/devfreq/13000000.mali";
+    m.put(&format!("{path}/available_frequencies"),"320000 546000 1716000")?;
+    m.put(&format!("{path}/cur_freq"),"320000")?;
+    m.put(&format!("{path}/max_freq"),"546000")?;
+    let frame=crate::api_status::report_at(&m.0,&m.0.module,||100000)?;
+    contains_all(&frame,&["gpu_observed_hz=1716000000","gpu_observed_limit_hz=546000000","gpu_cur_hz=320000000","gpu_ok=0"]);
+    Ok(())
+}

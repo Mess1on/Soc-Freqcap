@@ -184,6 +184,7 @@ impl Daemon {
         self.e.clear_patrol_diagnostics();
         self.gpu_before = None;
         if decision.reset_drift {
+            self.eff.invalidate();
             self.drift.iter_mut().for_each(super::drift::Drift::reset);
         }
         if decision.defer_cpu {

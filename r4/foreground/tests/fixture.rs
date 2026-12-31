@@ -173,6 +173,36 @@ fn unified_cpuset_and_task_only_downgrade() {
 }
 
 #[test]
+fn probe_costs_follow_the_existing_command_paths() {
+    let f = Fixture::new();
+    f.write(PANEL, "7");
+    f.write(POWER, "mWakefulness=Awake\n");
+    f.write(GROUP, "41\n");
+    f.write("proc/41/cmdline", "com.test.game\0");
+    f.write(WINDOW, "mCurrentFocus=Window{u0 com.test.game/.Main}\n");
+    let before = sf_foreground::query_costs();
+    let mut o = Observer::default();
+    // A game in the top cpuset is the slow path: one window probe, and the
+    // due screen update owns the only power read of that frame.
+    let first = o.sample_with_game(&f.0, 100, false, |name| name == "com.test.game");
+    assert_eq!(first.package.as_deref(), Some("com.test.game"));
+    assert!(first.confirmed && first.source == "window" && first.screen_on == Some(true));
+    let after = sf_foreground::query_costs();
+    assert!(after[0].0 > before[0].0, "window probe not counted");
+    assert!(after[2].0 > before[2].0, "power read not counted");
+    // Only true failures may be reported, and only as a subset of the calls.
+    for (calls, failures, elapsed) in after {
+        assert!(failures <= calls, "{failures} failures over {calls} calls");
+        assert!(elapsed < 1_000_000_000);
+    }
+    // Repeated reads are monotone and never consume the totals.
+    let again = sf_foreground::query_costs();
+    for (old, new) in after.iter().zip(again.iter()) {
+        assert!(new.0 >= old.0 && new.1 >= old.1 && new.2 >= old.2);
+    }
+}
+
+#[test]
 fn dark_subpatrol_checks_edges_and_revalidates_power() {
     let f = Fixture::new();
     let mut o = Observer::default();

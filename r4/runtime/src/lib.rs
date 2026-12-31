@@ -38,7 +38,7 @@ mod overrides;
 #[cfg(test)]
 mod integration;
 #[cfg(feature = "preview")]
-pub const VERSION: &str = "R1 Next";
+pub const VERSION: &str = "R1.0.1 Next";
 #[cfg(not(feature = "preview"))]
 pub const VERSION: &str = "2.6 R3 Down Only";
 
@@ -203,8 +203,15 @@ pub fn dispatch(p:&Paths,args:&[OsString])->Option<i32> {
         b"owner-status" => {let _=writeln!(out,"alive={}",u8::from(current_owner(p).is_some()));}
         b"version" => {let _=writeln!(out,"socfreqd {VERSION}");}
         b"api-status" => {
-            if args.len()!=2 {return Some(2);}
-            let Ok(text)=api_status::report(p,Path::new(&args[1])) else {return Some(3)};
+            let hint=match args {
+                [_,_] => "",
+                [_,_,hint] => match hint.to_str() {
+                    Some(s) if !s.is_empty() && s.len()<=80 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_,.".contains(&b)) => s,
+                    _ => return Some(2),
+                },
+                _=>return Some(2),
+            };
+            let Ok(text)=api_status::report(p,Path::new(&args[1]),hint) else {return Some(3)};
             if out.write_all(text.as_bytes()).and_then(|_| out.flush()).is_err() {return Some(3);}
         }
         b"status" => {

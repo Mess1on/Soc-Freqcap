@@ -3,6 +3,9 @@ use crate::fs::{decimal, invalid, now_ms, optional, Node, Root};
 use crate::{Engine, Outcome, Ownership, Row, Status};
 use std::io;
 
+mod discovery;
+pub use discovery::ObservedGpu;
+
 const LIMIT: i64 = 10_000_000_000;
 const MHZ: i64 = 1_000_000;
 const PWR: &str = "/sys/class/kgsl/kgsl-3d0/max_pwrlevel";
@@ -387,18 +390,29 @@ impl Engine {
         Ok(device)
     }
 
+    /// Bind the displayed control-layer value to the very node already read.
+    pub fn measured_gpu(&self) -> io::Result<Option<(GpuSnapshot,bool)>> {
+        Ok(self.probe_gpu()?.map(|d| {
+            let held=d.node.is_some_and(|n|self.settled(d.gpu.path,n));
+            (d.gpu,held)
+        }))
+    }
+
     pub fn gpu(&self) -> io::Result<Option<GpuSnapshot>> {
         Ok(self.probe_gpu()?.map(|d| d.gpu))
     }
 
     /// Diagnostics only. Never substitute the selected ceiling for Cur.
     pub fn gpu_cur_hz(&self, g: &GpuSnapshot) -> Option<i64> {
-        let path = if let Some(dir) = g.path.strip_suffix("/max_freq") {
-            format!("{dir}/cur_freq")
-        } else if g.path.starts_with("/sys/class/kgsl/") {
-            "/sys/class/kgsl/kgsl-3d0/gpuclk".to_owned()
-        } else { return None };
-        self.root.number(&path).ok().filter(|v| (0..=LIMIT).contains(v))
+        let current = g.path.strip_suffix("/max_freq").and_then(|dir| {
+            self.root.number(&format!("{dir}/cur_freq")).ok()
+                .filter(|v| (MHZ..=g.hw_max).contains(v))
+        });
+        current.or_else(|| {
+            if g.path.contains("kgsl") || (g.path == CLOCK && self.root.exists(PWR).unwrap_or(false)) {
+                self.adreno_live_hz(g.hw_max)
+            } else { None }
+        })
     }
 
     /// UI only. Read both MediaTek limits from one frame. The DEBUG row is

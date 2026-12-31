@@ -18,6 +18,7 @@ mod execute;
 use decision::Previous;
 pub use decision::Selector;
 mod drift;
+mod efficiency;
 mod game;
 mod history;
 mod kin;
@@ -151,7 +152,7 @@ impl Watch {
         self.stats.wakes+=1;
         let was=self.stream.backend();let lost=self.stream.lost();
         let bits=self.stream.drain();
-        if self.stream.fd()<0 || self.stream.lost()>lost || f.revents&(libc::POLLERR|libc::POLLNVAL|libc::POLLHUP)!=0 {self.fail(mono_ms(),was);}
+        if self.stream.fd()<0 || self.stream.lost()>lost || f.revents&(libc::POLLERR|libc::POLLNVAL|libc::POLLHUP)!=0 {self.fail(mono_ms(),was);return Ok(0);}
         Ok(bits)
     }
 }
@@ -162,6 +163,7 @@ pub struct Daemon {
     scene:Scene,
     e:Engine,
     events:Watch,
+    eff:efficiency::Efficiency,
     fas:sf_fas::Observer,
     controls:crate::controls::Controls,
     threads:crate::threads::Threads,
@@ -211,7 +213,7 @@ impl Daemon {
         Ok(Self {owner,controls,threads,topology,limiter:Default::default(),random:[None;16],temporary:[None;16],
             quiet:Default::default(),random_reason:"inactive",
             min_state:"off",trial:Default::default(),game_cap:None,game_pending:false,session:None,selector:Selector::default(),scene:Scene::Recovery,e:engine,
-            events:Watch::new(paths.root==std::path::Path::new("/")),fas:sf_fas::Observer::default(),stamp:None,cfg,started,tick:0,drift:Default::default(),submitted:[false;17],gpu_before:None,gpu_path:None,
+            eff:Default::default(),events:Watch::new(paths.root==std::path::Path::new("/")),fas:sf_fas::Observer::default(),stamp:None,cfg,started,tick:0,drift:Default::default(),submitted:[false;17],gpu_before:None,gpu_path:None,
             retry_handoff:!pending.is_empty(),gpu:Report::default(),gpu_request:0,cpu:[Report::default();16],
             failures:0,last_daily:None,plans:[CpuPlan::default();16],
             action:ControlAction::Handoff,history:History::default(),standby:Default::default()})
@@ -226,6 +228,7 @@ impl Daemon {
                 self.controls.reset_conflicts();
                 self.drift.iter_mut().for_each(drift::Drift::reset);
                 self.quiet.clear();
+                self.eff.invalidate();
                 self.cfg=cfg;self.stamp=Some(before);self.failures=0;self.last_daily=None;
                 self.plans=[CpuPlan::default();16];return true;
             }
@@ -269,18 +272,24 @@ impl Daemon {
         self.owner.publish(&text)?;
         Ok(text)
     }
-    pub fn idle_once(&mut self,p:&Paths,delay:i32)->io::Result<()>{
-        if self.owner.should_stop(){self.release_all(p)?;return Ok(());}
+    pub fn idle_once(&mut self,p:&Paths,delay:i32)->io::Result<()>{self.idle_mask(p,delay).map(|_|())}
+    pub(crate) fn idle_mask(&mut self,p:&Paths,delay:i32)->io::Result<u32>{
+        if self.owner.should_stop(){self.release_all(p)?;return Ok(0);}
+        let mut mask=0;
         let now=mono_ms();self.owner.heartbeat(now)?;
         if self.sleeping() {
             if !self.standby.panel.as_ref().is_some_and(|panel|panel.wait_dark(delay.clamp(0,1600))) {
                 self.end_sleep(p,"panel")?;
             } else if !self.sleep_valid(p) { self.end_sleep(p,"lease_or_power")?; }
-        } else { let _=self.events.wait(delay.clamp(0,1600))?; }
+        } else {
+            let lost=self.events.stream_lost();
+            let bits=self.events.wait(delay.clamp(0,1600))?;
+            if self.events.stream.fd()>=0 && lost==self.events.stream_lost(){ mask=bits; }
+        }
         // Pause/disable/signal require release; a lost lock must never restore.
         if !self.owner.alive(){return Err(io::ErrorKind::AlreadyExists.into());}
-        if self.owner.should_stop(){self.release_all(p)?;}
-        Ok(())
+        if self.owner.should_stop(){self.release_all(p)?;return Ok(0);}
+        Ok(mask)
     }
     pub fn uptime_ms(&self)->i64 {mono_ms().saturating_sub(self.started)}
 }

@@ -98,9 +98,13 @@ fn policy(root: &Root, id: u32) -> io::Result<Policy> {
 }
 
 fn snapshot(d: Option<&Reader>, id: u32) -> CpuSnapshot {
+    let max=d.and_then(|r| r.number("scaling_max_freq").ok()).filter(|v|(1..=MAX).contains(v));
+    snapshot_with_max(d,id,max)
+}
+fn snapshot_with_max(d: Option<&Reader>, id: u32, max_khz:Option<i64>) -> CpuSnapshot {
     let get = |name: &str| d?.number(name).ok().filter(|v| (1..=MAX).contains(v));
     CpuSnapshot {
-        id, min_khz: get("scaling_min_freq"), max_khz: get("scaling_max_freq"),
+        id, min_khz: get("scaling_min_freq"), max_khz,
         cur_khz: get("cpuinfo_cur_freq").or_else(|| get("scaling_cur_freq")),
     }
 }
@@ -209,7 +213,12 @@ impl Engine {
     }
 }
 
-fn msm_allows(text: &str, p: &Policy, current: i64) -> io::Result<()> {
+// Distinguish verified votes from broken or incomplete rows. None can
+// authorize a write. Finish parsing before classifying a veto as stable.
+fn msm_allows(text: &str, p: &Policy, current: i64, gate: &mut &'static str) -> io::Result<()> {
+    *gate = "msm_format";
+    if text.trim().is_empty() { return Err(invalid()); }
+    let mut veto = false;
     let mut seen = 0u32;
     for field in text.split_ascii_whitespace() {
         let (cpu, val) = field.split_once(':').ok_or_else(invalid)?;
@@ -221,14 +230,17 @@ fn msm_allows(text: &str, p: &Policy, current: i64) -> io::Result<()> {
         // An off-OPP vote can still round down to the observed maximum.
         if p.members & (1 << cpu) != 0 && val > 0 && val < p.hw_max
             && !p.frequencies.iter().chain(&p.boost).any(|&v| current < v && v <= val) {
-            return Err(invalid());
+            veto = true;
         }
     }
     // MSM may only expose the clusters it controls. Silence about every
     // member of this policy is not an external veto; partial coverage is
     // ambiguous and still fails closed.
     let covered = seen & p.members;
-    if covered == 0 || covered == p.members { Ok(()) } else { Err(invalid()) }
+    if covered != 0 && covered != p.members { *gate="msm_partial"; return Err(invalid()); }
+    if veto { *gate="msm_vote"; return Err(invalid()); }
+    *gate="-";
+    Ok(())
 }
 
 const HEADER: &str = "req, index, timestamp, cluster, pid, larget_min, smallest_max, min, max, max_cluster, comm, utc, stack";
@@ -290,7 +302,7 @@ enum Evidence {
 }
 
 /// Neither the monitor nor MSM supplies a restore value. They can only veto.
-fn evidence(root: &Root, p: &Policy, current: i64, off: bool, gate: &mut &'static str) -> io::Result<Evidence> {
+fn evidence(root: &Root, p: &Policy, current: i64, off: bool, gate: &mut &'static str, veto: &mut Option<String>) -> io::Result<Evidence> {
     *gate="source_io";
     let msm = match optional(root.text(MSM[0], 1023))? {
         Some(t) => Some(t),
@@ -306,8 +318,9 @@ fn evidence(root: &Root, p: &Policy, current: i64, off: bool, gate: &mut &'stati
         return Err(invalid());
     }
     if let Some(text) = msm {
-        *gate="msm_vote_or_format";
-        msm_allows(&text, p, current)?;
+        let ok=msm_allows(&text,p,current,gate);
+        if *gate=="msm_vote" { *veto=Some(text); }
+        ok?;
     }
     if !monitor {
         return Ok(Evidence::Unmonitored);
@@ -509,6 +522,7 @@ impl Engine {
         }
         let path = max_path(id);
         let index = id as usize;
+        self.vote_nodes[index]=None;
         self.cpu_gate[index]="-";
         self.observed_max[index]=None;
         let node = match self.root.node(&path) {
@@ -548,10 +562,12 @@ impl Engine {
         }
         if floor(&self.root, &p, node, base, goal, park).is_err() {
             self.samples[index] = None;
+            self.cpu_gate[index]="floor";
             return result(Status::Floor);
         }
         if !node.writable() {
             self.samples[index] = None;
+            self.cpu_gate[index]="locked";
             return result(Status::Locked);
         }
         let now = now_ms();
@@ -563,8 +579,10 @@ impl Engine {
         let off = self.screen_off;
         let proof = if matches!(owner, super::Ownership::New) && node.raw != p.hw_max {
             let mut why="-";
-            let Ok(proof) = evidence(&self.root, &p, node.raw, off, &mut why) else {
+            let mut veto=None;
+            let Ok(proof) = evidence(&self.root, &p, node.raw, off, &mut why, &mut veto) else {
                 self.cpu_gate[index]=why;
+                self.vote_nodes[index]=veto.map(|text|(node,text));
                 self.samples[index] = None;
                 return result(Status::Pending);
             };
@@ -584,13 +602,64 @@ impl Engine {
                 return Err(invalid());
             }
             if let Some(expected) = proof {
-                if evidence(root, &p, node.raw, off, &mut "-")? != expected {
+                if evidence(root, &p, node.raw, off, &mut "-",&mut None)? != expected {
                     return Err(invalid());
                 }
             }
             floor(root, &p, node, base, goal, park)
         })?;
         self.outcome(&path, node, goal, submitted, Some)
+    }
+}
+
+impl Engine {
+    /// For diagnostics, not permission to change a node. The journal must
+    /// contain a settled request, on this boot and this exact node. A matching
+    /// number alone is not ownership (nor proof of the counterfactual gain).
+    pub(crate) fn settled(&self,path:&str,node:Node)->bool {
+        let Some(row)=self.journal.get(path) else {return false};
+        row.boot.is_some() && row.boot==self.journal.boot && row.until==0 && row.wanted==node.raw
+            && row.observe(node)==crate::ledger::Observation::Owned
+    }
+
+    /// Reuse the existing readback descriptor for ownership; never open a
+    /// second Max or confuse identical values on a replacement inode.
+    pub fn measured_policies(&self, held:&mut u32)->io::Result<(Vec<Policy>,Vec<CpuSnapshot>)> {
+        *held=0;
+        let mut states=Vec::with_capacity(2);
+        let policies=self.scan_policies(|d,id| {
+            let state=if self.owns_cpu_request(id) {
+                let max=d.identified("scaling_max_freq").ok().map(|(raw,node)|{
+                    if node.is_some_and(|n|self.settled(&max_path(id),n)){*held|=1<<id;}
+                    raw
+                }).filter(|v|(1..=MAX).contains(v));
+                snapshot_with_max(Some(d),id,max)
+            }else{snapshot(Some(d),id)};
+            states.push(state)
+        })?;
+        Ok((policies,states))
+    }
+
+    /// Recheck an unsolicited hint, not a periodic safety check. Only a
+    /// *continuing veto*, on an unowned node, can save an early full cycle.
+    /// If the old vote stops vetoing, this frame grants no write: the caller
+    /// must go through the original owner, floor, FQM and two-sample checks.
+    pub fn same_vote_veto(&self, id:u32, max:i64, members:u32) -> bool {
+        let Some(Some((old,text))) = self.vote_nodes.get(id as usize) else {return false};
+        if old.raw != max || self.owns_cpu_request(id) {return false;}
+        let Ok(node) = self.root.node(&max_path(id)) else {return false};
+        if node != *old {return false;}
+        let Ok(p) = policy(&self.root,id) else {return false};
+        if p.members != members || p.frequencies.is_empty() {return false;}
+        // No FQM dump on this path. A changed or missing MSM row always
+        // returns to the full policy evaluation, even under a continuing veto.
+        let latest=match optional(self.root.text(MSM[0],1023)) {
+            Ok(Some(s))=>s,
+            Ok(None)=>match self.root.text(MSM[1],1023){Ok(s)=>s,Err(_)=>return false},
+            Err(_)=>return false,
+        };
+        let mut gate="-";
+        latest==*text && msm_allows(&latest,&p,max,&mut gate).is_err() && gate=="msm_vote"
     }
 }
 

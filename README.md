@@ -17,9 +17,15 @@
 Soc-Freqcap 可分别限制各 CPU 簇和 GPU 的最高频率。当名单内的游戏或标记为「满血」的应用进入前台时，模块撤回自己设置的上限，将调度交还系统。
 
 > [!IMPORTANT]
-> 本页介绍 **R1 Next**。设置方法见 [FAS 帧感调频](docs/reference/fas.md)和[深度睡眠与频率上限](docs/guide/deep-sleep.md)。
+> 当前源码为 **R1.0.1 Next**（模块 2601231、App 26019）。下方为上一个已发布版本；新源码不等于线上 OTA。设置方法见 [FAS 帧感调频](docs/reference/fas.md)和[深度睡眠与频率上限](docs/guide/deep-sleep.md)。
 
 **R1 Next 下载**：[夸克网盘](https://pan.quark.cn/s/6ac60896e81f) · [GitHub 发布页](https://github.com/Mess1on/Soc-Freqcap/releases/tag/r1-next)。完整 ZIP 已包含配套 App。
+
+## R1.0.1 Next 源码更新
+
+- 增加只读 GPU 频点探测、实时频率和档数；候选节点不授予写入能力。
+- 仅对重复、确认未持有的同域 MSM 投票事件合并提前巡检，不延后常规截止时间。
+- 配套 App 统计页展示限频归属、守护开销与有效放电能量估算；限频策略展示本机预设落档。估算值不是节电率，未更改默认频率。
 
 ## 主要功能
 
@@ -97,9 +103,9 @@ sh gradlew --no-daemon \
 
 </details>
 
-## R1 Next 构建与验收
+## R1.0.1 Next 构建与验收
 
-[模块描述](module.prop)和[预览打包配置](rust/ci/bundle.py)对应 **R1 Next**。安装后用 `socfreqd version` 核对实际版本。预览构建使用 JDK 21、Android SDK 37、Gradle 9.6.1、AGP 9.3.1、Kotlin 2.4.10 和 Compose Multiplatform 1.11.1；控制端保留 COUI 17 与液态玻璃两种渲染器，共用同一套配置和 Kin 授权逻辑。
+[模块描述](module.prop)和[预览打包配置](rust/ci/bundle.py)对应 **R1.0.1 Next**。安装后用 `socfreqd version` 核对实际版本。预览构建使用 JDK 21、Android SDK 37、Gradle 9.6.1、AGP 9.3.1、Kotlin 2.4.10 和 Compose Multiplatform 1.11.1；控制端保留 COUI 17 与液态玻璃两种渲染器，共用同一套配置和 Kin 授权逻辑。
 
 - R4 守护从白名单 Rust 源码直接构建，不链接项目自有 C。冻结的 C 对照实现和迁移台架保存在 [`legacy/c-reference`](https://github.com/Mess1on/Soc-Freqcap/tree/legacy/c-reference)，用于历史复核，不属于 main 生产构建。
 - FAS 由同一个 Rust 守护采样和执行，不引入独立帧探针。高级选项只有目标帧率微调（‰）、实时修正、余量偏移（MHz）。

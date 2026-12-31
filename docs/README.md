@@ -2,7 +2,7 @@
 
 [项目首页](../README.md) · [安装与升级](../README.md#安装与升级) · [Android 控制端](https://github.com/Mess1on/Soc-Freqcap-APP) · [更新日志](../CHANGELOG.md)
 
-**当前版本：R1 Next。** 使用时以设备上 `socfreqd version` 的输出和 `module.prop` 校验为准。旧版 WebUI 入口和实验参数不一定适用于原生 App。
+**当前版本：R1.0.1 Next。** 使用时以设备上 `socfreqd version` 的输出和 `module.prop` 校验为准。旧版 WebUI 入口和实验参数不一定适用于原生 App。
 
 ## 使用指南
 

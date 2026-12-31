@@ -102,6 +102,10 @@ impl Screen {
 
     pub fn deep_idle(&self) -> bool { self.deep && self.on == Some(false) }
 
+    pub fn stable_lit(&self) -> bool {
+        self.on==Some(true) && self.last_raw==Some(true) && self.selected.is_some() && self.mismatch==0
+    }
+
     pub fn changed(&self, root: &Root) -> bool {
         self.selected.as_ref().is_some_and(|path| read(root, path) != self.last_raw)
     }

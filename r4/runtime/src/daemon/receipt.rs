@@ -61,6 +61,7 @@ pub(super) struct Receipt<'a> {
     dropped: u64,
     standby_enabled: bool,
     sleeping: bool,
+    eff: &'a super::efficiency::Efficiency,
 }
 
 impl Daemon {
@@ -90,7 +91,11 @@ impl Daemon {
         } else {
             self.random_reason
         };
-        let (policies, states) = self.e.patrol_snapshot()?;
+        let daily_metrics=self.scene==Scene::Normal && input.confirmed && input.screen==Some(true)
+            && !input.camera && !input.frame.camera && !input.boot && !input.sample.charging
+            && input.package.as_deref().is_some_and(|name|!self.cfg.is_game(name));
+        let mut settled=0;
+        let (policies, states) = self.e.measured_policies(&mut settled)?;
         let all_busy = self.cfg.cpumax_random_evidence == RandomEvidence::Required
             && self.action == ControlAction::Apply
             && ev == "ok"
@@ -110,6 +115,7 @@ impl Daemon {
             if !policies.iter().any(|p| p.id as usize == id) {
                 self.drift[id].reset();
                 self.e.take_patrol_max(id);
+                self.eff.missing(id);
             }
         }
         for (p, state) in policies.iter().zip(states) {
@@ -172,6 +178,11 @@ impl Daemon {
                 self.submitted[id],
                 observed,
             );
+            let journal=self.e.owns_cpu_request(p.id);
+            self.eff.observe(observed,daily_metrics && active && self.action==ControlAction::Apply,id,super::efficiency::Evidence{
+                goal,effective:max,result,gate,members:p.members,journal,
+                confirmed:journal && max==goal && settled & (1 << id) != 0,
+            });
             rows.push(Cpu {
                 id: p.id,
                 state,
@@ -182,7 +193,8 @@ impl Daemon {
                 report: self.cpu[id],
             });
         }
-        let gpu = self.e.gpu().ok().flatten();
+        let (gpu,gpu_held)=self.e.measured_gpu().ok().flatten()
+            .map_or((None,false),|(g,held)|(Some(g),held));
         let measured = gpu.as_ref().and_then(|x| x.max_hz).unwrap_or(0);
         let goal = if active { self.gpu.goal } else { 0 };
         let request = if active { self.gpu_request } else { 0 };
@@ -209,6 +221,7 @@ impl Daemon {
         if self.gpu_path != path {
             self.drift[16].reset();
             self.gpu_path = path;
+            self.eff.missing(16);
         }
         let before = self
             .gpu_before
@@ -237,6 +250,13 @@ impl Daemon {
             || gpu.is_none()
             || matches!(result, "pending" | "unconfirmed" | "invalid");
         let kin = self.sample_kin(paths, input, &policies, &rows, gpu.as_ref(), blocked);
+        self.eff.queries=sf_foreground::query_costs();
+        let journal=self.e.owns_gpu_request();
+        self.eff.observe(observed,daily_metrics && active && self.action==ControlAction::Apply,16,super::efficiency::Evidence{
+            goal,effective:measured,result,gate:"-",members:gpu_backend,journal,
+            confirmed:journal && measured==goal && gpu_held,
+        });
+        self.eff.eligible=daily_metrics && self.allow_coalescing(input,restoring) && journal_ok;
         let gpu = Gpu {
             goal,
             request,
@@ -277,6 +297,7 @@ impl Daemon {
             dropped: self.history.dropped,
             standby_enabled: self.standby.limits.enabled,
             sleeping: self.sleeping(),
+            eff: &self.eff,
         })
     }
 }
@@ -293,7 +314,7 @@ impl Receipt<'_> {
             active,
             ..
         } = *self;
-        let mut out = String::with_capacity(4096);
+        let mut out = String::with_capacity(4608);
         let _ = writeln!(out, "snapshot_seq={}\nsnapshot_ms={observed}", self.tick);
         let pkg = input
             .package
@@ -460,6 +481,8 @@ impl Receipt<'_> {
             .append(&mut out, None, self.action, measured, result);
         if out.len() > LIMIT {
             out.truncate(legacy_len);
+        } else {
+            self.eff.render(&mut out);
         }
         out
     }

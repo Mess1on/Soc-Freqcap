@@ -115,3 +115,63 @@ fn kin_inheritance_is_the_envelope_not_the_current_override() {
     assert!(sf_sensors::kin_curves([domains[1], domains[0]], 500).is_none());
     assert!(sf_sensors::kin_curves(domains, 1001).is_none());
 }
+
+#[test]
+fn meter_stays_independent_and_marks_boundaries() {
+    let root = mirror();
+    let mut m = Monitor::default();
+    assert_eq!(m.meter_summary(), sf_sensors::MeterSummary::default());
+    let auto = "BATT_CURRENT_UNIT=auto\n";
+    let _ = m.step(&root, auto, 1000, false, true, false);
+    assert_eq!(m.meter_summary().state, "uncalibrated");
+    let _ = m.step(&root, auto, 6000, false, true, false);
+    let sum = m.meter_summary();
+    assert_eq!((sum.state, sum.on_ms, sum.on_mj, sum.gaps), ("uncalibrated", 0, 0, 0));
+    let ua = "BATT_CURRENT_UNIT=ua\n";
+    let _ = m.step(&root, ua, 11000, false, true, false);
+    let sum = m.meter_summary();
+    assert_eq!((sum.state, sum.gaps), ("gap", 1));
+    let _ = m.step(&root, ua, 16000, false, true, false);
+    let sum = m.meter_summary();
+    assert_eq!((sum.state, sum.on_ms, sum.on_mj, sum.gaps), ("on", 5000, 10000, 1));
+    let _ = m.step(&root, ua, 21000, true, true, false);
+    let sum = m.meter_summary();
+    assert_eq!((sum.state, sum.on_ms, sum.off_ms, sum.gaps), ("off", 5000, 0, 2));
+    let _ = m.step(&root, ua, 26000, true, true, false);
+    let sum = m.meter_summary();
+    assert_eq!((sum.state, sum.off_ms, sum.off_mj, sum.gaps), ("off", 5000, 10000, 2));
+    let _ = m.step(&root, ua, 31000, false, false, false);
+    let sum = m.meter_summary();
+    assert_eq!((sum.state, sum.on_ms, sum.off_ms, sum.gaps), ("unknown", 5000, 5000, 3));
+    let _ = m.step(&root, ua, 36000, false, false, false);
+    let sum = m.meter_summary();
+    assert_eq!((sum.state, sum.on_ms, sum.off_ms, sum.gaps), ("unknown", 5000, 5000, 3));
+    let _ = m.step(&root, "BAD=\0", 41000, false, true, false);
+    let sum = m.meter_summary();
+    assert_eq!((sum.state, sum.on_ms, sum.off_ms, sum.gaps), ("gap", 5000, 5000, 4));
+    let _ = m.step(&root, ua, 46000, false, true, false);
+    let sum = m.meter_summary();
+    assert_eq!((sum.state, sum.on_ms, sum.off_ms, sum.gaps), ("warmup", 5000, 5000, 4));
+    let _ = m.step(&root, ua, 51000, false, true, false);
+    let sum = m.meter_summary();
+    assert_eq!((sum.state, sum.on_ms, sum.on_mj, sum.gaps), ("on", 10000, 20000, 4));
+}
+
+#[test]
+fn strict_meter_uses_the_slow_cadence_and_invalidates_without_affecting_policy() {
+    let root=mirror();
+    let cfg="BATT_CURRENT_UNIT=ua\n";
+    let mut m=Monitor::default();
+    for t in [1000,1100,1600,2500,5999] {m.step(&root,cfg,t,false,true,false);}
+    let start=m.meter_summary();
+    assert_eq!((start.on_ms,start.on_mj),(0,0));
+    for t in [6000,11000] {m.step(&root,cfg,t,false,true,false);}
+    let s=m.meter_summary();
+    assert_eq!((s.on_ms,s.on_mj),(10000,20000));
+    m.discard_meter_interval(start);
+    let gap=m.meter_summary();
+    assert_eq!((gap.on_ms,gap.on_mj,gap.state),(0,0,"gap"));
+    let after=m.step(&root,cfg,16000,false,true,false);
+    assert_eq!(after.power_mw,2000);
+    assert_eq!(m.meter_summary().on_mj,0);
+}

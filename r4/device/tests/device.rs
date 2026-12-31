@@ -725,3 +725,123 @@ fn stale_cpuinfo_peak_falls_back_to_a_live_policy_sample_not_the_limit() -> io::
     assert_eq!(e.cpu_display(6)?.cur_khz, Some(2600000));
     Ok(())
 }
+
+#[test]
+fn display_fallback_ignores_bus_devices_and_never_grants_writes() -> io::Result<()> {
+    let f = Fixture::new()?;
+    for name in ["kgsl-busmon", "gpu-bwmon", "mali-memlat", "gpu-ddr", "ufshci", "gpufreq_core"] {
+        f.put(&format!("sys/class/devfreq/{name}/available_frequencies"),"1100000000 900000000")?;
+    }
+    let mut e = f.engine()?;
+    assert!(e.gpu_observe("").is_none());
+    let base = "sys/class/devfreq/19a00000.mali";
+    f.put(&format!("{base}/available_frequencies"),"300000 600000,900000 300000")?;
+    f.put(&format!("{base}/cur_freq"),"300000")?;
+    f.put(&format!("{base}/max_freq"),"600000")?;
+    let observed=e.gpu_observe("").unwrap();
+    assert_eq!(observed.steps,[900000000,600000000,300000000]);
+    assert_eq!(observed.current_hz,Some(300000000));
+    assert_eq!(observed.limit_hz,Some(600000000));
+    assert!(e.gpu()?.is_none());
+    assert_eq!(e.apply_gpu(300000000)?.status,Status::Unsupported);
+    assert_eq!(f.read(&format!("{base}/max_freq"))?,"600000");
+    assert!(!f.0.join(JOURNAL).exists());
+    f.put(&format!("{base}/cur_freq"),"600000")?;
+    assert_eq!(e.gpu_observe(&observed.hint).unwrap().current_hz,Some(600000000));
+    assert!(e.gpu_observe("none").is_none());
+    fs::rename(f.0.join(base),f.0.join("sys/class/devfreq/98000000.gpu"))?;
+    assert_eq!(e.gpu_observe(&observed.hint).unwrap().hint,"98000000.gpu");
+    f.put(&format!("{base}/available_frequencies"),"300000000 600000000")?;
+    assert!(e.gpu_observe("").is_none());
+    Ok(())
+}
+
+#[test]
+fn alternate_mtk_dump_preserves_domain_identity() -> io::Result<()> {
+    for path in ["gpu_working_opp_table","gpufreq_opp_dump"] {
+        let f=Fixture::new()?;
+        f.put(&format!("proc/gpufreqv2/{path}"),"[00] freq = 1716000, volt = 9\n[05] freq = 546000, volt = 6\n")?;
+        f.put("proc/gpufreqv2/limit_table","current_ceiling: 5\n")?;
+        let e=f.engine()?;
+        let v=e.gpu_observe("").unwrap();
+        assert_eq!(v.steps,[1716000000,546000000]);
+        assert_eq!((v.current_hz,v.limit_hz),(None,None));
+        let d="sys/class/devfreq/12345678.immortalis";
+        f.put(&format!("{d}/available_frequencies"),"1716000000 640000000")?;
+        f.put(&format!("{d}/cur_freq"),"546000000")?;
+        f.put(&format!("{d}/max_freq"),"1716000000")?;
+        assert!(e.gpu_peer("",&v.steps).is_none());
+        f.put(&format!("{d}/available_frequencies"),"1716000000 546000000")?;
+        let v=e.gpu_observe("").unwrap();
+        assert_eq!((v.current_hz,v.limit_hz),(Some(546000000),Some(1716000000)));
+        assert!(e.gpu()?.is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn kgsl_current_fallback_never_substitutes_peak_or_limit() -> io::Result<()> {
+    let f=Fixture::new()?;
+    f.put(&format!("{KGSL}/gpu_available_frequencies"),"1100000000 389000000 222000000")?;
+    f.put(&format!("{KGSL}/max_gpuclk"),"389000000")?;
+    let e=f.engine()?;
+    let g=e.gpu()?.unwrap();
+    assert_eq!(e.gpu_cur_hz(&g),None);
+    f.put(&format!("{KGSL}/gpu_cur_freq"),"222000000")?;
+    assert_eq!(e.gpu_cur_hz(&g),Some(222000000));
+    f.put(&format!("{KGSL}/gpuclk"),"389000000")?;
+    assert_eq!(e.gpu_cur_hz(&g),Some(389000000));
+    f.put(&format!("{KGSL}/gpuclk"),"0")?;
+    f.put(&format!("{KGSL}/gpu_cur_freq"),"9999999999")?;
+    assert_eq!(e.gpu_cur_hz(&g),None);
+    Ok(())
+}
+
+#[test]
+fn diagnostic_hints_cannot_follow_a_mirror_link_or_escape_devfreq() -> io::Result<()> {
+    let f=Fixture::new()?;
+    f.put("secret/available_frequencies","700000000 800000000")?;
+    fs::create_dir_all(f.0.join("sys/class/devfreq"))?;
+    symlink(f.0.join("secret"),f.0.join("sys/class/devfreq/mali"))?;
+    let e=f.engine()?;
+    for hint in ["", "mali", "../../../secret", "/proc", "../gpu"] {
+        assert!(e.gpu_observe(hint).is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn passive_receipts_never_adopt_equal_limits_or_replacement_inodes() -> io::Result<()> {
+    let f = Fixture::cpu()?;
+    let mut e = f.engine()?;
+    let mut held = u32::MAX;
+    e.measured_policies(&mut held)?;
+    assert_eq!(held, 0);
+    assert!(e.apply_cpu(0, 2227200)?.submitted);
+    e.measured_policies(&mut held)?;
+    assert_eq!(held, 1);
+    fs::rename(f.0.join(MAX0),f.0.join("retired"))?;
+    f.put(MAX0,"2227200")?;
+    e.measured_policies(&mut held)?;
+    assert_eq!(held, 0);
+    assert_eq!(f.read(MAX0)?,"2227200");
+    Ok(())
+}
+
+#[test]
+fn msm_reason_and_veto_are_non_authorizing() -> io::Result<()> {
+    let f=Fixture::cpu()?;
+    let mut e=f.engine()?;
+    for (raw,reason) in [("6:4396800 7:4396800","msm_vote"),("6:4400000 7:0 broken","msm_format"),
+        ("6:4396800","msm_partial"),("6:4396800 6:4396800","msm_format"),("","msm_format")] {
+        f.put(MSM,raw)?;
+        let outcome=e.apply_cpu(6,2112000)?;
+        assert_eq!(outcome.status,Status::Pending);
+        assert_eq!(e.cpu_gate(6),reason);
+        assert_eq!(e.same_vote_veto(6,4396800,192),reason=="msm_vote");
+        assert!(!e.same_vote_veto(6,4396800,64));
+        assert!(!outcome.submitted && !e.owns_cpu_request(6));
+        assert_eq!(f.read(MAX6)?.trim(),"4396800");
+    }
+    Ok(())
+}

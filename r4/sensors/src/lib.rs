@@ -15,7 +15,7 @@ mod smart;
 mod acquire;
 
 pub use model::kin_curves;
-pub use energy::charging_now;
+pub use energy::{charging_now, MeterSummary};
 use config::Config;
 use read::{Pressure, Root};
 use std::path::{Path, PathBuf};
@@ -134,9 +134,11 @@ impl Sample {
 /// Parsed once per accepted config generation. No sampled values or
 /// permissions are cached. The caller must invalidate on any input change.
 #[derive(Clone)]
-pub struct Prepared(Config);
+pub struct Prepared(Config, energy::MeterUnit);
 impl Prepared {
-    pub fn parse(raw:&str)->Option<Self> {Config::parse(raw).map(Self)}
+    pub fn parse(raw:&str)->Option<Self> {
+        Config::parse(raw).map(|config| Self(config, energy::MeterUnit::parse(raw)))
+    }
 }
 
 /// One instance per daemon. Replacing the root starts an independent session.
@@ -151,6 +153,7 @@ pub struct Monitor {
     thermal: adapt::Thermal,
     adapt: adapt::Adapt,
     energy: energy::Energy,
+    meter: energy::Meter,
     smart: smart::Smart,
     sampler: acquire::Sampler,
     category: Option<bool>,
@@ -161,6 +164,13 @@ impl Monitor {
     /// APP_PROFILE's R3 catch-all classifies a daily foreground as non-game.
     pub fn set_classified(&mut self, classified: bool) {
         self.category = Some(classified);
+    }
+
+    /// Independent passive meter view; never feeds policy inputs.
+    pub fn interrupt_meter(&mut self) { self.meter.gap(); }
+    pub fn discard_meter_interval(&mut self, previous:MeterSummary) { self.meter.reject(previous); }
+    pub fn meter_summary(&self) -> MeterSummary {
+        self.meter.summary()
     }
 
     /// Handback normally caches temperature and skips vendor ceilings. An
@@ -186,13 +196,31 @@ impl Monitor {
     pub fn step_prepared(&mut self, root:&Path, prepared:Option<&Prepared>, now_ms:i64,
                          screen_off:bool, daily:bool, fg_changed:bool)->Sample {
         let mut s = Sample::default();
-        let (Some(fs), Some(Prepared(c))) = (Root::new(root), prepared) else {
-            *self = Self::default();
-            return s;
+        let (fs, c, unit) = match (Root::new(root), prepared) {
+            (Some(fs), Some(Prepared(c, unit))) => (fs, c, *unit),
+            _ => {
+                let same = self.path == root;
+                let meter = std::mem::take(&mut self.meter);
+                *self = if same { Self { path: root.to_owned(), ..Self::default() } }
+                    else { Self::default() };
+                if same {
+                    let mut meter = meter;
+                    meter.gap();
+                    self.meter = meter;
+                }
+                return s;
+            }
         };
         let classified = self.category.take().unwrap_or(c.app_profile);
         if self.path != root || now_ms < self.last {
+            let same = self.path == root;
+            let meter = std::mem::take(&mut self.meter);
             *self = Self { path: root.to_owned(), ..Self::default() };
+            if same {
+                let mut meter = meter;
+                meter.gap();
+                self.meter = meter;
+            }
         }
         if now_ms < 0 { return s; }
         let now = now_ms / 1000;
@@ -218,7 +246,7 @@ impl Monitor {
         // psi_pct remains the validity marker (-1) and the legacy rounded metric.
         s.avg10x100 = pressure.map_or(0, |p| p.avg);
         s.psi_pct = pressure.map_or(-1, Pressure::percent);
-        self.energy.tick(&fs, c, now_ms, screen_off, daily, &mut s);
+        self.energy.tick(&fs, c, now_ms, (screen_off,daily), &mut s, (&mut self.meter,unit));
         self.adapt.tick(c, now, active, pressure, &mut s);
         if edge { self.smart.strategy(c.smart); self.sampler = acquire::Sampler::default(); }
         let input = smart::Context {

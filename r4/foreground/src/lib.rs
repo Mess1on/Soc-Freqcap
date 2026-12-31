@@ -58,6 +58,10 @@ impl Observer {
     pub fn set_acc(&mut self, enabled: bool) {
         if self.ignore_acc == enabled { self.ignore_acc = !enabled; self.invalidate(); }
     }
+    pub fn stable_lit(&self, root:&Path) -> bool {
+        self.previous.as_ref().is_some_and(|s|s.top.clean().is_some() && (s.hint.is_none() || s.agreed().is_some()))
+            && self.screen.stable_lit() && !self.changed(root)
+    }
     pub fn changed(&self, root: &Path) -> bool {
         let Ok(root) = Root::new(root) else { return true };
         if self.root != Some(root.id) || self.screen.changed(&root) { return true; }
@@ -116,3 +120,14 @@ impl Observer {
 }
 
 pub use screen::DarkPanel;
+
+/// Stage-B cost totals for the out-of-process foreground queries, in the
+/// fixed order `[Window, Input, Power, other (camera AppOps)]`. Each entry is
+/// `(calls, failures including timeouts, elapsed milliseconds)` accumulated
+/// over the lifetime of this process. It only reports what the existing query
+/// paths already did: no extra command, file, log, thread, wakeup or network,
+/// no package name, a single monotonic clock read per query, and 12 counters
+/// (96 bytes) of fixed memory. A call is one guarded query attempt, including
+/// attempts refused before spawning; failures never exceed calls. Reading it
+/// does not reset or consume anything, and it never feeds a decision.
+pub fn query_costs() -> [(u64, u64, u64); 4] { query::costs() }

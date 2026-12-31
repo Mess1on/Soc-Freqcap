@@ -3,6 +3,284 @@
 use crate::{config::Config, read::Root, Sample};
 
 const BAT: &str = "sys/class/power_supply/battery";
+const MAX_TRAPEZOID_MS: i64 = 10_000;
+const MAX_GAUGE_MS: i64 = 43_200_000;
+const MAX_CURRENT_UA: i64 = 20_000_000;
+const MAX_CURRENT_MA: i64 = 20_000;
+
+/// Independent passive whole-device energy view. Time and energy only grow
+/// for a bucket whose continuity and units were proven; missing readings are
+/// not zero, and charging or non-daily paths are never reported as `on`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MeterSummary {
+    pub on_ms: u64,
+    pub off_ms: u64,
+    pub on_mj: u64,
+    pub off_mj: u64,
+    pub gaps: u64,
+    pub state: &'static str,
+}
+
+impl Default for MeterSummary {
+    fn default() -> Self {
+        Self { on_ms: 0, off_ms: 0, on_mj: 0, off_mj: 0, gaps: 0, state: "warmup" }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MeterUnit { Microamps, Milliamps, Uncalibrated, Conflict }
+
+impl MeterUnit {
+    /// Only an explicit, non-conflicting ua/ma value calibrates the meter.
+    /// `auto`, a missing key, an unknown value or conflicting duplicates do not.
+    pub(crate) fn parse(raw: &str) -> Self {
+        if raw.len() > 256 * 1024 || raw.contains('\0') { return Self::Uncalibrated; }
+        let mut seen = None;
+        let mut conflict = false;
+        for line in raw.split('\n') {
+            let line = line.trim_start_matches(|c: char| c.is_ascii_whitespace());
+            let Some((key, value)) = line.split_once('=') else { continue };
+            if key.starts_with('#') || key.len() > 40 || key != "BATT_CURRENT_UNIT" { continue; }
+            let value = value.trim();
+            let unit = if value.eq_ignore_ascii_case("ua") {
+                Self::Microamps
+            } else if value.eq_ignore_ascii_case("ma") {
+                Self::Milliamps
+            } else {
+                Self::Uncalibrated
+            };
+            match seen {
+                None => seen = Some(unit),
+                Some(previous) if previous != unit => conflict = true,
+                _ => {}
+            }
+        }
+        if conflict { Self::Conflict } else { seen.unwrap_or(Self::Uncalibrated) }
+    }
+
+    fn trusted(self) -> bool {
+        matches!(self, Self::Microamps | Self::Milliamps)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase { On, Off, Charging, Unknown, Other }
+
+#[derive(Clone, Copy)]
+struct Observation {
+    now: i64,
+    phase: Phase,
+    unit: MeterUnit,
+    power_mw: Option<i64>,
+    voltage_uv: Option<i64>,
+    charge_uah: Option<i64>,
+}
+
+impl Observation {
+    fn measurable(&self) -> bool {
+        self.power_mw.is_some()
+            || (self.charge_uah.is_some() && self.voltage_uv.is_some())
+    }
+}
+
+fn valid_voltage(voltage_uv: Option<i64>) -> Option<i64> {
+    voltage_uv.filter(|&value| (2_500_000..=10_000_000).contains(&value))
+}
+
+fn trusted_power(raw_ua: Option<i64>, voltage_uv: Option<i64>, unit: MeterUnit) -> Option<i64> {
+    let voltage = valid_voltage(voltage_uv)?;
+    let raw = raw_ua?;
+    let magnitude = raw.checked_abs()?;
+    let (scale, limit) = match unit {
+        MeterUnit::Microamps => (1_000_000_000_i128, MAX_CURRENT_UA),
+        MeterUnit::Milliamps => (1_000_000_i128, MAX_CURRENT_MA),
+        _ => return None,
+    };
+    if magnitude == 0 || magnitude > limit { return None; }
+    i64::try_from(i128::from(magnitude) * i128::from(voltage) / scale).ok().filter(|mw| *mw>0)
+}
+
+fn trapezoid_mj(previous: &Observation, current: &Observation, dt: i64) -> Option<u64> {
+    let (a, b) = (previous.power_mw?, current.power_mw?);
+    if a <= 0 || b <= 0 || dt <= 0 { return None; }
+    let total = (i128::from(a) + i128::from(b)) * i128::from(dt) / 2000;
+    u64::try_from(total).ok()
+}
+
+fn gauge_mj(previous: &Observation, current: &Observation, dt: i64) -> Option<u64> {
+    let (before, after) = (previous.charge_uah?, current.charge_uah?);
+    let (v0, v1) = (previous.voltage_uv?, current.voltage_uv?);
+    if before <= 0 || after <= 0 || dt <= 0 { return None; }
+    let delta = before.checked_sub(after)?;
+    if delta <= 0 { return None; }
+    // Same sanity bound as the standby counter: 3 A plus small slack.
+    let ceiling = 2_000_i64.saturating_add(dt.saturating_mul(3_000) / 3_600);
+    if delta > ceiling { return None; }
+    let average_uv = (i128::from(v0) + i128::from(v1)) / 2;
+    // uAh * uV * 3.6 / 1e6 = mJ.
+    let total = i128::from(delta) * average_uv * 36 / 10_000_000;
+    u64::try_from(total).ok()
+}
+
+pub(crate) struct Meter {
+    anchor: Option<Observation>,
+    on_ms: u64,
+    off_ms: u64,
+    on_mj: u64,
+    off_mj: u64,
+    gaps: u64,
+    state: &'static str,
+}
+
+impl Default for Meter {
+    fn default() -> Self {
+        Self { anchor: None, on_ms: 0, off_ms: 0, on_mj: 0, off_mj: 0, gaps: 0, state: "warmup" }
+    }
+}
+
+impl Meter {
+    pub(crate) fn summary(&self) -> MeterSummary {
+        MeterSummary {
+            on_ms: self.on_ms, off_ms: self.off_ms,
+            on_mj: self.on_mj, off_mj: self.off_mj,
+            gaps: self.gaps, state: self.state,
+        }
+    }
+
+    /// A caller-observed discontinuity (invalid config/root or a reset clock).
+    /// Totals are retained, the baseline is discarded and the boundary counts
+    /// once even while it remains open.
+    pub(crate) fn reject(&mut self, previous:MeterSummary){
+        self.on_ms=previous.on_ms;self.off_ms=previous.off_ms;
+        self.on_mj=previous.on_mj;self.off_mj=previous.off_mj;
+        self.state=previous.state;self.gaps=previous.gaps;self.gap();
+    }
+    pub(crate) fn gap(&mut self) {
+        self.anchor = None;
+        if self.state != "gap" { self.gaps = self.gaps.saturating_add(1); }
+        self.state = "gap";
+    }
+
+    fn missing_label(observation: &Observation) -> &'static str {
+        if observation.unit.trusted() { "unknown" } else { "uncalibrated" }
+    }
+
+    fn phase_state(observation: &Observation) -> &'static str {
+        match observation.phase {
+            Phase::Charging => "charging",
+            Phase::Unknown | Phase::Other => "unknown",
+            Phase::On | Phase::Off => {
+                if !observation.measurable() {
+                    Self::missing_label(observation)
+                } else if observation.phase == Phase::On { "on" } else { "off" }
+            }
+        }
+    }
+
+    /// One passive reading at the existing slow cadence. `raw_current` is the
+    /// untouched signed value; `voltage_uv` and `gauge_uah` are optional.
+    fn observe(&mut self, now: i64, phase: Phase, unit: MeterUnit,
+                          raw_current: Option<i64>, voltage_uv: Option<i64>,
+                          gauge_uah: Option<i64>) {
+        let voltage_uv = valid_voltage(voltage_uv);
+        let power_mw = trusted_power(raw_current, voltage_uv, unit);
+        let charge_uah = gauge_uah.filter(|&value| value > 0);
+        let observation = Observation {
+            now, phase, unit, power_mw, voltage_uv, charge_uah,
+        };
+        let Some(previous) = self.anchor.replace(observation) else {
+            self.state = match phase {
+                Phase::On | Phase::Off if observation.measurable() => "warmup",
+                _ => Self::phase_state(&observation),
+            };
+            return;
+        };
+        if previous.phase != phase {
+            // Screen/power/daily-mode transitions are boundaries, never a
+            // continuous integral. Each transition counts one unresolved gap.
+            self.gaps = self.gaps.saturating_add(1);
+            self.state = Self::phase_state(&observation);
+            return;
+        }
+        if !matches!(phase, Phase::On | Phase::Off) {
+            self.state = Self::phase_state(&observation);
+            return;
+        }
+        if previous.unit != unit {
+            self.gaps = self.gaps.saturating_add(1);
+            self.state = "gap";
+            return;
+        }
+        if !observation.measurable() {
+            if previous.measurable() {
+                self.gaps = self.gaps.saturating_add(1);
+                self.state = "gap";
+            } else {
+                self.state = Self::missing_label(&observation);
+            }
+            return;
+        }
+        if !previous.measurable() {
+            self.gaps = self.gaps.saturating_add(1);
+            self.state = "gap";
+            return;
+        }
+        let dt = observation.now.saturating_sub(previous.now);
+        if dt <= 0 {
+            self.gaps = self.gaps.saturating_add(1);
+            self.state = "gap";
+            return;
+        }
+        if previous.power_mw.is_some()!=observation.power_mw.is_some() || previous.charge_uah.is_some()!=observation.charge_uah.is_some() {
+            self.gaps=self.gaps.saturating_add(1);self.state="gap";return;
+        }
+        let gauge_ok = previous.charge_uah.is_some() && observation.charge_uah.is_some()
+            && previous.voltage_uv.is_some() && observation.voltage_uv.is_some();
+        let power_ok = previous.power_mw.is_some() && observation.power_mw.is_some();
+        let max_dt = if phase == Phase::Off && gauge_ok { MAX_GAUGE_MS } else { MAX_TRAPEZOID_MS };
+        if dt > max_dt {
+            self.gaps = self.gaps.saturating_add(1);
+            self.state = "gap";
+            return;
+        }
+        let energy = match phase {
+            Phase::On => {
+                if power_ok {
+                    trapezoid_mj(&previous, &observation, dt)
+                } else if gauge_ok {
+                    gauge_mj(&previous, &observation, dt)
+                } else {
+                    None
+                }
+            }
+            Phase::Off => {
+                if gauge_ok {
+                    gauge_mj(&previous, &observation, dt)
+                } else if power_ok && dt <= MAX_TRAPEZOID_MS {
+                    trapezoid_mj(&previous, &observation, dt)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        let Some(energy) = energy else {
+            self.gaps = self.gaps.saturating_add(1);
+            self.state = "gap";
+            return;
+        };
+        let elapsed = dt as u64;
+        if phase == Phase::On {
+            self.on_ms = self.on_ms.saturating_add(elapsed);
+            self.on_mj = self.on_mj.saturating_add(energy);
+            self.state = "on";
+        } else {
+            self.off_ms = self.off_ms.saturating_add(elapsed);
+            self.off_mj = self.off_mj.saturating_add(energy);
+            self.state = "off";
+        }
+    }
+}
 
 fn is_charging(status: &str) -> bool {
     status.eq_ignore_ascii_case("charging") || status.eq_ignore_ascii_case("full")
@@ -31,7 +309,7 @@ fn power(ma: i64, uv: i64) -> i64 {
     } else { -1 }
 }
 
-fn meter(root: &Root<'_>) -> Option<i64> {
+fn battery_meter(root: &Root<'_>) -> Option<i64> {
     let full = root.num(&format!("{BAT}/charge_full")).filter(|&v| v > 0)
         .or_else(|| root.num(&format!("{BAT}/charge_full_design")))?;
     let remaining = root.num(&format!("{BAT}/charge_counter"))?;
@@ -78,7 +356,10 @@ impl Energy {
         }
     }
 
-    pub fn tick(&mut self, root: &Root<'_>, c: &Config, now: i64, off: bool, daily: bool, s: &mut Sample) {
+    pub fn tick(&mut self, root: &Root<'_>, c: &Config, now: i64, scene: (bool, bool),
+                s: &mut Sample, observation: (&mut Meter, MeterUnit)) {
+        let (off, daily)=scene;
+        let (meter, unit)=observation;
         let status = root.read(&format!("{BAT}/status"), 47).unwrap_or_default();
         let status = status.trim_end();
         s.charging = is_charging(status);
@@ -86,9 +367,11 @@ impl Energy {
             root.num(&format!("{BAT}/temp")).unwrap_or(-1)
         } else { -1 };
         s.capacity = root.num(&format!("{BAT}/capacity")).filter(|&v| v <= 100).map_or(-1, |v| v as i32);
-        s.current_ma = root.read(&format!("{BAT}/current_now"), 63)
-            .and_then(|v| v.trim().parse().ok()).and_then(|v| current(v, c.microamps)).unwrap_or(-1);
-        s.power_mw = power(s.current_ma, root.num(&format!("{BAT}/voltage_now")).unwrap_or(-1));
+        let raw_current = root.read(&format!("{BAT}/current_now"), 63)
+            .and_then(|v| v.trim().parse::<i64>().ok());
+        s.current_ma = raw_current.and_then(|v| current(v, c.microamps)).unwrap_or(-1);
+        let voltage = root.num(&format!("{BAT}/voltage_now"));
+        s.power_mw = power(s.current_ma, voltage.unwrap_or(-1));
         let discharging = status.eq_ignore_ascii_case("discharging");
         let plugged = s.charging || (discharging && ["usb", "wireless", "ac"].iter().any(|name| {
             root.num(&format!("sys/class/power_supply/{name}/online")) == Some(1)
@@ -96,17 +379,34 @@ impl Energy {
         s.stat_power = if plugged { "plugged" } else if !discharging { "unknown" }
             else if off { "off" } else if !daily { "handback" }
             else if s.power_mw > 0 { "on" } else { "sensor" };
+        // A fast-poll invalid current/voltage must break the new channel even
+        // between slow points. Never change the old sampler cadence or decisions.
+        if meter.anchor.is_some_and(|a| a.power_mw.is_some() &&
+            trusted_power(raw_current,voltage,unit).is_none() ||
+            matches!(a.phase,Phase::On|Phase::Off) && valid_voltage(voltage).is_none()) {
+            meter.gap();
+        }
         // Observe transitions immediately; otherwise update the integral at
         // 5-second cadence. Never infer Doze from current or screen state.
         if self.slow.is_none_or(|(at, phase)| phase != s.stat_power || now - at >= 5000) {
             self.slow = Some((now, s.stat_power));
             self.integral(now, if s.stat_power == "on" { s.power_mw } else { -1 });
+            let gauge = battery_meter(root);
             let remaining = if s.stat_power == "off" {
-                let v = meter(root);
-                self.meter_ok = Some(v.is_some());
-                v
+                self.meter_ok = Some(gauge.is_some());
+                gauge
             } else { None };
             self.standby(now, remaining);
+            let external = plugged || status.eq_ignore_ascii_case("not charging")
+                || root.num("sys/class/power_supply/dock/online")==Some(1);
+            let phase = if external {
+                Phase::Charging
+            } else if discharging {
+                if off { Phase::Off } else if daily { Phase::On } else { Phase::Other }
+            } else {
+                Phase::Unknown
+            };
+            meter.observe(now, phase, unit, raw_current, voltage, gauge);
         }
         s.energy_mj = self.mj;
         s.covered_ms = self.covered;
@@ -145,5 +445,147 @@ mod tests {
         e.standby(604000, None);
         e.standby(605000, Some(3_999_000));
         assert_eq!((e.off, e.used), (600_000, 4000));
+    }
+
+    #[test]
+    fn meter_units_and_trusted_power_are_explicit() {
+        assert_eq!(MeterUnit::parse("BATT_CURRENT_UNIT=ua\n"), MeterUnit::Microamps);
+        assert_eq!(MeterUnit::parse("BATT_CURRENT_UNIT=UA\r\n"), MeterUnit::Microamps);
+        assert_eq!(MeterUnit::parse("BATT_CURRENT_UNIT=ma\n"), MeterUnit::Milliamps);
+        assert_eq!(MeterUnit::parse("BATT_CURRENT_UNIT=auto\n"), MeterUnit::Uncalibrated);
+        assert_eq!(MeterUnit::parse(""), MeterUnit::Uncalibrated);
+        assert_eq!(MeterUnit::parse("# BATT_CURRENT_UNIT=ua\n"), MeterUnit::Uncalibrated);
+        assert_eq!(MeterUnit::parse("BATT_CURRENT_UNIT=ua\nBATT_CURRENT_UNIT=ma\n"), MeterUnit::Conflict);
+        assert_eq!(MeterUnit::parse("BATT_CURRENT_UNIT=ua\nBATT_CURRENT_UNIT=UA\n"), MeterUnit::Microamps);
+        assert_eq!(trusted_power(Some(-500_000), Some(4_000_000), MeterUnit::Microamps), Some(2000));
+        assert_eq!(trusted_power(Some(-500), Some(4_000_000), MeterUnit::Milliamps), Some(2000));
+        assert_eq!(trusted_power(Some(-500_000), Some(4_000_000), MeterUnit::Uncalibrated), None);
+        assert_eq!(trusted_power(Some(-500_000), Some(4_000_000), MeterUnit::Conflict), None);
+        assert_eq!(trusted_power(Some(-500_000), Some(4000), MeterUnit::Microamps), None);
+        assert_eq!(trusted_power(Some(i64::MIN), Some(4_000_000), MeterUnit::Microamps), None);
+    }
+
+    #[test]
+    fn meter_never_integrates_without_explicit_units_or_across_unit_changes() {
+        let mut m = Meter::default();
+        assert_eq!(m.summary(), MeterSummary::default());
+        m.observe(1000, Phase::On, MeterUnit::Uncalibrated, Some(-500_000), Some(4_000_000), None);
+        let s = m.summary();
+        assert_eq!((s.state, s.on_ms, s.on_mj, s.gaps), ("uncalibrated", 0, 0, 0));
+        m.observe(6000, Phase::On, MeterUnit::Uncalibrated, Some(-500_000), Some(4_000_000), None);
+        let s = m.summary();
+        assert_eq!((s.state, s.on_ms, s.on_mj, s.gaps), ("uncalibrated", 0, 0, 0));
+        m.observe(11000, Phase::On, MeterUnit::Microamps, Some(-500_000), Some(4_000_000), None);
+        let s = m.summary();
+        assert_eq!((s.state, s.on_ms, s.on_mj, s.gaps), ("gap", 0, 0, 1));
+        m.observe(16000, Phase::On, MeterUnit::Microamps, Some(-500_000), Some(4_000_000), None);
+        let s = m.summary();
+        assert_eq!((s.state, s.on_ms, s.on_mj, s.gaps), ("on", 5000, 10000, 1));
+        m.observe(21000, Phase::On, MeterUnit::Microamps, Some(-1_000_000), Some(4_000_000), None);
+        let s = m.summary();
+        assert_eq!((s.state, s.on_ms, s.on_mj, s.gaps), ("on", 10000, 25000, 1));
+        m.observe(26000, Phase::On, MeterUnit::Milliamps, Some(-500), Some(4_000_000), None);
+        let s = m.summary();
+        assert_eq!((s.state, s.on_ms, s.on_mj, s.gaps), ("gap", 10000, 25000, 2));
+        m.observe(31000, Phase::On, MeterUnit::Milliamps, Some(-500), Some(4_000_000), None);
+        let s = m.summary();
+        assert_eq!((s.state, s.on_ms, s.on_mj, s.gaps), ("on", 15000, 35000, 2));
+    }
+
+    #[test]
+    fn meter_missing_or_invalid_readings_are_not_zero_power() {
+        let mut m = Meter::default();
+        m.observe(1000, Phase::On, MeterUnit::Microamps, Some(-500_000), Some(4_000_000), None);
+        assert_eq!(m.summary().state, "warmup");
+        m.observe(6000, Phase::On, MeterUnit::Microamps, None, Some(4_000_000), None);
+        let s = m.summary();
+        assert_eq!((s.state, s.on_ms, s.on_mj, s.gaps), ("gap", 0, 0, 1));
+        m.observe(11000, Phase::On, MeterUnit::Microamps, None, Some(4_000_000), None);
+        let s = m.summary();
+        assert_eq!((s.state, s.on_ms, s.on_mj, s.gaps), ("unknown", 0, 0, 1));
+        m.observe(16000, Phase::On, MeterUnit::Microamps, Some(-500_000), Some(4_000_000), None);
+        let s = m.summary();
+        assert_eq!((s.state, s.on_ms, s.on_mj, s.gaps), ("gap", 0, 0, 2));
+        m.observe(21000, Phase::On, MeterUnit::Microamps, Some(-500_000), Some(4_000_000), None);
+        let s = m.summary();
+        assert_eq!((s.state, s.on_ms, s.on_mj, s.gaps), ("on", 5000, 10000, 2));
+        let mut invalid = Meter::default();
+        invalid.observe(1000, Phase::On, MeterUnit::Microamps, Some(-500_000), Some(4000), None);
+        assert_eq!(invalid.summary().state, "unknown");
+    }
+
+    #[test]
+    fn meter_charging_and_nondaily_paths_are_not_daily_on() {
+        let mut m = Meter::default();
+        m.observe(1000, Phase::On, MeterUnit::Microamps, Some(-500_000), Some(4_000_000), None);
+        m.observe(6000, Phase::On, MeterUnit::Microamps, Some(-500_000), Some(4_000_000), None);
+        m.observe(11000, Phase::Charging, MeterUnit::Microamps, Some(-500_000), Some(4_000_000), None);
+        let s = m.summary();
+        assert_eq!((s.state, s.on_ms, s.on_mj, s.off_ms, s.off_mj, s.gaps),
+                   ("charging", 5000, 10000, 0, 0, 1));
+        m.observe(16000, Phase::Charging, MeterUnit::Microamps, Some(-500_000), Some(4_000_000), None);
+        let s = m.summary();
+        assert_eq!((s.state, s.on_ms, s.on_mj, s.gaps), ("charging", 5000, 10000, 1));
+        m.observe(21000, Phase::Other, MeterUnit::Microamps, Some(-500_000), Some(4_000_000), None);
+        let s = m.summary();
+        assert_eq!((s.state, s.on_ms, s.on_mj, s.off_ms, s.off_mj, s.gaps),
+                   ("unknown", 5000, 10000, 0, 0, 2));
+        m.observe(26000, Phase::Other, MeterUnit::Microamps, Some(-500_000), Some(4_000_000), None);
+        let s = m.summary();
+        assert_eq!((s.state, s.on_ms, s.off_ms, s.gaps), ("unknown", 5000, 0, 2));
+        m.observe(31000, Phase::Off, MeterUnit::Microamps, Some(-500_000), Some(4_000_000), None);
+        let s = m.summary();
+        assert_eq!((s.state, s.on_ms, s.off_ms, s.gaps), ("off", 5000, 0, 3));
+        m.observe(36000, Phase::Off, MeterUnit::Microamps, Some(-500_000), Some(4_000_000), None);
+        let s = m.summary();
+        assert_eq!((s.state, s.off_ms, s.off_mj, s.on_ms, s.on_mj, s.gaps),
+                   ("off", 5000, 10000, 5000, 10000, 3));
+    }
+
+    #[test]
+    fn meter_gauge_differential_covers_standby_and_rejects_jumps() {
+        let mut m = Meter::default();
+        m.observe(1000, Phase::Off, MeterUnit::Microamps, Some(-250_000), Some(4_000_000), Some(5_000_000));
+        assert_eq!(m.summary().state, "warmup");
+        m.observe(601000, Phase::Off, MeterUnit::Microamps, Some(-250_000), Some(4_000_000), Some(4_996_000));
+        let s = m.summary();
+        assert_eq!((s.state, s.off_ms, s.off_mj, s.gaps), ("off", 600_000, 57_600, 0));
+        m.observe(602000, Phase::Off, MeterUnit::Microamps, Some(-250_000), Some(4_000_000), Some(4_997_000));
+        let s = m.summary();
+        assert_eq!((s.state, s.off_ms, s.off_mj, s.gaps), ("gap", 600_000, 57_600, 1));
+        m.observe(607000, Phase::Off, MeterUnit::Microamps, Some(-250_000), Some(4_000_000), Some(4_996_500));
+        let s = m.summary();
+        assert_eq!((s.state, s.off_ms, s.off_mj, s.gaps), ("off", 605_000, 64_800, 1));
+        m.observe(612000, Phase::Off, MeterUnit::Microamps, Some(-250_000), Some(4_000_000), Some(4_000_000));
+        let s = m.summary();
+        assert_eq!((s.state, s.off_ms, s.off_mj, s.gaps), ("gap", 605_000, 64_800, 2));
+    }
+
+    #[test]
+    fn meter_rejects_clock_jumps_and_reset_gap_without_losing_totals() {
+        let mut m = Meter::default();
+        m.observe(1000, Phase::On, MeterUnit::Microamps, Some(-500_000), Some(4_000_000), None);
+        m.observe(6000, Phase::On, MeterUnit::Microamps, Some(-500_000), Some(4_000_000), None);
+        m.observe(20000, Phase::On, MeterUnit::Microamps, Some(-500_000), Some(4_000_000), None);
+        let s = m.summary();
+        assert_eq!((s.state, s.on_ms, s.on_mj, s.gaps), ("gap", 5000, 10000, 1));
+        m.observe(25000, Phase::On, MeterUnit::Microamps, Some(-500_000), Some(4_000_000), None);
+        let s = m.summary();
+        assert_eq!((s.state, s.on_ms, s.on_mj, s.gaps), ("on", 10000, 20000, 1));
+        m.observe(25000, Phase::On, MeterUnit::Microamps, Some(-500_000), Some(4_000_000), None);
+        let s = m.summary();
+        assert_eq!((s.state, s.on_ms, s.on_mj, s.gaps), ("gap", 10000, 20000, 2));
+        m.observe(30000, Phase::On, MeterUnit::Microamps, Some(-500_000), Some(4_000_000), None);
+        let s = m.summary();
+        assert_eq!((s.state, s.on_ms, s.on_mj, s.gaps), ("on", 15000, 30000, 2));
+        m.gap();
+        let s = m.summary();
+        assert_eq!((s.state, s.on_ms, s.on_mj, s.gaps), ("gap", 15000, 30000, 3));
+        m.observe(35000, Phase::On, MeterUnit::Microamps, Some(-500_000), Some(4_000_000), None);
+        let s = m.summary();
+        assert_eq!((s.state, s.on_ms, s.on_mj, s.gaps), ("warmup", 15000, 30000, 3));
+        m.observe(40000, Phase::On, MeterUnit::Microamps, Some(-500_000), Some(4_000_000), None);
+        let s = m.summary();
+        assert_eq!((s.state, s.on_ms, s.on_mj, s.gaps), ("on", 20000, 40000, 3));
     }
 }

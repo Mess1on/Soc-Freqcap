@@ -201,7 +201,16 @@ fn frozen_receipt_retains_readback_and_drops_only_whole_extension() -> io::Resul
     let exact = receipt.render(&format!("{fas}fixture={}\n", "x".repeat(fill)));
     assert_eq!(exact.len(), 8191);
     assert!(exact.contains("control_action=apply\n"));
-    let overflow = receipt.render(&format!("{fas}fixture={}\n", "x".repeat(fill + 1)));
+    // The extra counters are optional, but the pre-existing control receipt
+    // still gets its original budget. Exercise both byte-exact boundaries.
+    assert!(exact.contains("eff_energy="));
+    let no_metrics=receipt.render(&format!("{fas}fixture={}\n", "x".repeat(fill+1)));
+    assert!(!no_metrics.contains("eff_") && no_metrics.contains("control_action=apply\n"));
+    let legacy_fill=fill + before.len()-before.find("eff_energy=").unwrap();
+    let max_legacy=receipt.render(&format!("{fas}fixture={}\n", "x".repeat(legacy_fill)));
+    assert_eq!(max_legacy.len(),8191);
+    assert!(max_legacy.contains("control_action=apply\n") && !max_legacy.contains("eff_energy="));
+    let overflow = receipt.render(&format!("{fas}fixture={}\n", "x".repeat(legacy_fill + 1)));
     assert_eq!(overflow.matches("fas_effective=").count(), 1);
     assert!(overflow.contains(fas) && overflow.contains("cpucur_0=1800000\n"));
     assert!(
@@ -313,4 +322,48 @@ fn same_input_tape() -> io::Result<()> {
         "1200000"
     );
     Ok(())
+}
+
+#[test]
+fn repeated_msm_only_saves_redundant_wakes_and_changed_facts_abort() ->io::Result<()> {
+    let m=Mirror::new()?;let p=&m.0;
+    let msm=p.root.join("sys/kernel/msm_performance/parameters/cpu_max_freq");
+    let max=p.root.join(CPU).join("scaling_max_freq");
+    let brightness=p.root.join("sys/class/backlight/panel0-backlight/brightness");
+    let tasks=p.root.join("dev/cpuset/top-app/cgroup.procs");
+    let supply=p.root.join("sys/class/power_supply/battery/status");
+    for (path,content) in [(&msm,"0:2100000"),(&brightness,"90"),(&max,"2100000"),(&supply,"Discharging"),(&tasks,"33")] {
+        fs::create_dir_all(path.parent().unwrap())?;fs::write(path,content)?;
+    }
+    fs::create_dir_all(p.root.join("proc/33"))?;
+    fs::write(p.root.join("proc/33/cmdline"),"dev.daily\0")?;
+    fs::write(p.root.join(GPU).join("max_gpuclk"),"600000000")?;
+    let mut d=Daemon::claim(p)?;
+    let mut focus=sf_foreground::Observer::default();
+    fs::write(p.runtime.join("dumpsys_power"),"mWakefulness=Awake\n")?;
+    assert!(focus.sample(&p.root,1000,false).confirmed);
+    assert!(d.prepare(p).is_some());
+    let mut input=Input{screen:Some(true),confirmed:true,package:Some("dev.daily".into()),source:"top".into(),..Input::default()};
+    input.sample.stat_power="on";
+    let mut text=String::new();
+    for k in 0..5 {
+        input.now=1000+k*400;
+        text=d.sampled(p,&input,true)?;
+        assert!(text.contains("eff_axis_0=vote,1800000,2100000,"),"{text}");
+        assert!(text.contains("eff_axis_16=equal,600000000,600000000,"));
+    }
+    let now=mono_ms();
+    assert!(d.redundant_vote(p,1,now,&focus));
+    assert!(!d.redundant_vote(p,3,now,&focus));
+    for (path,temp_value,original) in [(&msm,"0:1800000","0:2100000"),(&msm,"0:3000000","0:2100000"),(&msm,"bad","0:2100000"),
+        (&max,"2400000","2100000"),(&supply,"Charging","Discharging"),(&brightness,"0","90"),(&tasks,"32","33")] {
+        fs::write(path,temp_value)?;
+        assert!(!d.redundant_vote(p,1,now,&focus));
+        fs::write(path,original)?;
+    }
+    assert_eq!(text,fs::read_to_string(p.status())?);
+    assert_eq!(fs::read_to_string(&max)?,"2100000");
+    fs::write(p.config(),format!("{CONF}LIMITER=1\n"))?;
+    assert!(!d.redundant_vote(p,1,now,&focus));
+    assert!(d.finish()?.is_empty()); Ok(())
 }

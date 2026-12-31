@@ -3,14 +3,66 @@
 //! from a hung service or retain unrelated fields from a service dump.
 use crate::root::Root;
 use std::io::{self, Read};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+// Stage-B cost accounting for the out-of-process queries. Four fixed slots,
+// three monotone counters each: 96 bytes, no allocation, no lock, no thread,
+// no extra wakeup (one monotonic clock read per query, the same clock the
+// deadlines already use) and no package name or per-call record. Slot order is
+// the published `query_costs()` order: Window, Input, Power, other (AppOps).
+// A "call" is one guarded attempt; a query that is refused before spawning
+// (service busy, previous child still unreaped) or that ends in an error,
+// timeout, kill or failed EOF still counts as one failed attempt, so
+// failures <= calls always holds.
+const SLOTS: usize = 4;
+static CALLS: [AtomicU64; SLOTS] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+static FAILED: [AtomicU64; SLOTS] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+static NANOS: [AtomicU64; SLOTS] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+
+/// Totals per slot as (calls, failures including timeouts, elapsed ms).
+/// Reading is lock-free and consumes nothing; the snapshot is monotone but not
+/// transactional, except that failures never exceed calls.
+pub(crate) fn costs() -> [(u64, u64, u64); SLOTS] {
+    let mut out = [(0, 0, 0); SLOTS];
+    for (slot, row) in out.iter_mut().enumerate() {
+        // FAILED is released after CALLS of the same attempt, so reading it
+        // first with acquire ordering keeps the pair consistent.
+        let failed = FAILED[slot].load(Ordering::Acquire);
+        let calls = CALLS[slot].load(Ordering::Acquire);
+        *row = (calls, failed, NANOS[slot].load(Ordering::Relaxed) / 1_000_000);
+    }
+    out
+}
 
 #[derive(Clone, Copy)]
 pub(crate) enum Query { Window, Input, Power, WeChatCamera, AlipayCamera }
 
 impl Query {
+    fn slot(self) -> usize {
+        match self {
+            Self::Window => 0,
+            Self::Input => 1,
+            Self::Power => 2,
+            Self::WeChatCamera | Self::AlipayCamera => 3,
+        }
+    }
+
     pub fn run(self, root: &Root, line: impl FnMut(&str)) -> bool { self.guarded(root, line, || true) }
 
     pub fn guarded(self, root: &Root, line: impl FnMut(&str), keep: impl Fn() -> bool) -> bool {
+        let slot = self.slot();
+        let started = Instant::now();
+        let ok = self.attempt(root, line, keep);
+        let elapsed = started.elapsed();
+        CALLS[slot].fetch_add(1, Ordering::Relaxed);
+        if !ok { FAILED[slot].fetch_add(1, Ordering::Release); }
+        // Saturating on the astronomically unlikely u64 nanosecond overflow.
+        NANOS[slot].fetch_add(u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX), Ordering::Relaxed);
+        ok
+    }
+
+    fn attempt(self, root: &Root, line: impl FnMut(&str), keep: impl Fn() -> bool) -> bool {
         let mut feed = Feed { line, partial: Vec::new(), remaining: 2 * 1024 * 1024 };
         #[cfg(all(target_os = "android", not(test)))]
         if root.live { return self.android(&mut feed, keep); }
@@ -38,7 +90,7 @@ impl Query {
         use std::os::unix::process::CommandExt;
         use std::process::{Child, Command, Stdio};
         use std::sync::Mutex;
-        use std::time::{Duration, Instant};
+        use std::time::Duration;
         static REAP: Mutex<Option<Child>> = Mutex::new(None);
         let Ok(mut pending) = REAP.try_lock() else { return false };
         if let Some(prior) = pending.as_mut() {
@@ -141,5 +193,42 @@ mod tests {
         assert!(!feed.read(&mut b"cus=null\n".as_slice()).unwrap());
         assert!(feed.read(&mut b"*** SERVICE 'window' DUMP TIMEOUT (1000ms) ***\n".as_slice()).is_err());
         assert_eq!(lines, ["mCurrentFocus=null"]);
+    }
+
+    #[test]
+    fn costs_count_calls_failures_and_elapsed_per_slot() {
+        let root = std::env::temp_dir().join(format!("r4-costs-{}", std::process::id()));
+        let dir = root.join("dev/soc_freqcap");
+        std::fs::create_dir_all(&dir).unwrap();
+        let fs = Root::new(&root).unwrap();
+        let base = costs();
+        // Window: a complete reply is one successful call in slot 0.
+        std::fs::write(dir.join("dumpsys_window"), "mCurrentFocus=Window{u0 com.test.app/.Main}\n").unwrap();
+        let mut lines = 0;
+        assert!(Query::Window.run(&fs, |_| lines += 1));
+        assert_eq!(lines, 1);
+        // Input: a missing reply is a failed call in slot 1, not a silent zero.
+        assert!(!Query::Input.run(&fs, |_| {}));
+        // Power: aborting through the caller's keep check is a failure.
+        std::fs::write(dir.join("dumpsys_power"), "mWakefulness=Awake\n").unwrap();
+        assert!(!Query::Power.guarded(&fs, |_| {}, || false));
+        let after = costs();
+        assert_eq!((after[0].0 - base[0].0, after[0].1 - base[0].1), (1, 0));
+        assert_eq!((after[1].0 - base[1].0, after[1].1 - base[1].1), (1, 1));
+        assert_eq!((after[2].0 - base[2].0, after[2].1 - base[2].1), (1, 1));
+        // Both camera AppOps share the last slot, and neither touches the rest.
+        std::fs::write(dir.join("camera_wx"), "CAMERA: foreground\n").unwrap();
+        std::fs::write(dir.join("camera_ali"), "CAMERA: foreground\n").unwrap();
+        assert!(Query::WeChatCamera.run(&fs, |_| {}) && Query::AlipayCamera.run(&fs, |_| {}));
+        let late = costs();
+        assert!(late[3].0 >= after[3].0 + 2);
+        assert_eq!(late[..3], after[..3]);
+        // Times are whole milliseconds and never decrease; reading consumes nothing.
+        for (before, now) in base.iter().zip(late.iter()) {
+            assert!(now.2 >= before.2);
+            assert!(now.1 <= now.0, "failures exceed calls: {:?}", now);
+        }
+        assert_eq!(costs()[..3], late[..3]);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
