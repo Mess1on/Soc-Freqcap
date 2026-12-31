@@ -58,7 +58,7 @@ impl Sampler {
         }
         let acc=c.fields.on("FG_ACC",true);
         self.foreground.set_acc(acc);
-        let focus=self.foreground.sample_with_game(&p.root,now,held || verify_idle,|name|c.is_game(name));
+        let focus=self.foreground.patrol(&p.root,now,held,verify_idle || gaming,|name|c.is_game(name));
         let changed=self.previous.0!=focus.package || self.previous.1!=focus.screen_on;
         if changed {self.previous=(focus.package.clone(),focus.screen_on);}
         let name=focus.package.as_deref().unwrap_or_default();
@@ -108,7 +108,13 @@ impl Sampler {
             dynamic_delta:sample.delta,exact_khz:sample.smart_max_khz};
         let mut input=Input{now:mono_ms(),screen:focus.screen_on,package:focus.package,confirmed,
             source:focus.source,boot,camera:scan,frame,sample,overlay_valid:self.overrides.verified && !focus.overlay};
-        if self.foreground.changed(&p.root){input.confirmed=false;input.screen=None;}
+        if let Err(lit)=self.foreground.recheck(&p.root){
+            // A torn foreground is not necessarily a torn display. Discard
+            // all identity-derived privileges, including a second AI query.
+            input.confirmed=false;input.overlay_valid=false;input.package=None;
+            input.source="sys".into();input.screen=lit.filter(|_|focus.screen_on==Some(true));
+            input.frame.ai=[0;3];
+        }
         self.sleep_events.observe(p,input.screen,input.sample.charging);
         let delay=if input.screen==Some(false) {
             let light=sample.stat_power=="off" && (0..i64::from(c.idle_current_ma)).contains(&sample.current_ma);
@@ -126,7 +132,7 @@ impl Sampler {
         }else{None};
         // A torn focus or invalidated generation must not credit this interval.
         if !valid || ts<=0 || input.screen.is_none() || (!off && (game || camera || scan || focus.overlay
-            || !confirmed || changed || gaming || boot || !eligible)) {
+            || !input.confirmed || changed || gaming || boot || !eligible)) {
             self.sensors.discard_meter_interval(meter_before);
         }
         d.meter_frame(self.sensors.meter_summary());

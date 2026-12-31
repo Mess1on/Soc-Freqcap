@@ -367,3 +367,37 @@ fn repeated_msm_only_saves_redundant_wakes_and_changed_facts_abort() ->io::Resul
     assert!(!d.redundant_vote(p,1,now,&focus));
     assert!(d.finish()?.is_empty()); Ok(())
 }
+
+#[test]
+fn shadow_observer_never_submits_and_focus_edges_clear_the_candidate() -> io::Result<()> {
+    let mut m=Mirror::new()?;m.0.replay_age_ms=Some(0);let p=&m.0;
+    fs::write(p.root.join(CPU).join("scaling_available_frequencies"),"500000 1200000 1700000 1800000 3000000")?;
+    fs::write(p.root.join(CPU).join("cpuinfo_cur_freq"),"1800000")?;
+    let mut d=Daemon::claim(p)?;
+    let mut input=Input{now:10000,screen:Some(true),confirmed:true,package:Some("dev.daily".into()),source:"top".into(),overlay_valid:true,..Input::default()};
+    input.sample.stat_power="on";input.sample.psi_total_us=Some(900);input.sample.psi_pct=0;
+    input.sample.temperature_milli=35000;
+    let mut frame=String::new();
+    for i in 1..=11 {
+        fs::create_dir_all(p.root.join("proc"))?;
+        fs::write(p.root.join("proc/stat"),format!("cpu0 {} 0 0 {} 0 0 0 0\n",i*5,i*45))?;
+        assert!(d.prepare(p).is_some());input.sample.measured_ms=Some(crate::service::elapsed_ms());
+        frame=d.sampled(p,&input,true)?;
+        assert_eq!(fs::read_to_string(p.root.join(CPU).join("scaling_max_freq"))?.trim(),"1800000");
+        assert!(d.temporary.iter().all(Option::is_none));
+        if i>1 {assert!(!d.submitted[0]);}
+        input.now+=500;
+    }
+    assert!(frame.contains("eff_shadow=candidate,0,1800000,1700000,1,0,0"),"{frame}");
+    input.sample.psi_total_us=Some(60000);
+    fs::write(p.root.join("proc/stat"),"cpu0 60 0 0 540 0 0 0 0\n")?;
+    let busy=d.sampled(p,&input,true)?;
+    assert!(busy.contains("eff_shadow=rebound,0,0,0,1,0,1"));
+    assert_eq!(d.e.pending().settling,0);
+    input.package=Some("dev.other".into());input.now+=500;
+    assert!(d.sampled(p,&input,true)?.contains("eff_shadow=guard,0,0,0,0,0,0"));
+    input.confirmed=false;input.now+=500;
+    assert!(d.sampled(p,&input,true)?.contains("eff_shadow=protected,0,0,0,0,0,0"));
+    assert!(d.finish()?.is_empty());
+    assert_eq!(fs::read_to_string(p.root.join(CPU).join("scaling_max_freq"))?.trim(),"3000000");Ok(())
+}

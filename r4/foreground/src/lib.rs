@@ -62,11 +62,18 @@ impl Observer {
         self.previous.as_ref().is_some_and(|s|s.top.clean().is_some() && (s.hint.is_none() || s.agreed().is_some()))
             && self.screen.stable_lit() && !self.changed(root)
     }
-    pub fn changed(&self, root: &Path) -> bool {
-        let Ok(root) = Root::new(root) else { return true };
-        if self.root != Some(root.id) || self.screen.changed(&root) { return true; }
-        if self.screen.on == Some(false) { return false; }
-        self.previous.as_ref() != Some(&Snapshot::read(&root, !self.ignore_acc))
+    pub fn changed(&self, root: &Path) -> bool { self.recheck(root).is_err() }
+
+    /// Ok means the old frame still agrees. An error always revokes focus;
+    /// the only reusable display fact on error is a verified positive signal.
+    pub fn recheck(&self, root: &Path) -> Result<(),Option<bool>> {
+        let root=Root::new(root).map_err(|_|None)?;
+        if self.root!=Some(root.id) || self.screen.changed(&root){return Err(None);}
+        if self.screen.on==Some(false){return Ok(());}
+        if self.previous.as_ref()!=Some(&Snapshot::read(&root,!self.ignore_acc)) {
+            return Err(self.screen.on.filter(|lit|*lit && !self.screen.changed(&root)));
+        }
+        Ok(())
     }
     pub fn deep_idle(&self) -> bool { self.screen.deep_idle() }
     /// An off-screen limit requires both a reliable fast wake signal and the
@@ -84,11 +91,21 @@ impl Observer {
         self.sample_with_game(root, now_ms, force, |_| false)
     }
     pub fn sample_with_game(&mut self, root: &Path, now_ms: i64, force: bool, game: impl Fn(&str) -> bool) -> Focus {
+        self.observe(root,now_ms,force,force,game)
+    }
+    /// Recheck window identity without forcing two independent system RPCs.
+    /// Untrusted/transitioning panels keep the previous strict power cadence.
+    pub fn patrol(&mut self,root:&Path,now_ms:i64,held:bool,verify_idle:bool,game:impl Fn(&str)->bool)->Focus {
+        let power=verify_idle || (held && !self.screen.stable_lit());
+        self.observe(root,now_ms,held||verify_idle,power,game)
+    }
+    fn observe(&mut self,root:&Path,now_ms:i64,force:bool,force_power:bool,game:impl Fn(&str)->bool)->Focus {
         let Ok(root) = Root::new(root) else { self.invalidate(); return Focus::missing(None, false); };
         if self.root != Some(root.id) { self.screen = Screen::default(); self.root = Some(root.id); self.invalidate(); }
-        if force || self.last_ms.is_some_and(|at| now_ms < at) { self.invalidate(); }
+        if self.last_ms.is_some_and(|at| now_ms < at) { self.invalidate(); }
+        if force { self.previous=None; self.failed_at=None; }
         self.last_ms = Some(now_ms);
-        let lit = self.screen.sample(&root, now_ms, force);
+        let lit = self.screen.sample(&root, now_ms, force_power);
         if lit == Some(false) { self.previous = None; self.failed_at = None; return Focus::missing(lit, false); }
         let before = Snapshot::read(&root, !self.ignore_acc);
         if self.previous.as_ref() != Some(&before) { self.failed_at = None; }
@@ -100,7 +117,11 @@ impl Observer {
         if slow && can_back_off && self.failed_at.is_some_and(|t| (0..8_000).contains(&now_ms.saturating_sub(t))) { return Focus::missing(lit, before.top.mixed); }
         let (window, overlay) = if slow { window::probe(&root, &game) } else { (None, false) };
         let after = Snapshot::read(&root, !self.ignore_acc);
-        if before != after || self.screen.changed(&root) { self.invalidate(); return Focus::missing(None, false); }
+        if self.screen.changed(&root) { self.invalidate(); return Focus::missing(None,false); }
+        if before != after {
+            self.previous=None;self.failed_at=None;
+            return Focus::missing(lit.filter(|x|*x),false);
+        }
         self.previous = Some(after); self.failed_at = None;
         if let Some(pick) = window { return Focus::found(pick, lit, true); }
         if overlay { return Focus::missing(lit, true); }

@@ -379,6 +379,10 @@ impl Daemon {
         }
         .unwrap_or(0);
         let base = input.frame.cpu(&self.cfg, policy, min);
+        // Keep the final, OPP-aligned normal ceiling separate from temporary
+        // actions. Scene rules may be stricter than the general base.
+        let ceiling=apply.ceiling(policy,base);
+        let baseline=if ceiling==base {base} else {policy.snap(ceiling).unwrap_or(0)};
         let park = requested && min > 0 && min == policy.hw_min;
         if requested && !park {
             self.min_state = "floor";
@@ -389,7 +393,7 @@ impl Daemon {
             live.and_then(|cpu| {
                 self.limiter.target(
                     policy,
-                    base,
+                    baseline,
                     min,
                     cpu.cur_khz.unwrap_or(0),
                     cpu.max_khz.unwrap_or(0),
@@ -399,12 +403,18 @@ impl Daemon {
         let target = apply.ceiling(policy, trial.unwrap_or(base));
         // Keep the trial identity separately: the last receipt is cleared
         // when an offline policy disappears, even if its lease is still live.
-        if let Some(old) = self.temporary[i].filter(|&old| trial != Some(old)) {
-            let Some(withdrawn) = self.withdraw(p, policy.id, old, base)? else {
+        if let Some(old) = self.temporary[i].filter(|old| trial!=Some(old.applied) || park!=old.park || old.members!=policy.members) {
+            if old.members!=policy.members || (!old.park && baseline==0) {
+                self.cpu[i]=Report::idle(old.applied,"pending");
+                self.plans[i]=CpuPlan::default();
+                return Ok(true);
+            }
+            let resume=if old.park {baseline} else {old.baseline.min(baseline)};
+            let Some(withdrawn) = self.withdraw(p, policy.id, old.applied, resume)? else {
                 return Ok(false);
             };
             if !withdrawn {
-                self.cpu[i] = Report::idle(old, "pending");
+                self.cpu[i] = Report::idle(old.applied, "pending");
                 self.plans[i] = CpuPlan::default();
                 return Ok(true);
             }
@@ -479,7 +489,7 @@ impl Daemon {
                     return Ok(false);
                 };
                 if trial.is_some() && r.submitted {
-                    self.temporary[i] = trial;
+                    self.temporary[i] = Some(super::Temporary {applied:r.target,baseline,members:policy.members,park});
                 }
                 if strict_now {
                     if let Some(x) = extra {

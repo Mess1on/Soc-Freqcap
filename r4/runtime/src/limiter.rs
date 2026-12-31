@@ -107,7 +107,7 @@ impl QuietLoad {
 }
 
 // Both the high-frequency test and the one-step budget use the original cap.
-fn step(p: &Policy, base: i64, min: i64, cur: i64) -> Result<i64, &'static str> {
+pub(crate) fn step(p: &Policy, base: i64, min: i64, cur: i64) -> Result<i64, &'static str> {
     if base <= 0 || base > p.hw_max || !p.frequencies.contains(&base) {
         return Err("invalid_base");
     }
@@ -188,7 +188,7 @@ fn some_total(text: &str) -> Option<i64> {
     value.parse().ok()
 }
 
-fn wait_pct(before: i64, after: i64, dt: i64) -> Option<i64> {
+pub(crate) fn wait_pct(before: i64, after: i64, dt: i64) -> Option<i64> {
     if before < 0 || after < before || !(100..=2500).contains(&dt) {
         return None;
     }

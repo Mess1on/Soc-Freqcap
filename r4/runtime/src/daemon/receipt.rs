@@ -257,6 +257,24 @@ impl Daemon {
             confirmed:journal && measured==goal && gpu_held,
         });
         self.eff.eligible=daily_metrics && self.allow_coalescing(input,restoring) && journal_ok;
+        // Phase 2 is post-action observation only. No proposed ceiling is
+        // returned to apply_cpu and no input stream is opened.
+        let sample=&input.sample;
+        let now_boot=crate::service::elapsed_ms();
+        let age=observed.saturating_sub(input.now);
+        #[cfg(test)] let age=paths.replay_age_ms.unwrap_or(age);
+        let gate=if !daily_metrics || !active || !input.overlay_valid || !journal_ok || self.action!=ControlAction::Apply
+            || !matches!(input.source.as_str(),"acc"|"top"|"window") || !matches!(input.frame.mode,Mode::Global)
+            || matches!(input.frame.category,Some(0|5)) || sample.stat_power!="on" || self.game_pending || self.game_cap.is_some()
+            || self.threads.has_pending() || self.controls.offline()!=0 || self.retry_handoff {
+            Some("protected")
+        } else if self.cfg.cpumax_half_step || self.cfg.cpumax_random_drop_pct>0 || self.cfg.enabled("LIMITER")
+            || self.cfg.enabled("BIG_MIN") || self.cfg.enabled("BIG_OFFLINE") || self.temporary.iter().any(Option::is_some)
+            || self.random.iter().any(Option::is_some) || self.submitted.iter().any(|b|*b) {
+            Some("conflict")
+        } else if !sample.measured_ms.is_some_and(|t| t>0 && (0..=6000).contains(&now_boot.saturating_sub(t)))
+            || !(0..=350).contains(&age) {Some("missing")} else {None};
+        self.eff.shadow.observe(paths,input,&policies,&rows,settled,gate);
         let gpu = Gpu {
             goal,
             request,

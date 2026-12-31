@@ -105,6 +105,7 @@ impl Axis {
 #[derive(Default)]
 pub(super) struct Efficiency {
     axes: [Axis; 17],
+    pub(super) shadow:super::shadow::Shadow,
     pub(super) eligible: bool,
     coalesced: u64,
     late: u64,
@@ -152,6 +153,7 @@ fn classify(
 impl Efficiency {
     pub(super) fn invalidate(&mut self) {
         self.eligible = false;
+        self.shadow.reset();
         for axis in &mut self.axes {
             axis.at = 0;
             axis.veto_count = 0;
@@ -189,6 +191,7 @@ impl Efficiency {
                 x.constrained
             );
         }
+        self.shadow.render(extra);
         if out.len() > 8191 {
             out.truncate(start);
         }

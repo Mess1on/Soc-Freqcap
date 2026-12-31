@@ -19,6 +19,7 @@ use decision::Previous;
 pub use decision::Selector;
 mod drift;
 mod efficiency;
+mod shadow;
 mod game;
 mod history;
 mod kin;
@@ -157,6 +158,9 @@ impl Watch {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Temporary { applied:i64, baseline:i64, members:u32, park:bool }
+
 pub struct Daemon {
     owner:Owner,
     selector:Selector,
@@ -171,7 +175,7 @@ pub struct Daemon {
     quiet:crate::limiter::QuietLoad,
     random_reason:&'static str,
     random:[Option<RandomTrial>;16],
-    temporary:[Option<i64>;16],
+    temporary:[Option<Temporary>;16],
     min_state:&'static str,
     trial:crate::frame_control::Controller,
     game_cap:Option<crate::frame_control::Request>,

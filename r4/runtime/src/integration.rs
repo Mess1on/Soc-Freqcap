@@ -1565,3 +1565,26 @@ fn devfreq_khz_is_diagnostic_only_even_on_a_known_path() -> io::Result<()> {
     contains_all(&frame,&["gpu_observed_hz=1716000000","gpu_observed_limit_hz=546000000","gpu_cur_hz=320000000","gpu_ok=0"]);
     Ok(())
 }
+
+#[test]
+fn limiter_withdrawal_never_lifts_above_pretrial_cap() -> io::Result<()> {
+    let m=Mirror::new()?;
+    let base=CONF.replace("CPU_PCT_LITTLE=55","CPU_PCT_LITTLE=56");
+    fs::write(m.0.config(),format!("{base}LIMITER=1\nR4_OPT_LIMITER=1\n"))?;
+    m.put(&format!("{C}/policy0/cpuinfo_cur_freq"),"1996800")?;
+    m.put("proc/pressure/cpu","some avg10=0.00 total=1000\n")?;
+    let mut d=Daemon::claim(&m.0)?;
+    let mut input=Input{now:mono_ms(),screen:Some(true),package:Some("dev.daily".into()),
+        confirmed:true,source:"window".into(),..Input::default()};
+    input.sample.stat_power="on";input.sample.psi_pct=0;
+    for i in 1..=5 {
+        m.put("proc/stat",&format!("cpu0 {} 0 0 {}\n",10*i,90*i))?;
+        assert!(d.prepare(&m.0).is_some());d.sampled(&m.0,&input,true)?;input.now+=1000;
+    }
+    m.check("1900800","2112000","600000000");
+    // A more permissive replacement policy is not a frequency boost request.
+    fs::write(m.0.config(),base.replace("LITTLE=56","LITTLE=65"))?;
+    assert!(d.prepare(&m.0).is_some());d.sampled(&m.0,&input,true)?;
+    m.check("1996800","2112000","600000000");
+    assert!(d.finish()?.is_empty());m.check("3628800","4608000","900000000");Ok(())
+}

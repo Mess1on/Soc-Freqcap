@@ -41,6 +41,9 @@ impl Cache {
 
 fn command_getprop(name: &str) -> Option<Vec<u8>> {
     for path in ["/system/bin/getprop", "/system/xbin/getprop"] {
+        // Avoid a fork for missing host tools. Before exec, even CLOEXEC
+        // descriptors can transiently pin unrelated fixture flock leases.
+        if !std::path::Path::new(path).is_file(){continue;}
         let Ok(mut child) = Command::new(path)
             .arg(name)
             .stdin(Stdio::null())

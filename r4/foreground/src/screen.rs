@@ -56,6 +56,10 @@ fn power(root: &Root, panel: Option<&DarkPanel>) -> (Option<bool>, bool) {
 pub(crate) struct Screen {
     selected: Option<String>,
     mismatch: u8,
+    // A bad backlight is not a permanent ban. Re-probe after a cooldown,
+    // then require two *independent* power RPCs agreeing with the same path.
+    retry: i64,
+    candidate: Option<(String,bool,i64)>,
     checked: Option<i64>,
     ticks: u8,
     last_raw: Option<bool>,
@@ -65,16 +69,18 @@ pub(crate) struct Screen {
 
 impl Screen {
     pub fn invalidate(&mut self) {
+        self.candidate = None;
         self.checked = None;
         self.selected = None;
         self.on = None;
         self.deep = false;
     }
 
-    fn signal(&mut self, root: &Root) -> Option<bool> {
-        if self.mismatch >= 3 { return None; }
+    fn signal(&mut self, root: &Root, now:i64) -> Option<bool> {
+        if self.mismatch >= 3 && now < self.retry { return None; }
         if let Some(path) = &self.selected {
             if let Some(lit) = read(root, path) { return Some(lit); }
+            self.candidate=None;self.checked=None;self.deep=false;
         }
         self.selected = None;
         for path in PANELS {
@@ -119,13 +125,13 @@ impl Screen {
                 if value.is_none() || value != self.last_raw { return false; }
                 value
             }
-            None => self.signal(root),
+            None => self.signal(root,now),
         };
         self.update(root, now, false, raw) == Some(false)
     }
 
     pub fn sample(&mut self, root: &Root, now: i64, force: bool) -> Option<bool> {
-        let raw = self.signal(root);
+        let raw = self.signal(root,now);
         self.update(root, now, force, raw)
     }
 
@@ -150,14 +156,35 @@ impl Screen {
                 self.invalidate();
                 return None;
             }
-            if let (Some(panel), Some(system)) = (raw, answer) {
-                if panel == system { self.mismatch = 0; }
-                else { self.mismatch += 1; }
+            if self.mismatch>=3 {
+                if let (Some(path),Some(value),Some(system))=(&self.selected,raw,answer) {
+                    if value==system {
+                        match &self.candidate {
+                            Some((prev,lit,at)) if prev==path && *lit==value && (500..=5000).contains(&now.saturating_sub(*at)) => {
+                                self.mismatch=0;
+                                self.candidate=None;
+                            }
+                            Some((prev,lit,at)) if prev==path && *lit==value && (0..500).contains(&now.saturating_sub(*at)) => (),
+                            _ => self.candidate=Some((path.clone(),value,now)),
+                        }
+                    } else {self.candidate=None;self.retry=now.saturating_add(10_000);}
+                } else {self.candidate=None;}
+                if self.mismatch>=3 {
+                    self.selected=None; self.last_raw=None; self.deep=false;
+                    self.on=answer;
+                    return self.on;
+                }
+            } else if let (Some(panel), Some(system)) = (raw, answer) {
+                if panel==system {self.mismatch=0;}
+                else {
+                    self.mismatch+=1;
+                    if self.mismatch>=3 {self.selected=None;self.retry=now.saturating_add(10_000);}
+                }
             }
-            if self.mismatch >= 3 { self.selected = None; }
+            // Do not reuse a trusted fast path after contradictory observations.
             // A positive panel alone can establish wake. A zero panel, bad
             // signal or failed RPC alone must never grant an off-screen cap.
-            self.on = answer.or(raw.filter(|lit| *lit));
+            self.on = answer.or(raw.filter(|lit| *lit && self.mismatch==0));
         }
         self.last_raw = raw;
         self.on

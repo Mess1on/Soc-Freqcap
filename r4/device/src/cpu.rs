@@ -245,7 +245,8 @@ fn msm_allows(text: &str, p: &Policy, current: i64, gate: &mut &'static str) -> 
 
 const HEADER: &str = "req, index, timestamp, cluster, pid, larget_min, smallest_max, min, max, max_cluster, comm, utc, stack";
 
-fn fqm(text: &str, cluster: i64, current: i64, now: i64) -> io::Result<()> {
+fn fqm(text: &str, cluster: i64, current: i64, now: i64, reason:&mut &'static str) -> io::Result<()> {
+    *reason="fqm_format";
     let mut lines = text.split_terminator('\n');
     let first = lines.next().ok_or_else(invalid)?;
     if !text.ends_with('\n') || !first.starts_with("cnt, ")
@@ -287,11 +288,10 @@ fn fqm(text: &str, cluster: i64, current: i64, now: i64) -> io::Result<()> {
             conflict = true;
         }
     }
-    if !conflict && latest > 0 && now - latest <= 60_000 && value == current {
-        Ok(())
-    } else {
-        Err(invalid())
-    }
+    *reason=if conflict {"fqm_conflict"} else if latest==0 {"fqm_missing"}
+        else if now-latest>60_000 {"fqm_expired"} else if value!=current {"fqm_mismatch"}
+        else {*reason="-";return Ok(());};
+    Err(invalid())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -352,7 +352,7 @@ fn evidence(root: &Root, p: &Policy, current: i64, off: bool, gate: &mut &'stati
             *gate="fqm_dump";
             let text = root.text(&format!("{FQM}/fqm_dump"), 2050 * 511)?;
             *gate="fqm_proof";
-            fqm(&text, cluster.ok_or_else(invalid)?, current, now_ms())?;
+            fqm(&text, cluster.ok_or_else(invalid)?, current, now_ms(),gate)?;
             Ok(Evidence::Fqm)
         }
         _ => Err(invalid()),
@@ -671,12 +671,12 @@ mod tests {
     fn ring_uses_latest_independent_max_only() {
         let row = |stamp, max| format!("7, 3, {stamp}, 1, 44, 0, 42, 0, {max}, 1, owner, time, freq_qos_update_request<-store_scaling_max_freq<-other\n");
         let dump = format!("cnt, 2\n{HEADER}\n{}{}", row(90, 54), row(70, 42));
-        assert!(fqm(&dump, 1, 54, 95).is_ok());
-        assert!(fqm(&dump, 1, 42, 95).is_err());
-        assert!(fqm(&dump, 1, 54, 89).is_err());
-        assert!(fqm(&dump, 1, 54, 60091).is_err());
-        assert!(fqm(&format!("{dump}{}", row(90, 33)), 1, 54, 95).is_err());
-        assert!(fqm(&dump.replace("update_request", "unknown"), 1, 54, 95).is_err());
+        assert!(fqm(&dump, 1, 54, 95, &mut "-").is_ok());
+        assert!(fqm(&dump, 1, 42, 95, &mut "-").is_err());
+        assert!(fqm(&dump, 1, 54, 89, &mut "-").is_err());
+        assert!(fqm(&dump, 1, 54, 60091, &mut "-").is_err());
+        assert!(fqm(&format!("{dump}{}", row(90, 33)), 1, 54, 95, &mut "-").is_err());
+        assert!(fqm(&dump.replace("update_request", "unknown"), 1, 54, 95, &mut "-").is_err());
     }
 
     #[test]

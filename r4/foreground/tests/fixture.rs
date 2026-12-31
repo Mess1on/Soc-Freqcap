@@ -221,3 +221,57 @@ fn dark_subpatrol_checks_edges_and_revalidates_power() {
     assert!(!o.still_dark(&f.0, 10010));
     assert!(!o.still_dark(&Fixture::new().0, 11010));
 }
+
+#[test]
+fn pid_churn_is_not_a_display_transition() {
+    let f=Fixture::new();f.write(PANEL,"99");f.write(GROUP,"71");
+    f.write("proc/71/cmdline","dev.first");f.write(WINDOW,"mCurrentFocus=Window{a u0 dev.first/.Ui}");
+    let mut o=Observer::default();
+    let a=o.sample_with_game(&f.0,100,false,|_|{f.write("proc/71/cmdline","dev.next");true});
+    assert_eq!(a.screen_on,Some(true));assert!(a.package.is_none()&&!a.confirmed);
+    assert!(o.changed(&f.0));
+    let b=o.sample_with_game(&f.0,140,false,|_|{f.write(PANEL,"0");true});
+    assert_eq!(b.screen_on,None);assert!(!b.confirmed);assert!(o.dark_panel(&f.0).is_none());
+}
+#[test]
+fn panel_recovers_only_after_corroborated_fresh_observations() {
+    let f=Fixture::new();f.write(PANEL,"0");f.write(POWER,"mWakefulness=Awake");
+    let mut o=Observer::default();for t in [0,100,200]{assert_eq!(o.sample(&f.0,t,true).screen_on,Some(true));}
+    f.remove(POWER);f.write(PANEL,"88");assert_eq!(o.sample(&f.0,210,false).screen_on,None);
+    f.write(POWER,"mWakefulness=Dozing\nmDeviceIdleMode=true");f.write(PANEL,"0");
+    assert_eq!(o.sample(&f.0,12000,false).screen_on,Some(false));assert!(o.dark_panel(&f.0).is_none());
+    assert_eq!(o.sample(&f.0,14000,false).screen_on,Some(false));assert!(o.dark_panel(&f.0).is_some());
+}
+#[test]
+fn unreadable_top_does_not_reprobe_every_tick() {
+    let f=Fixture::new();f.write(PANEL,"56");f.write(GROUP,"34");
+    let mut o=Observer::default();assert!(o.sample(&f.0,1,false).package.is_none());
+    f.write(WINDOW,"mCurrentFocus=Window{w u0 dev.restored/.A}");
+    assert!(o.sample(&f.0,100,false).package.is_none());
+    assert_eq!(o.sample(&f.0,8001,false).package.as_deref(),Some("dev.restored"));
+}
+
+#[test]
+fn held_query_always_refreshes_window_but_real_panel_edge_wins() {
+    let f=Fixture::new();let mut o=Observer::default();
+    f.write(PANEL,"50");f.write(POWER,"mWakefulness=Awake");
+    f.write(WINDOW,"mCurrentFocus=Window{w u0 com.test.first/.A}");
+    assert_eq!(o.patrol(&f.0,10,true,false,|_|false).package.as_deref(),Some("com.test.first"));
+    f.write(WINDOW,"mCurrentFocus=Window{w u0 com.test.second/.A}");
+    assert_eq!(o.patrol(&f.0,150,true,false,|_|false).package.as_deref(),Some("com.test.second"));
+    f.write(PANEL,"0");f.write(POWER,"mWakefulness=Dozing");
+    assert_eq!(o.patrol(&f.0,151,true,false,|_|false).screen_on,Some(false));
+    assert!(o.dark_panel(&f.0).is_none());
+}
+
+#[test]
+fn late_app_change_invalidates_only_identity_and_no_dark_grant() {
+    let f=Fixture::new(); let mut o=Observer::default();
+    f.write(GROUP,"30");f.write("proc/30/cmdline","dev.chat");f.write(PANEL,"8");
+    assert!(o.sample(&f.0,100,false).confirmed);
+    f.write("proc/30/cmdline","dev.scan");
+    assert_eq!(o.recheck(&f.0),Err(Some(true)));
+    assert!(!o.stable_lit(&f.0));
+    f.write(PANEL,"0");assert_eq!(o.recheck(&f.0),Err(None));
+    assert!(o.dark_panel(&f.0).is_none());
+}

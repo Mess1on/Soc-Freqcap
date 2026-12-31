@@ -845,3 +845,31 @@ fn msm_reason_and_veto_are_non_authorizing() -> io::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn monitored_policy_requires_fresh_matching_evidence_and_no_msm_veto() -> io::Result<()> {
+    let f=Fixture::cpu()?;let mut e=f.engine()?;
+    let dump="proc/oplus_freqreq_monitor/fqm_dump";
+    f.put("proc/oplus_freqreq_monitor/fqm_enable","enabled=1\n")?;
+    f.put("proc/oplus_freqreq_monitor/fqm_dump_enable","1\n")?;
+    let head="cnt, 2\nreq, index, timestamp, cluster, pid, larget_min, smallest_max, min, max, max_cluster, comm, utc, stack\n";
+    let row=|ts,lim|format!("7, 3, {ts}, 1, 44, 0, 42, 0, {lim}, 1, fixture, time, freq_qos_update_request<-store_scaling_max_freq<-other\n");
+    let mut t=libc::timespec{tv_sec:0,tv_nsec:0};
+    // SAFETY: a single valid writable timespec, same clock as the engine.
+    assert_eq!(unsafe{libc::clock_gettime(libc::CLOCK_MONOTONIC,&mut t)},0);
+    let now=t.tv_sec*1000+t.tv_nsec/1000000;
+    let valid=row(now,4396800);
+    let cases=[("fqm_missing",String::new()),("fqm_mismatch",row(now,2227200)),
+      ("fqm_conflict",format!("{valid}{}",row(now,2438400))),("fqm_format",row(now+500000,4396800)),
+      ("stabilizing",valid.clone())];
+    for (reason,text) in cases {
+        f.put(dump,&format!("{head}{text}"))?;
+        assert_eq!(e.apply_cpu(6,2438400)?.status,Status::Pending);
+        assert_eq!(e.cpu_gate(6),reason);assert_eq!(f.read(MAX6)?,"4396800\n");
+        assert!(!e.owns_cpu_request(6));
+    }
+    f.put(MSM,"6:4396800 7:4396800")?;
+    assert_eq!(e.apply_cpu(6,2438400)?.status,Status::Pending);
+    assert_eq!(e.cpu_gate(6),"msm_vote");assert!(!e.owns_cpu_request(6));
+    Ok(())
+}

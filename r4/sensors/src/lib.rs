@@ -80,6 +80,7 @@ pub struct Sample {
     pub psi_frozen: i32,
     pub avg10x100: i32,
     pub psi_pct: i32,
+    pub psi_total_us: Option<i64>,
     pub skin_c: i32,
     pub adpf: i32,
     pub smart_temp: i32,
@@ -110,7 +111,7 @@ impl Default for Sample {
             battery_cut: 0, delta: 0, raw_delta: 0, smart_cpu: [0; 4], smart_gpu: 0,
             smart_max_khz: [0; 16],
             fsm: 0, psi_steps: 0, stall: -1, psi_base: 0, psi_frozen: 0, avg10x100: 0,
-            psi_pct: -1, skin_c: -1, adpf: -1, smart_temp: -1, cpu_busy: -1,
+            psi_pct: -1, psi_total_us:None, skin_c: -1, adpf: -1, smart_temp: -1, cpu_busy: -1,
             cpu_weighted: -1, peak: -1, prime: -1, gpu_busy: -1, wait: 0, alpha: 0,
             relief_mask: 0, current_ma: -1, power_mw: -1, energy_mj: 0,
             covered_ms: 0, off_ms: 0, off_uah: 0, meter: -1, stat_power: "unknown",
@@ -246,6 +247,7 @@ impl Monitor {
         // psi_pct remains the validity marker (-1) and the legacy rounded metric.
         s.avg10x100 = pressure.map_or(0, |p| p.avg);
         s.psi_pct = pressure.map_or(-1, Pressure::percent);
+        s.psi_total_us = pressure.and_then(|p|p.total);
         self.energy.tick(&fs, c, now_ms, (screen_off,daily), &mut s, (&mut self.meter,unit));
         self.adapt.tick(c, now, active, pressure, &mut s);
         if edge { self.smart.strategy(c.smart); self.sampler = acquire::Sampler::default(); }
