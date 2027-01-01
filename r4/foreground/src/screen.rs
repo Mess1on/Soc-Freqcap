@@ -61,6 +61,7 @@ pub(crate) struct Screen {
     retry: i64,
     candidate: Option<(String,bool,i64)>,
     checked: Option<i64>,
+    confirmed_awake: bool,
     ticks: u8,
     last_raw: Option<bool>,
     pub on: Option<bool>,
@@ -71,6 +72,7 @@ impl Screen {
     pub fn invalidate(&mut self) {
         self.candidate = None;
         self.checked = None;
+        self.confirmed_awake = false;
         self.selected = None;
         self.on = None;
         self.deep = false;
@@ -106,10 +108,24 @@ impl Screen {
         panel.dark().then_some(panel)
     }
 
+    /// Read-only dark veto used by `Observer::idle_dark_hint`. Only the
+    /// already selected fast panel is re-read; any missing/changed/mismatched
+    /// state denies. It never runs a power RPC and never mutates the state.
+    pub(crate) fn trusted_dark(&self, root: &Root) -> bool {
+        if self.on != Some(false) || self.last_raw != Some(false) || self.mismatch != 0 { return false; }
+        let Some(path) = self.selected.as_deref() else { return false };
+        read(root, path) == Some(false)
+    }
+
     pub fn deep_idle(&self) -> bool { self.deep && self.on == Some(false) }
 
     pub fn stable_lit(&self) -> bool {
         self.on==Some(true) && self.last_raw==Some(true) && self.selected.is_some() && self.mismatch==0
+    }
+
+    pub fn recent_awake(&self,now:i64)->bool {
+        self.stable_lit() && self.confirmed_awake
+            && self.checked.is_some_and(|t|(0..1000).contains(&now.saturating_sub(t)))
     }
 
     pub fn changed(&self, root: &Root) -> bool {
@@ -150,6 +166,7 @@ impl Screen {
             let panel = self.dark_panel(root);
             let (answer, deep) = power(root, panel.as_ref());
             self.deep = deep;
+            self.confirmed_awake = answer==Some(true) && raw==Some(true);
             // A transition while the service was answering cannot certify
             // darkness. Let the next sample re-read both sources.
             if self.selected.as_ref().is_some_and(|path| read(root, path) != raw) {

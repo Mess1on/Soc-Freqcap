@@ -1588,3 +1588,98 @@ fn limiter_withdrawal_never_lifts_above_pretrial_cap() -> io::Result<()> {
     m.check("1996800","2112000","600000000");
     assert!(d.finish()?.is_empty());m.check("3628800","4608000","900000000");Ok(())
 }
+
+#[test]
+fn usage_snapshot_private_bound_to_owner_and_excluded_from_status()->io::Result<()> {
+    use std::os::unix::fs::{MetadataExt,PermissionsExt};
+    let m=Mirror::kin()?;let p=&m.0;let pid=std::process::id();
+    m.put(&format!("proc/{pid}/stat"),&format!("{pid} (socfreqd) S {}42 0", "0 ".repeat(18)))?;
+    let mut d=Daemon::claim(p)?;assert!(d.prepare(p).is_some());
+    let mut x=Input{screen:Some(true),confirmed:true,package:Some("dev.sample".into()),source:"window".into(),..Input::default()};
+    x.sample.stat_power="on";x.sample.daily_mw=Some(1250);x.sample.current_ma=312;
+    x.sample.pack_uv=Some(4000000);x.sample.pack_temp=Some(303);x.sample.capacity=72;x.sample.pack_full=Some(5400000);
+    let now=crate::service::elapsed_ms();d.record_daily(now-1000,true,&x);d.record_daily(now,true,&x);
+    d.publish_usage(p,now,&x);let file=p.runtime.join("usage.frame");
+    assert_eq!(file.metadata()?.mode()&0o777,0o600);
+    let bytes=crate::api_status::usage_report(p).unwrap();let raw=std::str::from_utf8(&bytes).unwrap();
+    assert!(raw.contains("usage_sensors=4000000,303,72,5400000\n"));
+    assert!(raw.contains("usage_row_0=dev.sample,daily,1000,1250,312000,1000,303000,303\n"));
+    let old=file.metadata()?.ino();d.publish_usage(p,now+500,&x);assert_eq!(old,file.metadata()?.ino());
+    x.now=mono_ms();let status=d.sampled(p,&x,true)?;assert!(!status.contains("usage_row_"));
+    assert_eq!(crate::dispatch(p,&["usage-report".into(),"extra".into()]),Some(2));
+    fs::set_permissions(&file,fs::Permissions::from_mode(0o644))?;assert!(crate::api_status::usage_report(p).is_none());
+    fs::set_permissions(&file,fs::Permissions::from_mode(0o600))?;
+    fs::write(&file,raw.replacen("usage_token=","usage_token=0",1))?;assert!(crate::api_status::usage_report(p).is_none());
+    fs::write(&file,raw)?;fs::write(p.data.join("pause"),"1")?;assert!(crate::api_status::usage_report(p).is_none());
+    fs::remove_file(p.data.join("pause"))?;d.finish()?;assert!(crate::api_status::usage_report(p).is_none());Ok(())
+}
+
+#[test]
+fn discharge_history_roundtrip_with_active_owner()->io::Result<()> {
+    use crate::daemon::power_log::command;
+    let m=Mirror::kin()?;let p=&m.0;let pid=std::process::id();
+    m.put(&format!("proc/{pid}/stat"),&format!("{pid} (socfreqd) S {}42 0", "0 ".repeat(18)))?;
+    let mut d=Daemon::claim(p)?;assert!(d.prepare(p).is_some());
+    let mut x=Input{screen:Some(true),confirmed:true,package:Some("dev.session".into()),source:"window".into(),..Input::default()};
+    x.sample.stat_power="on";x.sample.daily_mw=Some(1250);x.sample.current_ma=312;
+    x.sample.capacity=81;x.sample.pack_full=Some(5400000);
+    let t=crate::service::elapsed_ms();
+    for now in [t-1000,t] {d.advance_usage(p,now,&x);d.record_daily(now,true,&x);d.publish_usage(p,now,&x);}
+    let raw=String::from_utf8(crate::api_status::usage_report(p).unwrap()).unwrap();
+    let id=raw.lines().find_map(|l|l.strip_prefix("usage_id=")).unwrap();
+    assert!(raw.contains("usage_row_0=dev.session,daily,1000,1250,312000,"));
+    d.archive_usage(p);assert!(command(p,"list","-")?.is_empty());assert!(command(p,"delete",id).is_err());
+    d.finish_recording(p)?;assert_eq!(command(p,"list","-")?,format!("{id},1000\n"));
+    assert_eq!(command(p,"get",id)?,raw);assert_eq!(command(p,"delete",id)?,"ok\n");
+    assert!(command(p,"list","-")?.is_empty());assert!(command(p,"delete",id).is_err());
+    assert_eq!(fs::read_to_string(p.data.join("games.txt"))?,"dev.game\n");Ok(())
+}
+
+#[test]
+fn trial_retired_before_slow_sample_and_no_raise_after_external_change() -> io::Result<()> {
+    for mode in ["touch", "outside", "tighter"] {
+        let m=Mirror::new()?;
+        let p=&m.0;
+        let base=CONF.replace("CPU_PCT_LITTLE=55","CPU_PCT_LITTLE=56");
+        fs::write(p.config(),format!("{base}LIMITER=1\nR4_OPT_LIMITER=1\n"))?;
+        m.put(&format!("{C}/policy0/cpuinfo_cur_freq"),"1996800")?;
+        m.put("proc/pressure/cpu","some avg10=0.00 total=1000\n")?;
+        let mut d=Daemon::claim(p)?;
+        let mut x=Input{now:mono_ms(),screen:Some(true),package:Some("dev.daily".into()),
+            confirmed:true,source:"window".into(),..Input::default()};
+        x.sample.stat_power="on";x.sample.psi_pct=0;
+        for i in 1..=5 {
+            m.put("proc/stat",&format!("cpu0 {} 0 0 {}\n",10*i,90*i))?;
+            assert!(d.prepare(p).is_some());d.sampled(p,&x,true)?;x.now+=1000;
+        }
+        assert!(d.active_trial());m.check("1900800","2112000","600000000");
+        if mode=="outside" {m.put(&format!("{C}/policy0/scaling_max_freq"),"1536000")?;}
+        if mode=="tighter" {fs::write(p.config(),base.replace("LITTLE=56","LITTLE=44"))?;}
+        // No WM fixture exists: the bounded retraction needs only the live
+        // boot, original request and device. A changed generation cannot raise.
+        d.retire_short_trial(p)?;
+        match mode {
+            "touch"=>{m.check("1996800","2112000","600000000");assert!(!d.active_trial());},
+            "outside"=>m.check("1536000","2112000","600000000"),
+            _=>{m.check("1900800","2112000","600000000");assert!(d.prepare(p).is_some());
+                d.sampled(p,&x,true)?;
+                assert!(fs::read_to_string(p.root.join(C).join("policy0/scaling_max_freq"))?.trim().parse::<i64>().unwrap()<=1900800);}
+        }
+        assert!(d.finish()?.is_empty());
+        if mode=="outside" {m.check("1536000","4608000","900000000");}
+    }
+    Ok(())
+}
+
+#[test]
+fn dark_hint_only_after_full_release_and_no_control_requests() -> io::Result<()> {
+    let m=Mirror::new()?;let p=&m.0;let mut d=Daemon::claim(p)?;
+    assert!(!d.passive_dark());assert!(d.prepare(p).is_some());
+    let x=Input{now:mono_ms(),screen:Some(false),..Input::default()};
+    d.sampled(p,&x,true)?;
+    assert!(d.passive_dark());
+    let mut lit=Input{now:mono_ms(),screen:Some(true),confirmed:true,source:"window".into(),package:Some("dev.daily".into()),..Input::default()};
+    lit.sample.stat_power="on";
+    d.sampled(p,&lit,true)?;assert!(!d.passive_dark());
+    assert!(d.finish()?.is_empty());Ok(())
+}

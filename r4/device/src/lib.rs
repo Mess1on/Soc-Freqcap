@@ -146,6 +146,7 @@ pub struct Engine {
     vote_nodes: [Option<(fs::Node, String)>;16],
     expired: [Option<cpu::Expired>;16],
     fqm_deferred: u64,
+    denied_siblings: cpu::DeniedSiblings,
     gpu_retry: i64,
     gpu_errors: u8,
     handoff: HandoffReport,
@@ -161,7 +162,7 @@ impl Engine {
         Ok(Self {
             startup: !journal.rows.is_empty(), root, journal,
             screen_off: false, resume_at: 0, samples: [None; 16],
-            cpu_gate: ["-";16],observed_max: [None;16], vote_nodes:Default::default(), expired:Default::default(),fqm_deferred:0, gpu_retry: 0, gpu_errors: 0, handoff: HandoffReport::default(),
+            cpu_gate: ["-";16],observed_max: [None;16], vote_nodes:Default::default(), expired:Default::default(),denied_siblings:Default::default(),fqm_deferred:0, gpu_retry: 0, gpu_errors: 0, handoff: HandoffReport::default(),
         })
     }
 
@@ -176,10 +177,15 @@ impl Engine {
         self.cpu_gate.get(id as usize).copied().unwrap_or("-")
     }
     pub fn clear_patrol_diagnostics(&mut self) {
+        self.denied_siblings.begin();
         self.cpu_gate.fill("-"); self.observed_max.fill(None);
     }
     pub fn take_patrol_max(&mut self,id:usize)->Option<i64> {
+        self.denied_siblings=Default::default();
         self.observed_max.get_mut(id)?.take()
+    }
+    pub fn has_cpu_record(&self,id:u32)->bool {
+        self.journal.rows.iter().any(|r|r.cpu && cpu::id(&r.path)==Some(id))
     }
     pub fn owns_cpu_request(&self, id:u32)->bool {
         self.journal.rows.iter().any(|r|r.cpu && cpu::id(&r.path)==Some(id) && r.valid() && r.until==0)
@@ -187,7 +193,7 @@ impl Engine {
     pub fn owns_gpu_request(&self)->bool {
         self.journal.rows.iter().any(|r|!r.cpu && r.valid() && r.until==0)
     }
-    pub fn clear_expired(&mut self){self.expired.fill(None);}
+    pub fn clear_expired(&mut self){self.expired.fill(None);self.denied_siblings=Default::default();}
     /// Cancel only volatile evidence; never discard a live restoration record.
     pub fn reset_cpu_observations(&mut self) {
         self.clear_expired();

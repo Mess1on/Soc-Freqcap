@@ -72,6 +72,9 @@ impl Thermal {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Feedback { Wait, Reduce, Relax }
 
+/// Time the new ceiling gets before its frames may be measured.
+const SETTLE_MS: i64 = 1200;
+
 #[derive(Default)]
 pub(super) struct Window {
     span: i64,
@@ -84,6 +87,13 @@ pub(super) struct Window {
 }
 
 impl Window {
+    /// A new ceiling invalidates everything measured at the old one: clear stale means and
+    /// filtering, but preserve outstanding frame debt for immediate safety.
+    pub fn isolate(&mut self, at: i64) {
+        (self.span, self.n, self.mean, self.m2, self.filtered) = (0, 0, 0.0, 0.0, None);
+        self.settle_until = at.saturating_add(SETTLE_MS);
+    }
+
     fn delay(&mut self, raw: f64, mode: Correction) -> f64 {
         if mode != Correction::Delay { return raw; }
         // Welford variance of instantaneous FPS, normalized to be independent
@@ -97,8 +107,11 @@ impl Window {
 
     pub fn push(&mut self, dt:&[i64], at:i64, b:Budget, target:f64, held:bool) -> Result<Feedback,&'static str> {
         if dt.is_empty() || dt.len()>128 {return Err("stale");}
+        // Guard rail is independent of the dwell filter. Never hide a queue
+        // or a sustained stall at the beginning of a new frequency step.
         for &d in dt {
             if !(MS..=250*MS).contains(&d) {return Err("sequence");}
+            if d>b.slow_beat*3 {return Err("burst");}
             self.span+=d;
             self.n+=1;
             let fps=1e9/d as f64;
@@ -106,9 +119,10 @@ impl Window {
             self.mean+=delta/self.n as f64;
             self.m2+=delta*(fps-self.mean);
             self.debt=(self.debt+d-b.slow_beat-b.slow_beat/12).max(0);
-            if d>b.slow_beat*3 || self.debt>b.slow_beat*2 {return Err("burst");}
+            if self.debt>b.slow_beat*2 {return Err("burst");}
         }
         if self.span<500*MS || self.n<8 {return Ok(Feedback::Wait);}
+        let measured_span=self.span;
         let raw=self.span as f64/self.n as f64;
         let delay=self.delay(raw,b.correction);
         (self.span,self.n,self.mean,self.m2)=(0,0,0.0,0.0);
@@ -117,7 +131,8 @@ impl Window {
         // Balanced tolerance is internal; MHz never enters the frame budget.
         let error=delay*(target-b.fps as f64/60.0)-1e9;
         if error>0.0 {return if held {Ok(Feedback::Relax)} else {Err("average")};}
-        if at<self.settle_until {return Ok(Feedback::Wait);}
+        let window_start=at.saturating_sub((measured_span+MS-1)/MS);
+        if self.settle_until>0 && window_start<self.settle_until {self.filtered=None;return Ok(Feedback::Wait);}
         self.settle_until=0;
         Ok(Feedback::Reduce)
     }
@@ -178,5 +193,33 @@ mod tests {
         let b=Budget::read(&Config::parse(Fields::parse("")),90,8_333_333).unwrap();
         let dt=[8_333_333,8_333_333,16_666_666].repeat(16);
         assert_eq!(Window::default().push(&dt,540,b,90.0,true),Ok(Feedback::Reduce));
+    }
+    fn rated(fps:i64)->Budget {
+        Budget::read(&Config::parse(Fields::parse("")),fps,10*MS).unwrap()
+    }
+    #[test]
+    fn a_new_ceiling_never_inherits_the_previous_samples() {
+        let b=rated(60);
+        let mut w=Window::default();
+        // A partial window measured at the old ceiling.
+        assert_eq!(w.push(&[16*MS;20],1000,b,60.0,true),Ok(Feedback::Wait));
+        assert_eq!((w.n,w.span),(20,320*MS));
+        w.isolate(1000);
+        assert_eq!((w.n,w.span,w.debt,w.settle_until,w.filtered),(0,0,0,2200,None));
+        assert_eq!(w.push(&[16*MS;32],1512,b,60.0,true),Ok(Feedback::Wait));
+        assert_eq!(w.push(&[16*MS;32],2330,b,60.0,true),Ok(Feedback::Wait));
+        assert_eq!(w.push(&[16*MS;32],2842,b,60.0,true),Ok(Feedback::Reduce));
+        assert_eq!(w.settle_until,0);
+    }
+    #[test]
+    fn hard_stalls_are_never_hidden_by_the_settle_period() {
+        let b=rated(60);
+        let mut w=Window::default();
+        w.isolate(1000);
+        assert_eq!(w.push(&[40*MS;4],2150,b,60.0,true),Err("burst"));
+        // More than three beats is a veto even inside the settle period.
+        assert_eq!(w.push(&[70*MS],2150,b,60.0,true),Err("burst"));
+        assert_eq!(w.push(&[250*MS+1],2150,b,60.0,true),Err("sequence"));
+        assert_eq!(w.push(&[16*MS;129],2150,b,60.0,true),Err("stale"));
     }
 }

@@ -347,3 +347,94 @@ fn mixed_recheck_does_not_issue_authority_or_cross_a_focus_edge(){
     assert!(!o.stable_package(&f.0,"dev.next"));
     assert_eq!(o.window_causes(),[0,0,0,3,0]);
 }
+
+#[test]
+fn released_game_power_reuse_is_bounded_and_never_authorizes_exit() {
+    let f=Fixture::new();let mut o=Observer::default();
+    f.write(PANEL,"80"); f.write(POWER,"mWakefulness=Awake");
+    f.write(WINDOW,"mCurrentFocus=Window{u0 dev.game/.Main}");
+    let game=|p:&str|p=="dev.game";
+    assert!(o.released_game(&f.0,100,game).confirmed);
+    f.write(POWER,"mWakefulness=Asleep");
+    assert_eq!(o.released_game(&f.0,1099,game).screen_on,Some(true));
+    let dark=o.released_game(&f.0,1100,game);
+    assert!(!dark.confirmed && dark.screen_on==Some(false));
+    f.write(POWER,"mWakefulness=Awake");assert!(o.released_game(&f.0,1500,game).confirmed);
+    f.write(POWER,"mWakefulness=Asleep");f.write(WINDOW,"mCurrentFocus=Window{u0 dev.daily/.Home}");
+    let exit=o.released_game(&f.0,1550,game);
+    assert!(!exit.confirmed && exit.screen_on==Some(false));
+    f.write(POWER,"mWakefulness=Awake");assert!(o.released_game(&f.0,1710,game).confirmed);
+    f.write(PANEL,"0");f.write(POWER,"mWakefulness=Asleep");
+    assert_eq!(o.released_game(&f.0,1730,game).screen_on,Some(false));
+}
+
+#[test]
+fn reused_snapshot_buffers_keep_each_pid_identity_bounded() {
+    let f=Fixture::new(); let mut o=Observer::default();
+    f.write(PANEL,"40"); f.write(GROUP,"71 72");
+    // The second, shorter cmdline must not inherit bytes from the first.
+    f.write("proc/71/cmdline","com.test.game:longservice\0ignored\0");
+    f.write("proc/72/cmdline","com.test.game\0");
+    let first=o.sample(&f.0,1,false);
+    assert_eq!(first.package.as_deref(),Some("com.test.game"));
+    assert!(first.confirmed && first.screen_on==Some(true));
+    assert!(!o.changed(&f.0));
+    f.write("proc/71/cmdline","dev.next\0");
+    assert!(o.changed(&f.0));
+    assert!(o.sample(&f.0,2,false).package.is_none());
+    f.write(GROUP,"72");
+    assert_eq!(o.sample(&f.0,3,false).package.as_deref(),Some("com.test.game"));
+}
+
+#[test]
+fn idle_dark_hint_is_veto_only_and_next_full_sample_revalidates_power() {
+    let f=Fixture::new(); let mut o=Observer::default();
+    // No verified state, relative path or another root can never offer it.
+    assert!(!o.idle_dark_hint(&f.0));
+    assert!(!o.idle_dark_hint(std::path::Path::new("relative")));
+    assert!(!o.idle_dark_hint(&Fixture::new().0));
+    f.write(PANEL,"0"); f.write(POWER,"mWakefulness=Asleep\nmDeviceIdleMode=true");
+    let empty=Fixture::new();
+    let mut unknown=Observer::default();
+    empty.write(PANEL,"0");
+    assert_eq!(unknown.sample(&empty.0,1,false).screen_on,None);
+    assert!(!unknown.idle_dark_hint(&empty.0),"unverified dark is not a hint");
+    let base=sf_foreground::query_costs();
+    assert_eq!(o.sample(&f.0,10,false).screen_on,Some(false));
+    let dark=sf_foreground::query_costs();
+    assert!(dark[2].0>base[2].0 && dark[0].0==base[0].0,"dark sample owns one power read");
+    // The hint only re-reads the selected fast panel: no RPC and no state change.
+    assert!(o.idle_dark_hint(&f.0));
+    assert_eq!(sf_foreground::query_costs(),dark,"idle hint must not issue RPC");
+    // A lit, missing or changed panel vetoes immediately without any RPC.
+    f.write(PANEL,"77");
+    assert!(!o.idle_dark_hint(&f.0));
+    assert_eq!(sf_foreground::query_costs(),dark);
+    f.remove(PANEL);
+    assert!(!o.idle_dark_hint(&f.0));
+    f.write(PANEL,"0");
+    assert!(o.idle_dark_hint(&f.0));
+    // The next full sample still does its strict power verification even
+    // before the old due period; the hint cannot suppress or renew it.
+    let strict=o.patrol(&f.0,100,false,false,|_|false);
+    assert_eq!(strict.screen_on,Some(false));
+    let after_strict=sf_foreground::query_costs();
+    assert!(after_strict[2].0>dark[2].0,"full sample must revalidate power");
+    assert!(o.idle_dark_hint(&f.0));
+    // A later positive power observation wins over the previous dark hint.
+    f.write(POWER,"mWakefulness=Awake");
+    assert_eq!(o.patrol(&f.0,200,false,false,|_|false).screen_on,Some(true));
+    assert!(sf_foreground::query_costs()[2].0>after_strict[2].0);
+    assert!(!o.idle_dark_hint(&f.0));
+}
+
+#[test]
+fn clean_overlay_target_needs_direct_window_and_torn_answer_revokes(){
+    let f=Fixture::new(); f.write(GROUP,"33");f.write("proc/33/cmdline","dev.overlay");f.write(PANEL,"42");
+    f.write(POWER,"mWakefulness=Awake");let mut o=Observer::default();
+    let probe=|o:&mut Observer,at|o.patrol_strict(&f.0,at,false,false,|_|false,|name|name=="dev.overlay");
+    f.write(WINDOW,"mCurrentFocus=Window{1 u0 dev.overlay/.A}");
+    let good=probe(&mut o,100);assert!(good.confirmed);assert_eq!(good.source,"window");
+    f.write(WINDOW,"mCurrentFocus=Window{1 u0 dev.other/.A}");assert!(!probe(&mut o,400).confirmed);
+    f.remove(WINDOW);assert!(!probe(&mut o,600).confirmed);
+}

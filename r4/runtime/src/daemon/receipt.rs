@@ -12,6 +12,7 @@ use std::{fmt::Write, io};
 const LIMIT: usize = 8191;
 
 pub(super) struct Cpu {
+    unchanged:bool,
     id: u32,
     pub state: CpuSnapshot,
     pub goal: i64,
@@ -81,9 +82,6 @@ impl Daemon {
                 && !pending.is_empty());
         let active = self.scene.applies() && !restoring && self.failures == 0;
         let pid = std::process::id();
-        let backend = self.events.backend();
-        let count = self.events.stats.count + self.events.stream_seen();
-        let lost = self.events.stats.lost + self.events.stream_lost();
         let ev = if self.action != ControlAction::Apply
             && self.cfg.cpumax_random_evidence == RandomEvidence::Required
         {
@@ -184,6 +182,7 @@ impl Daemon {
                 confirmed:journal && max==goal && settled & (1 << id) != 0,
             });
             rows.push(Cpu {
+                unchanged:before==Some(max),
                 id: p.id,
                 state,
                 goal,
@@ -262,12 +261,38 @@ impl Daemon {
             && !self.cfg.cpumax_half_step && self.cfg.cpumax_random_drop_pct==0
             && !self.submitted[16] && matches!(result,"matched"|"lower"|"inactive")
             && !matches!(input.frame.category, Some(0|5));
+        let age=observed.saturating_sub(input.now);
+        #[cfg(test)] let age=paths.replay_age_ms.unwrap_or(age);
+        if self.scene==Scene::Normal && self.action==ControlAction::Apply {
+            let mut alerts=self.events.armed;
+            let safe=self.eff.eligible && input.overlay_valid && !self.cfg.cpumax_half_step
+                && self.cfg.cpumax_random_drop_pct==0 && !self.submitted[16]
+                && matches!(result,"matched"|"lower"|"inactive")
+                && !matches!(input.frame.category,Some(0|5))
+                && matches!(input.frame.mode,Mode::Global) && !self.game_pending
+                && (0..=350).contains(&age);
+            let mut quiet=0u16;
+            for (pol,row) in policies.iter().zip(&rows){
+                let id=pol.id as usize;
+                let no_row=!self.e.owns_cpu_request(pol.id) && !self.e.has_cpu_record(pol.id);
+                let watch=pol.members!=0 && pol.members & !0xffff == 0
+                    && !policies.iter().any(|other|other.id!=pol.id && pol.members&other.members!=0)
+                    && row.state.min_khz.is_some_and(|min|min>0 && min<row.goal)
+                    && (0..16).all(|j|pol.members&(1<<j)==0 || i64::from(alerts[j])==row.goal);
+                let same=matches!(row.gate,"not_attempted") || row.unchanged;
+                if let Some(level)=self.plans[id].quiet_threshold(pol,input.now,self.e.cpu_gate(pol.id),row.state.max_khz,
+                    safe && no_row && watch && same && row.result=="pending") {
+                    for (j,v) in alerts.iter_mut().enumerate(){if pol.members&(1<<j)!=0 {*v=level;}}
+                    quiet|=1<<id;
+                }
+            }
+            self.events.arm(input.now,alerts);
+            self.eff.note_arms(if self.events.stream.backend()==1 {quiet}else{0});
+        } else {self.eff.idle_axes=0;}
         // Phase 2 is post-action observation only. No proposed ceiling is
         // returned to apply_cpu and no input stream is opened.
         let sample=&input.sample;
         let now_boot=crate::service::elapsed_ms();
-        let age=observed.saturating_sub(input.now);
-        #[cfg(test)] let age=paths.replay_age_ms.unwrap_or(age);
         let gate=if !daily_metrics || !active || !input.overlay_valid || !journal_ok || self.action!=ControlAction::Apply
             || !matches!(input.source.as_str(),"acc"|"top"|"window") || !matches!(input.frame.mode,Mode::Global)
             || matches!(input.frame.category,Some(0|5)) || sample.stat_power!="on" || self.game_pending || self.game_cap.is_some()
@@ -279,6 +304,18 @@ impl Daemon {
             Some("conflict")
         } else if !sample.measured_ms.is_some_and(|t| t>0 && (0..=6000).contains(&now_boot.saturating_sub(t)))
             || !(0..=350).contains(&age) {Some("missing")} else {None};
+        if daily_metrics && active && !self.active_trial(){
+            self.eff.eco.map.refresh(&paths.root,&policies,observed);
+        }
+        self.eff.eco.report(input,&policies,&rows,settled,gate);
+        // Observations can veto, but they never grant a write, even when all
+        // historical observations indicate a gain. Do not mix active trials.
+        let natural=daily_metrics && active && journal_ok && !blocked && !self.active_trial()
+            && input.overlay_valid && input.frame.mode==Mode::Global && (0..=350).contains(&age)
+            && matches!(input.source.as_str(),"top"|"window"|"acc") && sample.stat_power=="on"
+            && !self.submitted.iter().any(|x|*x) && self.random.iter().all(Option::is_none)
+            && sample.measured_ms.is_some_and(|t| t>0 && (0..=6000).contains(&now_boot.saturating_sub(t)));
+        self.eff.eco.pairing.observe(input,&policies,&rows,measured,natural && !self.cfg.cpumax_half_step && self.cfg.cpumax_random_drop_pct==0);
         self.eff.shadow.observe(paths,input,&policies,&rows,settled,gate);
         let gpu = Gpu {
             goal,
@@ -288,6 +325,9 @@ impl Daemon {
             backend: gpu_backend,
             report: self.gpu,
         };
+        let backend = self.events.backend();
+        let count = self.events.stats.count + self.events.stream_seen();
+        let lost = self.events.stats.lost + self.events.stream_lost();
         Ok(Receipt {
             tick: self.tick,
             observed,

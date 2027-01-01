@@ -19,6 +19,14 @@ use decision::Previous;
 pub use decision::Selector;
 mod drift;
 mod efficiency;
+mod daily;
+mod energy_map;
+mod economy;
+mod pairing;
+mod contact;
+mod edge;
+mod usage;
+pub(crate) mod power_log;
 mod shadow;
 mod game;
 mod history;
@@ -111,12 +119,14 @@ struct Watch {
     perf_only:bool,
     retry:i64,
     enabled:bool,
+    armed:[u32;16],
 }
 impl Watch {
     fn new(enabled:bool)->Self {
-        Self{stream:Events::start(0),stats:Stats::default(),active:false,perf_only:false,retry:0,enabled}
+        Self{stream:Events::start(0),stats:Stats::default(),active:false,perf_only:false,retry:0,enabled,armed:[0;16]}
     }
     fn suspend(&mut self) {
+        self.armed=[0;16];
         if !self.active {return;}
         self.stats.count=self.stats.count.saturating_add(self.stream.seen());
         self.stats.lost=self.stats.lost.saturating_add(self.stream.lost());
@@ -128,7 +138,7 @@ impl Watch {
         self.retry=now+if self.perf_only {0}else{60_000};
     }
     fn arm(&mut self,now:i64,goals:[u32;16]) {
-        self.active=true;
+        self.active=true; self.armed=goals;
         if !self.enabled{return;}
         if self.stream.backend()==0 && now>=self.retry {
             self.stream=Events::start(if self.perf_only{3}else{1});
@@ -144,12 +154,16 @@ impl Watch {
     fn backend(&self)->&'static str {
         match self.stream.backend(){1=>"ebpf",2=>"perf",_ if self.active=>"poll",_=>"off"}
     }
-    fn wait(&mut self,delay:i32)->io::Result<u32>{
-        let mut f=libc::pollfd{fd:self.stream.fd(),events:libc::POLLIN,revents:0};
-        // SAFETY: f is a single initialized descriptor for this bounded poll.
-        let n=unsafe{libc::poll(&mut f,1,delay)};
+    fn wait(&mut self,delay:i32,touch:Option<i32>,edge:i32)->io::Result<u32>{
+        let mut f=[libc::pollfd{fd:self.stream.fd(),events:libc::POLLIN,revents:0},
+            libc::pollfd{fd:touch.unwrap_or(-1),events:libc::POLLIN,revents:0},
+            libc::pollfd{fd:edge,events:libc::POLLIN,revents:0}];
+        // SAFETY: three initialized descriptors borrowed only during poll.
+        let n=unsafe{libc::poll(f.as_mut_ptr(),3,delay)};
+        let f=&f[0];
         if n<0 {let e=io::Error::last_os_error();if e.kind()==io::ErrorKind::Interrupted{return Ok(0);}return Err(e);}
         if n==0 {return Ok(0);}
+        if f.revents==0{return Ok(0);}
         self.stats.wakes+=1;
         let was=self.stream.backend();let lost=self.stream.lost();
         let bits=self.stream.drain();
@@ -172,6 +186,8 @@ pub struct Daemon {
     controls:crate::controls::Controls,
     threads:crate::threads::Threads,
     limiter:crate::limiter::Limiter,
+    contact:contact::Contact,
+    edge:edge::Edge,
     quiet:crate::limiter::QuietLoad,
     random_reason:&'static str,
     random:[Option<RandomTrial>;16],
@@ -214,7 +230,7 @@ impl Daemon {
         let controls=crate::controls::Controls::discover(paths,&topology);
         let cfg=Config::load(paths)?;
         let started=mono_ms();
-        Ok(Self {owner,controls,threads,topology,limiter:Default::default(),random:[None;16],temporary:[None;16],
+        Ok(Self {owner,controls,threads,topology,edge:Default::default(),contact:Default::default(),limiter:Default::default(),random:[None;16],temporary:[None;16],
             quiet:Default::default(),random_reason:"inactive",
             min_state:"off",trial:Default::default(),game_cap:None,game_pending:false,session:None,selector:Selector::default(),scene:Scene::Recovery,e:engine,
             eff:Default::default(),events:Watch::new(paths.root==std::path::Path::new("/")),fas:sf_fas::Observer::default(),stamp:None,cfg,started,tick:0,drift:Default::default(),submitted:[false;17],gpu_before:None,gpu_path:None,
@@ -251,8 +267,22 @@ impl Daemon {
             (self.cfg.fields.on("CHG_UNCAP",true) && plugged
                 .is_some_and(|charging|charging!=(self.scene==Scene::Charging)))
     }
+    // No lease, no outstanding handback, and no writer dependent on darkness.
+    pub(crate) fn passive_dark(&self)->bool {
+        self.scene==Scene::Off && self.action==ControlAction::Handoff && self.failures==0
+            && !self.sleeping() && !self.retry_handoff && !self.game_pending && self.game_cap.is_none()
+            && !self.e.has_records() && !self.controls.has_effects() && !self.threads.has_pending()
+            && !self.cfg.enabled("THREAD_ALLOC") && !self.cfg.enabled("THREAD_ALLOC_GAME")
+    }
     pub(crate) fn stopping(&self)->bool {self.owner.should_stop()}
     pub(crate) fn current_scene(&self)->Scene {self.scene}
+    pub(crate) fn plain_game_handoff(&self)->bool {
+        self.scene==Scene::Game && self.action==ControlAction::Handoff && !self.retry_handoff
+            && self.failures==0 && !self.game_pending && self.game_cap.is_none() && !self.sleeping()
+            && !self.e.has_records() && !self.controls.has_effects() && !self.threads.has_pending()
+            && !self.cfg.enabled("FAS_ENABLED") && !self.cfg.enabled("THREAD_ALLOC_GAME")
+            && !self.cfg.enabled("THREAD_ALLOC")
+    }
     pub(crate) fn game_interval(&self)->Option<i32> { self.fas.interval_ms() }
     pub(crate) fn device(&self)->&Engine {&self.e}
     pub(crate) fn sampled(&mut self, p: &Paths, input: &Input, valid: bool) -> io::Result<String> {
@@ -277,7 +307,14 @@ impl Daemon {
         self.owner.publish(&text)?;
         Ok(text)
     }
+    pub(crate) fn watch_hint(&mut self,p:&Paths,on:bool){
+        self.edge.arm(&p.root,mono_ms(),on && self.cfg.fields.on("FG_ACC",true));
+    }
+    pub(crate) fn foreground_edge(&mut self)->bool {
+        if self.edge.changed(mono_ms()) {self.eff.eco.early+=1;true} else {false}
+    }
     pub fn idle_once(&mut self,p:&Paths,delay:i32)->io::Result<()>{self.idle_mask(p,delay).map(|_|())}
+    pub(crate) fn wake_count(&self)->u64 {self.events.stats.wakes}
     pub(crate) fn idle_mask(&mut self,p:&Paths,delay:i32)->io::Result<u32>{
         if self.owner.should_stop(){self.release_all(p)?;return Ok(0);}
         let mut mask=0;
@@ -288,7 +325,8 @@ impl Daemon {
             } else if !self.sleep_valid(p) { self.end_sleep(p,"lease_or_power")?; }
         } else {
             let lost=self.events.stream_lost();
-            let bits=self.events.wait(delay.clamp(0,1600))?;
+            let touch=self.active_trial().then(||self.contact.fd()).flatten();
+            let bits=self.events.wait(delay.clamp(0,1600),touch,self.edge.fd())?;
             if self.events.stream.fd()>=0 && lost==self.events.stream_lost(){ mask=bits; }
         }
         // Pause/disable/signal require release; a lost lock must never restore.

@@ -53,6 +53,7 @@ pub(super) struct CpuPlan {
     // No permission is cached. A source veto differs from an in-flight write.
     denied: Option<(u32, i64)>,
     failures: u8,
+    quiet: Option<QuietWake>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -70,14 +71,40 @@ pub(super) enum Proposal {
     Patrol { half_step: bool, extra: Option<i64> },
 }
 
+/// Only the event subscription can change. Never an actuator target or a
+/// baseline. A higher observation, especially a return to peak, still wakes
+/// the owner. The ordinary full deadline includes all original checks.
+#[derive(Clone, Copy)]
+struct QuietWake {
+    at: i64, effective: i64, members: u32, peak: i64, expired: bool, streak: u8,
+}
 impl CpuPlan {
+    pub fn quiet_threshold(&mut self, p:&Policy, now:i64, why:&str, value:Option<i64>, safe:bool)->Option<u32>{
+        let old=self.quiet.take();
+        let current=value?;
+        if !safe || self.goal<=0 || current<=self.goal || current>=p.hw_max || now<=0 || p.members==0
+            || !self.retry_peak(p) || !p.frequencies.contains(&current) {return None;}
+        let same=old.filter(|x|x.members==p.members && x.peak==p.hw_max && x.effective==current
+            && (1..=1000).contains(&now.saturating_sub(x.at)));
+        let expired=match why {
+            "msm_vote"=>false,
+            "fqm_expired"|"fqm_deferred"=>true,
+            // Between actual decisions nothing can add evidence or renew the lease.
+            "-" if now<self.retry_at=>{self.quiet=same;return same.filter(|x|x.streak>=3).map(|x|x.effective as u32);},
+            _=>return None,
+        };
+        let streak=same.filter(|x|x.expired==expired).map_or(1,|x|x.streak.saturating_add(1));
+        self.quiet=Some(QuietWake{at:now,effective:current,members:p.members,peak:p.hw_max,expired,streak});
+        (streak>=3).then_some(current as u32)
+    }
+
     pub fn remember_denial(&mut self,p:&Policy, o:Outcome, why:&str) {
         self.denied = (o.status==Status::Pending && !o.submitted && o.target==self.goal
             && matches!(why,"msm_vote"|"fqm_expired"|"fqm_deferred"|"fqm_missing"|"fqm_mismatch")
             && o.actual.is_some_and(|v|v>self.goal && v<p.hw_max))
             .then_some((p.members,p.hw_max));
     }
-    pub fn forget_denial(&mut self) {self.denied=None;}
+    pub fn forget_denial(&mut self) {self.denied=None; self.quiet=None;}
     pub fn retry_peak(&self,p:&Policy)->bool { self.denied==Some((p.members,p.hw_max)) }
     pub fn clear_dwell(&mut self) { self.dwell = RandomDrop::default(); }
 

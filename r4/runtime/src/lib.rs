@@ -203,6 +203,17 @@ pub fn dispatch(p:&Paths,args:&[OsString])->Option<i32> {
         }
         b"owner-status" => {let _=writeln!(out,"alive={}",u8::from(current_owner(p).is_some()));}
         b"version" => {let _=writeln!(out,"socfreqd {VERSION}");}
+        b"usage-history" => {
+            let [_,op,key]=args else{return Some(2)};
+            let (Some(op),Some(key))=(op.to_str(),key.to_str()) else {return Some(2)};
+            let Ok(text)=daemon::power_log::command(p,op,key) else{return Some(3)};
+            if out.write_all(text.as_bytes()).is_err(){return Some(3);}
+        }
+        b"usage-report" => {
+            if args.len()!=1{return Some(2);}
+            let Some(bytes)=api_status::usage_report(p) else {return Some(3)};
+            if out.write_all(&bytes).is_err(){return Some(3);}
+        }
         b"api-status" => {
             let hint=match args {
                 [_,_] => "",

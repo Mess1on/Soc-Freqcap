@@ -314,6 +314,14 @@ impl Events {
         self.stream.is_some() && self.state.batch.only(domain,maximum)
     }
 
+    /// A complete, homogeneous batch of currently suppressed values only.
+    /// Do not absorb above-goal events throttled by GAP, unknown or busy rings.
+    pub fn below_threshold_batch(&self)->bool {
+        let b=&self.state.batch;
+        let Some(value)=b.maximum else{return false};
+        self.stream.is_some() && !b.mixed && b.cpus!=0 && value>0 &&
+            self.state.slots.iter().enumerate().all(|(i,s)|b.cpus&(1<<i)==0 || s.goal>=value)
+    }
     pub fn error(&self) -> i32 {
         self.state.error
     }
@@ -447,6 +455,16 @@ mod tests {
         (Events { stream: Some(stream), state: State::default() }, peer)
     }
 
+    #[test]
+    fn zero_mask_does_not_imply_an_ignorable_batch(){
+        let (mut e,_peer)=fixture();e.target(0,900);assert!(!e.below_threshold_batch());
+        assert_eq!(e.state.filter(0,900,1,true),0);assert!(e.below_threshold_batch());
+        e.state.filter(1,900,1,true);assert!(!e.below_threshold_batch());
+        e.state.batch=Batch::default();e.state.filter(0,1200,2,true);
+        e.state.batch=Batch::default();assert_eq!(e.state.filter(0,1200,3,true),0);assert!(!e.below_threshold_batch());
+        e.state.batch=Batch::default();e.state.filter(0,700,4,true);e.state.filter(0,900,4,true);assert!(!e.below_threshold_batch());
+        e.state.batch=Batch::default();e.state.filter(0,700,5,true);e.stop();assert!(!e.below_threshold_batch());
+    }
     #[test]
     fn stop_or_drop_closes_sources_and_resets_thresholds() {
         for explicit in [true, false] {

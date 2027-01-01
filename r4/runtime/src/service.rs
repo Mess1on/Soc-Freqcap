@@ -29,18 +29,22 @@ pub(crate) struct Sampler {
     sleep_events:crate::sleep::SleepEvents,
     snapshot:Option<[u64;9]>,
     idle_cycles:i32,
+    strict_edge:bool,
     parsed:Option<sf_sensors::Prepared>,
     overrides:crate::overrides::Overrides,
 }
 impl Sampler {
     pub(crate) fn observe(&mut self,p:&Paths,d:&mut Daemon)->io::Result<i32> {
+        d.retire_short_trial(p)?;
         if !d.sleep_valid(p) { d.end_sleep(p,"before_sample")?; }
-        let verify_idle=d.idle_changed(p);
+        let verify_idle=d.idle_changed(p) || std::mem::take(&mut self.strict_edge);
         let now=mono_ms();
         let gaming=d.current_scene()==Scene::Game;
+        let handback=gaming && d.plain_game_handoff() && !verify_idle;
         // During the short no-write gap, bypass negative look-up caching.
         let held=gaming || d.current_scene()==Scene::FocusGap;
         let Some((c,device,identity))=d.prepare(p) else {
+            d.watch_hint(p,false);d.daily_boundary();
             self.snapshot=None;
             self.sensors.interrupt_meter();
             d.meter_frame(self.sensors.meter_summary());
@@ -48,6 +52,7 @@ impl Sampler {
             d.sampled(p,&Input{now,..Input::default()},false)?;
             return Ok(500);
         };
+        let new_generation=self.snapshot.is_some() && self.snapshot!=Some(identity);
         if self.snapshot!=Some(identity) {
             if self.snapshot.is_some() { self.sensors.interrupt_meter(); }
             self.foreground.invalidate();
@@ -58,7 +63,9 @@ impl Sampler {
         }
         let acc=c.fields.on("FG_ACC",true);
         self.foreground.set_acc(acc);
-        let focus=self.foreground.patrol(&p.root,now,held,verify_idle || gaming,|name|c.is_game(name));
+        let focus=if handback && !new_generation && !c.enabled("FAS_ENABLED") {
+            self.foreground.released_game(&p.root,now,|name|c.is_game(name) && !c.has_app_mode(name))
+        }else{self.foreground.patrol_strict(&p.root,now,held,verify_idle || gaming,|name|c.is_game(name),|name|!c.is_game(name) && self.overrides.limits(name)!=[0;3])};
         let changed=self.previous.0!=focus.package || self.previous.1!=focus.screen_on;
         if changed {self.previous=(focus.package.clone(),focus.screen_on);}
         let name=focus.package.as_deref().unwrap_or_default();
@@ -136,10 +143,15 @@ impl Sampler {
             self.sensors.discard_meter_interval(meter_before);
         }
         d.meter_frame(self.sensors.meter_summary());
+        if new_generation {d.daily_boundary();}
+        if valid {d.advance_usage(p,ts,&input);}
+        d.record_daily(ts,valid,&input);
         d.window_causes(self.foreground.window_causes());
         let tick_end=mono_ms();d.cost_sample(tick_end,tick_end.saturating_sub(now));
         d.watch_panel(panel);
+        d.watch_hint(p,valid && input.screen==Some(true) && self.foreground.has_hint());
         d.sampled(p,&input,valid)?;
+        if valid {d.publish_usage(p,ts,&input);}
         if d.current_scene()==Scene::Recovery {return Ok(500);}
         // Budget from start to start, not a full sleep after several window queries.
         if game {
@@ -184,14 +196,18 @@ pub(crate) fn run(p:&Paths)->io::Result<()> {
             let mut left=delay;
             let mut merged=false;
             while !daemon.stopping() {
-                let part=left.min(1600);
+                let part=left.min(if daemon.active_trial(){280}else{1600});
                 let sleeping=daemon.sleeping();
+                let wakes=daemon.wake_count();
                 let mask=daemon.idle_mask(p,part)?;
+                if daemon.foreground_edge(){sampler.foreground.invalidate();sampler.strict_edge=true;break;}
+                if daemon.active_trial() {break;}
                 // A single-domain early signal can only be merged up to the
                 // *original* 350 ms deadline. A second event always goes full.
-                if !merged && delay==350 && mask!=0 && !sleeping && !daemon.stopping()
+                if !merged && delay==350 && !sleeping && !daemon.stopping()
                     && elapsed_ms()<deadline && !daemon.idle_changed(p)
-                    && daemon.redundant_vote(p,mask,mono_ms(),&sampler.foreground) {
+                    && (if mask!=0 {daemon.redundant_vote(p,mask,mono_ms(),&sampler.foreground)}
+                        else {daemon.wake_count()!=wakes && daemon.harmless_wake(p,&sampler.foreground)}) {
                     left=deadline.saturating_sub(elapsed_ms()).clamp(0, i64::from(part)) as i32;
                     if left>0 {daemon.count_merge();merged=true;continue;}
                 }
@@ -206,7 +222,13 @@ pub(crate) fn run(p:&Paths)->io::Result<()> {
                 if plugged!=Some(false) {sampler.sensors.interrupt_meter();}
                 if plugged==Some(true) {sampler.sleep_events.observe(p,Some(false),true);}
                 if daemon.patrol_due(p,plugged) || daemon.idle_changed(p) {break;}
-                if !sampler.foreground.still_dark(&p.root,mono_ms()) {
+                // Sleep prevention is never weakened. Only an already released
+                // machine can avoid the full RPC on *intermediate* wait slices.
+                // Full observe will revalidate power even for the same panel.
+                let hint=plugged==Some(false) && daemon.passive_dark()
+                    && sampler.foreground.idle_dark_hint(&p.root);
+                if hint {daemon.note_dark_hint();}
+                if !hint && !sampler.foreground.still_dark(&p.root,mono_ms()) {
                     daemon.end_sleep(p,"screen")?;
                     sampler.sleep_events.observe(p,None,false);
                     break;
@@ -224,7 +246,8 @@ pub(crate) fn run(p:&Paths)->io::Result<()> {
     })();
     sampler.sleep_events.observe(p,None,false);
     // Do not let an error in sampling, event polling or status publication skip handback.
-    daemon.finish()?;
+    // Recovery must never depend on archive I/O. Save the last published snapshot after release.
+    daemon.finish_recording(p)?;
     result
 }
 

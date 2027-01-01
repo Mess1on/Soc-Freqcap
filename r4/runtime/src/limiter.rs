@@ -228,6 +228,12 @@ impl Limiter {
         self.observe(stat, input, mode, policies, total);
     }
 
+    pub(crate) fn interrupt(&mut self, now:i64) {self.lost(now,"guard");}
+    pub(crate) fn reject(&mut self, index:usize,now:i64) {
+        self.windows[index].stop(now,true);
+        self.proposed=false;
+        self.why=Some("veto");
+    }
     fn lost(&mut self, now: i64, why: &'static str) {
         for w in &mut self.windows {
             w.stop(now, true);

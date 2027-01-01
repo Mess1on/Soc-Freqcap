@@ -253,7 +253,29 @@ fn msm_allows(text: &str, p: &Policy, current: i64, gate: &mut &'static str) -> 
 
 const HEADER: &str = "req, index, timestamp, cluster, pid, larget_min, smallest_max, min, max, max_cluster, comm, utc, stack";
 
-fn fqm(text: &str, cluster: i64, current: i64, now: i64, reason:&mut &'static str) -> io::Result<()> {
+/// Per-patrol negative hint. No raw dump, request id, owner, baseline or
+/// successful sample is retained. A hint may only refuse a *different* axis.
+#[derive(Default)]
+pub(crate) struct DeniedSiblings { enabled:bool, at:i64, mask:u16 }
+impl DeniedSiblings {
+    pub(crate) fn begin(&mut self) { *self=Self{enabled:true,..Self::default()}; }
+    fn consume(&mut self,cluster:i64,now:i64)->bool {
+        if !self.enabled || self.at<=0 || !(0..=24).contains(&now.saturating_sub(self.at)) {
+            self.mask=0;return false;
+        }
+        if !(0..16).contains(&cluster){return false;}
+        let bit=1u16<<cluster;
+        let deny=self.mask&bit!=0;
+        self.mask &= !bit;
+        deny
+    }
+}
+#[cfg(test)]
+fn fqm(text:&str,cluster:i64,current:i64,now:i64,reason:&mut &'static str)->io::Result<()> {
+    fqm_scan(text,cluster,current,now,reason,None)
+}
+fn fqm_scan(text: &str, cluster: i64, current: i64, now: i64, reason:&mut &'static str, mut hints:Option<&mut DeniedSiblings>) -> io::Result<()> {
+    if let Some(h)=hints.as_deref_mut(){h.mask=0;}
     *reason="fqm_format";
     let mut lines = text.split_terminator('\n');
     let first = lines.next().ok_or_else(invalid)?;
@@ -261,6 +283,7 @@ fn fqm(text: &str, cluster: i64, current: i64, now: i64, reason:&mut &'static st
         || first.len() > 510 || lines.next() != Some(HEADER) {
         return Err(invalid());
     }
+    let mut sibling_max=[0i64;16];
     let mut request = None;
     let (mut latest, mut value, mut conflict) = (0, 0, false);
     for (n, line) in lines.enumerate() {
@@ -270,8 +293,10 @@ fn fqm(text: &str, cluster: i64, current: i64, now: i64, reason:&mut &'static st
         if !line.contains("store_scaling_max_freq") {
             continue;
         }
-        let cols: Vec<_> = line.splitn(13, ',').map(str::trim).collect();
-        if cols.len() != 13 || cols[10].is_empty() || cols[11].is_empty()
+        let mut fields=line.splitn(13, ',').map(str::trim);
+        let mut cols=["";13];
+        for c in &mut cols {*c=fields.next().ok_or_else(invalid)?;}
+        if cols[10].is_empty() || cols[11].is_empty()
             || !cols[12].starts_with("freq_qos_update_request<-store_scaling_max_freq<-") {
             return Err(invalid());
         }
@@ -282,6 +307,9 @@ fn fqm(text: &str, cluster: i64, current: i64, now: i64, reason:&mut &'static st
             decimal(cols[0])?, decimal(cols[2])?, decimal(cols[3])?, decimal(cols[8])?,
         );
         if domain != cluster {
+            if let Ok(i)=usize::try_from(domain) {
+                if let Some(t)=sibling_max.get_mut(i){ *t=(*t).max(stamp); }
+            }
             continue;
         }
         if stamp == 0 || stamp > now || limit == 0 || request.is_some_and(|id| id != req) {
@@ -299,6 +327,13 @@ fn fqm(text: &str, cluster: i64, current: i64, now: i64, reason:&mut &'static st
     *reason=if conflict {"fqm_conflict"} else if latest==0 {"fqm_missing"}
         else if now-latest>60_000 {"fqm_expired"} else if value!=current {"fqm_mismatch"}
         else {*reason="-";return Ok(());};
+    if let Some(h)=hints.filter(|h|h.enabled && *reason=="fqm_expired") {
+        h.at=now;
+        h.mask=0;
+        for (i,stamp) in sibling_max.into_iter().enumerate(){
+            if stamp>0 && now.saturating_sub(stamp)>60_000 { h.mask|=1<<i; }
+        }
+    }
     Err(invalid())
 }
 
@@ -325,7 +360,7 @@ impl Expired {
         n>=3 && first>0 && first<=last && (0..1000).contains(&now.saturating_sub(last))
     }
 }
-struct Denial<'a> { old:Option<Expired>, key:Expired, slot:&'a mut Option<Expired> }
+struct Denial<'a> { old:Option<Expired>, key:Expired, slot:&'a mut Option<Expired>, siblings:&'a mut DeniedSiblings }
 /// Neither the monitor nor MSM supplies a restore value. They can only veto.
 fn evidence(root: &Root, p: &Policy, current: i64, off: bool, gate: &mut &'static str, veto: &mut Option<String>, mut denied:Option<Denial<'_>>) -> io::Result<Evidence> {
     *gate="source_io";
@@ -351,7 +386,10 @@ fn evidence(root: &Root, p: &Policy, current: i64, off: bool, gate: &mut &'stati
         return Ok(Evidence::Unmonitored);
     }
     *gate="fqm_config";
-    match root.text(&format!("{FQM}/fqm_enable"), 31)?.trim_end() {
+    // One pinned monitor directory per evidence pass. A new pass (including
+    // the final submit check) never inherits any descriptor or response.
+    let monitor_dir=root.reader(FQM)?;
+    match monitor_dir.text("fqm_enable",31)?.trim_end() {
         "enabled=0" if !off
             && p.frequencies.first() == Some(&p.hw_min)
             && (p.frequencies.contains(&current) || p.boost.contains(&current))
@@ -363,12 +401,13 @@ fn evidence(root: &Root, p: &Policy, current: i64, off: bool, gate: &mut &'stati
             && optional(root.text(&format!("{d}/boost"), 30))?
                 .map_or(p.boost.is_empty(), |text| text.trim_end() == "0")
             && root.text(&format!("{BASE}/cpufreq/boost"), 30)?.trim_end() == "0" => Ok(Evidence::Regular),
-        "enabled=1" if root.number(&format!("{FQM}/fqm_dump_enable"))? == 1 => {
+        "enabled=1" if monitor_dir.number("fqm_dump_enable")? == 1 => {
             *gate="fqm_cluster";
             let mut cluster = None;
+            let cpu_dir=root.reader(BASE)?;
             for cpu in 0..16 {
                 if mask & (1 << cpu) != 0 {
-                    let c = root.number(&format!("{BASE}/cpu{cpu}/topology/cluster_id"))?;
+                    let c = cpu_dir.child(&format!("cpu{cpu}"))?.child("topology")?.number("cluster_id")?;
                     if cluster.replace(c).is_some_and(|prev| prev != c) {
                         return Err(invalid());
                     }
@@ -379,14 +418,19 @@ fn evidence(root: &Root, p: &Policy, current: i64, off: bool, gate: &mut &'stati
             if let Some(t)=denied.as_mut(){
                 t.key.cluster=cluster;
                 prior=t.old.filter(|old|old.same(&t.key));
+                // Reuse only a veto for a recently verified, identical negative
+                // key. A changed goal/node, new cluster or first visit reads live.
+                if prior.is_some() && t.siblings.consume(cluster,t.key.last) {
+                    *t.slot=prior;*gate="fqm_deferred";return Err(invalid());
+                }
                 if let Some(old)=prior.filter(|old|old.defer(t.key.last)) {
                     *t.slot=Some(old); *gate="fqm_deferred"; return Err(invalid());
                 }
             }
             *gate="fqm_dump";
-            let text = root.text(&format!("{FQM}/fqm_dump"), 2050 * 511)?;
+            let text = monitor_dir.text("fqm_dump", 2050 * 511)?;
             *gate="fqm_proof";
-            if let Err(err)=fqm(&text, cluster, current, now_ms(),gate){
+            if let Err(err)=fqm_scan(&text,cluster,current,now_ms(),gate,denied.as_mut().map(|d|&mut *d.siblings)){
                 if *gate=="fqm_expired" {
                     if let Some(mut t)=denied {
                         if let Some(old)=prior { t.key.first=old.first;t.key.n=old.n.saturating_add(1); }
@@ -563,6 +607,17 @@ impl Engine {
         if id >= 16 {
             return Err(invalid());
         }
+        self.checked_ceiling(id,target_khz,park,half_step,extra,None)
+    }
+
+    /// A short trial cannot acquire a new vote. Check the live baseline and
+    /// exact adjacent non-boost OPP again inside the normal writer.
+    pub fn try_owned_step(&mut self,id:u32,base:i64,next:i64,guard:&dyn Fn()->bool)->io::Result<Outcome> {
+        if id>=16 || base<=next || next<=0 {return Err(invalid());}
+        self.checked_ceiling(id,next,false,false,None,Some((base,guard)))
+    }
+    fn checked_ceiling(&mut self,id:u32,target_khz:i64,park:bool,half_step:bool,extra:Option<i64>,
+        trial: Option<(i64,&dyn Fn()->bool)>) -> io::Result<Outcome> {
         let path = max_path(id);
         let index = id as usize;
         // Consume the earlier observation even on I/O failure. Only a new
@@ -572,14 +627,17 @@ impl Engine {
         self.vote_nodes[index]=None;
         self.cpu_gate[index]="-";
         self.observed_max[index]=None;
-        let node = match self.root.node(&path) {
-            Ok(n) if (1..=MAX).contains(&n.raw) => n,
+        let initial=self.root.reader(&dir(id));
+        let node=match initial.as_ref().ok().and_then(|d|d.identified("scaling_max_freq").ok()) {
+            Some((_,Some(n))) if (1..=MAX).contains(&n.raw) => n,
             _ => {
                 self.samples[index] = None;
                 return Ok(Outcome::new(Status::Unconfirmed, 0, None));
             }
         };
-        let p = policy(&self.root, id)?;
+        // Max + OPP/mask are from one pinned directory in this probe. The
+        // separate writer still reopens the path and rechecks node + policy.
+        let p=read_policy(&initial?,id)?;
         let base = p.snap(target_khz).unwrap_or(0);
         if !self.can_apply()? {
             self.samples[index] = None;
@@ -597,6 +655,13 @@ impl Engine {
             return Ok(Outcome::new(Status::Unconfirmed, 0, Some(node.raw)));
         }
         let owned = matches!(owner, super::Ownership::Confirmed);
+        if let Some((normal,guard))=trial {
+            if !owned || node.raw!=normal || !self.settled(&path,node) || base!=target_khz
+                || !p.frequencies.contains(&normal) || p.snap(normal-1)!=Some(base)
+                || base*100<normal*90 || p.boost.contains(&normal) || p.boost.contains(&base) || !guard(){
+                return Ok(Outcome::new(Status::Rejected,base,Some(node.raw)));
+            }
+        }
         self.observed_max[id as usize]=Some(node.raw);
         let goal = plan::select(&p, node.raw, base, half_step,
                                 extra.filter(|_| owned && base == target_khz));
@@ -628,7 +693,7 @@ impl Engine {
             let mut why="-";
             let mut veto=None;
             let denial=(!off && !park && extra.is_none()).then_some(Denial{
-                old:last_expired, key:Expired{node,members:p.members,goal,cluster:-1,first:now,last:now,n:1},slot:&mut self.expired[index]});
+                old:last_expired, key:Expired{node,members:p.members,goal,cluster:-1,first:now,last:now,n:1},slot:&mut self.expired[index],siblings:&mut self.denied_siblings});
             let Ok(proof) = evidence(&self.root, &p, node.raw, off, &mut why, &mut veto,denial) else {
                 if why=="fqm_deferred" {self.fqm_deferred=self.fqm_deferred.saturating_add(1);}
                 self.cpu_gate[index]=why;
@@ -657,7 +722,9 @@ impl Engine {
                     return Err(invalid());
                 }
             }
-            floor(root, &p, node, base, goal, park)
+            floor(root, &p, node, base, goal, park)?;
+            if trial.is_some_and(|(_,permit)|!permit()) {return Err(invalid());}
+            Ok(())
         })?;
         self.outcome(&path, node, goal, submitted, Some)
     }
@@ -714,6 +781,43 @@ impl Engine {
     }
 }
 
+
+impl Engine {
+    /// A fast *negative* decision, using this patrol's already read topology.
+    /// Never establishes ownership, extends a timer, or arms a successful sample.
+    /// On any mismatch leave the normal fresh probe and final submit path intact.
+    pub fn deferred_patrol(&mut self, p: &Policy, goal: i64) -> Option<Outcome> {
+        let i = p.id as usize;
+        let old = (*self.expired.get(i)?)?;
+        let now = now_ms();
+        if self.startup || self.screen_off || now <= 0 || now < self.resume_at
+            || !old.defer(now) || self.samples[i].is_some() || self.has_cpu_record(p.id)
+            || old.goal != goal || old.members != p.members || p.members == 0
+            || goal >= old.node.raw || old.node.raw >= p.hw_max || p.snap(goal) != Some(goal)
+            || !old.node.writable() || self.journal.blocked(&self.root) { return None; }
+        let d = self.root.reader(&dir(p.id)).ok()?;
+        let n = d.identified("scaling_max_freq").ok()?.1?;
+        let lo = d.number("scaling_min_freq").ok()?;
+        if n != old.node || p.hw_min <= 0 || lo < p.hw_min || lo >= goal
+            || members(&d.text("related_cpus",1023).ok()?).ok()? != p.members { return None; }
+        let text = match optional(self.root.text(MSM[0],1023)).ok()? {
+            Some(s) => s, None => self.root.text(MSM[1],1023).ok()?,
+        };
+        msm_allows(&text,p,n.raw,&mut "-").ok()?;
+        let m = self.root.reader(FQM).ok()?;
+        if m.text("fqm_enable",31).ok()?.trim_end() != "enabled=1" || m.number("fqm_dump_enable").ok()? != 1 {return None;}
+        let cpus = self.root.reader(BASE).ok()?;
+        for id in 0..16 {
+            if p.members & (1 << id) != 0 && cpus.child(&format!("cpu{id}")).ok()?.child("topology").ok()?.number("cluster_id").ok()? != old.cluster {return None;}
+        }
+        if !old.defer(now_ms()) {return None;}
+        self.cpu_gate[i]="fqm_deferred";
+        self.observed_max[i]=Some(n.raw);
+        self.fqm_deferred=self.fqm_deferred.saturating_add(1);
+        Some(Outcome::new(Status::Pending,goal,Some(n.raw)))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -725,6 +829,30 @@ mod tests {
         assert!(defer(3,10,100,1099));assert!(!defer(3,10,100,1100));
         assert!(!defer(3,100,99,100));assert!(!defer(3,0,0,1));
     }
+    #[test]
+    fn same_frame_can_only_defer_expired_siblings_once(){
+        let line=|cluster,stamp|format!("7, 3, {stamp}, {cluster}, 1, 0, 42, 0, 2400000, 1, fixture, time, freq_qos_update_request<-store_scaling_max_freq<-other\n");
+        let now=100_000;
+        let mut h=DeniedSiblings::default();
+        let stale=format!("cnt, 3\n{HEADER}\n{}{}{}",line(0,1),line(1,2),line(2,3));
+        let mut why="-";
+        for when in [now-1,now,now+24,now+25]{
+            h.begin();assert!(fqm_scan(&stale,0,2400000,now,&mut why,Some(&mut h)).is_err());
+            assert_eq!(why,"fqm_expired");assert!(!h.consume(0,now));
+            assert_eq!(h.consume(1,when),(now..=now+24).contains(&when));
+            assert!(!h.consume(1,when));
+            h.begin();assert!(!h.consume(2,now));
+        }
+        h.begin();let mixed=stale.clone()+&line(1,now);
+        assert!(fqm_scan(&mixed,0,2400000,now,&mut why,Some(&mut h)).is_err());
+        assert!(!h.consume(1,now));assert!(h.consume(2,now));
+        h.begin();assert!(fqm_scan(&mixed,1,2400000,now,&mut why,Some(&mut h)).is_ok());
+        assert!(!h.consume(0,now));assert!(!h.consume(2,now));
+        let truncated=stale+"Too many requests, stop printing";
+        assert!(fqm_scan(&truncated,0,2400000,now,&mut why,Some(&mut h)).is_err());
+        assert_eq!(why,"fqm_format");assert!(!h.consume(1,now));
+    }
+
     #[test]
     fn ring_uses_latest_independent_max_only() {
         let row = |stamp, max| format!("7, 3, {stamp}, 1, 44, 0, 42, 0, {max}, 1, owner, time, freq_qos_update_request<-store_scaling_max_freq<-other\n");

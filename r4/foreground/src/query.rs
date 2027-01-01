@@ -35,6 +35,35 @@ pub(crate) fn costs() -> [(u64, u64, u64); SLOTS] {
     out
 }
 
+fn accept_all(_: &[u8]) -> bool { true }
+
+// Byte-level prefilter for `dumpsys window displays`, which is by far the
+// largest reply. A line is only UTF-8 validated, trimmed and decoded when it
+// can change the parser state or be a service failure. Blank lines are inert
+// for the window parser (unlike the input parser), so they are skipped too.
+// Leading ASCII whitespace is stripped the same way `str::trim` would for the
+// ASCII prefixes; a line starting with non-ASCII whitespace or bytes always
+// falls through to the original decode/trim path, keeping the old semantics
+// for Unicode whitespace exactly. NUL and size limits are checked before this
+// filter runs, so they still apply to every line.
+fn relevant_window(bytes: &[u8]) -> bool {
+    let mut s = bytes;
+    while let Some((&b, rest)) = s.split_first() {
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c) { s = rest; } else { break; }
+    }
+    let Some(&first) = s.first() else { return false };
+    if first >= 0x80 { return true; }
+    if !matches!(first,b'D'|b'*'|b'm'|b't'|b'P'){return false;}
+    const PREFIXES: [&[u8]; 10] = [
+        b"Display: mDisplayId=", b"Display #", b"* Task{", b"mCurrentFocus=",
+        b"mFocusedApp=", b"mResumedActivity:", b"mResumedActivity=",
+        b"topResumedActivity=", b"topResumedActivity:", b"mTopFullscreenOpaqueWindowState=",
+    ];
+    PREFIXES.iter().any(|p| s.starts_with(p))
+        // Failure markers must still reach the shared line checker.
+        || s.starts_with(b"Permission Denial:") || s.starts_with(b"***")
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum Query { Window, Input, Power, WeChatCamera, AlipayCamera }
 
@@ -63,7 +92,8 @@ impl Query {
     }
 
     fn attempt(self, root: &Root, line: impl FnMut(&str), keep: impl Fn() -> bool) -> bool {
-        let mut feed = Feed { line, partial: Vec::new(), remaining: 2 * 1024 * 1024 };
+        let relevant: fn(&[u8]) -> bool = if matches!(self, Self::Window) { relevant_window } else { accept_all };
+        let mut feed = Feed { line, partial: Vec::new(), remaining: 2 * 1024 * 1024, relevant };
         #[cfg(all(target_os = "android", not(test)))]
         if root.live { return self.android(&mut feed, keep); }
         let fixture = match self {
@@ -146,8 +176,12 @@ impl Query {
                     }
                 }
                 let mut p = libc::pollfd { fd: if eof { exit_fd.as_ref().map_or(-1,AsRawFd::as_raw_fd) } else { fd }, events: libc::POLLIN, revents: 0 };
-                let ms = deadline.saturating_duration_since(Instant::now()).as_millis().min(8);
-                let ready=unsafe { libc::poll(&mut p, 1, ms as i32) };
+                // Round up: truncating a sub-millisecond remainder to 0 would
+                // make poll return immediately and busy-spin until the deadline.
+                let left = deadline.saturating_duration_since(Instant::now()).as_micros().min(8_000);
+                if left==0 { break; }
+                let ms = i32::try_from(left.div_ceil(1000)).unwrap_or(1).max(1);
+                let ready=unsafe { libc::poll(&mut p, 1, ms) };
                 if eof && ready>0 {exit_fd=None;}
                 if ready < 0 {
                     let err = io::Error::last_os_error();
@@ -168,7 +202,7 @@ impl Query {
     }
 }
 
-struct Feed<F> { line: F, partial: Vec<u8>, remaining: usize }
+struct Feed<F> { line: F, partial: Vec<u8>, remaining: usize, relevant: fn(&[u8]) -> bool }
 impl<F: FnMut(&str)> Feed<F> {
     fn read(&mut self, stream: &mut impl Read) -> io::Result<bool> {
         let mut buf = [0; 8192];
@@ -177,7 +211,7 @@ impl<F: FnMut(&str)> Feed<F> {
         for bytes in buf[..n].split_inclusive(|&b| b == b'\n') {
             if self.partial.len() + bytes.len() > 16384 || bytes.contains(&0) { return Err(io::ErrorKind::InvalidData.into()); }
             if self.partial.is_empty() && bytes.ends_with(b"\n") {
-                Self::line(&mut self.line,bytes)?;
+                Self::line(&mut self.line,bytes,self.relevant)?;
             } else {
                 self.partial.extend_from_slice(bytes);
                 if bytes.ends_with(b"\n") { self.emit()?; }
@@ -187,11 +221,12 @@ impl<F: FnMut(&str)> Feed<F> {
         Ok(n == 0)
     }
     fn emit(&mut self) -> io::Result<()> {
-        Self::line(&mut self.line,&self.partial)?;
+        Self::line(&mut self.line,&self.partial,self.relevant)?;
         self.partial.clear();
         Ok(())
     }
-    fn line(accept: &mut F, bytes: &[u8]) -> io::Result<()> {
+    fn line(accept: &mut F, bytes: &[u8], relevant: fn(&[u8]) -> bool) -> io::Result<()> {
+        if !relevant(bytes) { return Ok(()); }
         if let Ok(s) = std::str::from_utf8(bytes) {
             let line = s.trim();
             if line.starts_with("Permission Denial:") || (line.starts_with("***") && line.contains("DUMP TIMEOUT")) {
@@ -207,9 +242,20 @@ impl<F: FnMut(&str)> Feed<F> {
 mod tests {
     use super::*;
     #[test]
+    fn window_prefilter_keeps_authority_and_veto_records() {
+        for text in ["   Display: mDisplayId=0", "  * Task{", "mCurrentFocus=null", "mFocusedApp=", "mResumedActivity:","topResumedActivity=", "mTopFullscreenOpaqueWindowState=", "\u{2003}mCurrentFocus=", "Display #1"] {
+            assert!(relevant_window(text.as_bytes()));
+        }
+        assert!(!relevant_window(b"   mSomethingElse="));
+        for text in ["Permission Denial: not allowed\n", "*** DUMP TIMEOUT ***\n", "ignored\0line\n"] {
+            let mut feed=Feed{line:|_:&str|{},partial:Vec::new(),remaining:1024,relevant:relevant_window};
+            assert!(feed.read(&mut text.as_bytes()).is_err());
+        }
+    }
+    #[test]
     fn require_successful_eof_even_after_a_plausible_first_line() {
         let mut lines = Vec::new();
-        let mut feed = Feed { line: |s: &str| lines.push(s.to_owned()), partial: Vec::new(), remaining: 1024 };
+        let mut feed = Feed { line: |s: &str| lines.push(s.to_owned()), partial: Vec::new(), remaining:1024,relevant:accept_all};
         assert!(!feed.read(&mut b"mCurrentFo".as_slice()).unwrap());
         assert!(!feed.read(&mut b"cus=null\n".as_slice()).unwrap());
         assert!(feed.read(&mut b"*** SERVICE 'window' DUMP TIMEOUT (1000ms) ***\n".as_slice()).is_err());
@@ -220,10 +266,10 @@ mod tests {
     fn whole_and_fragmented_lines_obey_identical_safety_limits() {
         for n in [1,2,7,64,8192] {
             let mut got=Vec::new();
-            let mut feed=Feed{line:|s:&str|got.push(s.to_owned()),partial:Vec::new(),remaining:1024};
+            let mut feed=Feed{line:|s:&str|got.push(s.to_owned()),partial:Vec::new(),remaining:1024,relevant:accept_all};
             for mut chunk in b"  first  \nsecond\r\nlast".chunks(n){assert!(!feed.read(&mut chunk).unwrap());}
             assert!(feed.read(&mut &b""[..]).unwrap());assert_eq!(got,["first","second","last"]);
-            let mut bad=Feed{line:|_:&str|{},partial:Vec::new(),remaining:1024};
+            let mut bad=Feed{line:|_:&str|{},partial:Vec::new(),remaining:1024,relevant:accept_all};
             assert!(b"one\nPermission Denial: no\n".chunks(n).any(|mut buf|bad.read(&mut buf).is_err()));
         }
     }

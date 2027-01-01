@@ -44,6 +44,14 @@ if [ -e "$ROOT/.sfc-upgrade-boot" ] || [ -L "$ROOT/.sfc-upgrade-boot" ]; then
 fi
 
 # Diagnostic: bypass first-run data migration and call the read-only native path.
+if [ "${1:-}" = usage_history ]; then
+  [ "$#" -eq 3 ] && [ -x "$BIN" ] || exit 3
+  exec "$BIN" usage-history "$2" "$3"
+fi
+if [ "${1:-}" = usage_report ]; then
+  [ "$#" -eq 1 ] && [ -x "$BIN" ] || exit 3
+  exec "$BIN" usage-report
+fi
 if [ "${1:-}" = ktune_info ]; then
   [ -x "$BIN" ] || { echo 'E/NO_BIN' >&2; exit 3; }
   exec "$BIN" ktune_info

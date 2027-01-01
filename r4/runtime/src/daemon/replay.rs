@@ -449,3 +449,49 @@ fn transient_return_to_peak_rechecks_pending_without_stealing_vote() ->io::Resul
     assert_eq!(fs::read_to_string(&max)?.trim(),"1800000");
     assert!(d.finish()?.is_empty());assert_eq!(fs::read_to_string(max)?.trim(),"3000000");Ok(())
 }
+
+#[test]
+fn denied_plateau_filters_only_interrupts_and_recovers_on_peak() -> io::Result<()> {
+    let mut m=Mirror::new()?;m.0.replay_age_ms=Some(0);let p=&m.0; let max=p.root.join(CPU).join("scaling_max_freq");
+    fs::write(p.root.join(CPU).join("scaling_available_frequencies"),"500000 1200000 1800000 2100000 2400000 3000000")?;
+    let msm=p.root.join("sys/kernel/msm_performance/parameters/cpu_max_freq");
+    fs::create_dir_all(msm.parent().unwrap())?;fs::write(&msm,"0:2100000")?;fs::write(&max,"2100000")?;
+    fs::write(p.root.join(GPU).join("max_gpuclk"),"600000000")?;
+    let mut d=Daemon::claim(p)?;assert!(d.prepare(p).is_some());
+    let mut x=Input{screen:Some(true),confirmed:true,package:Some("dev.daily".into()),source:"window".into(),overlay_valid:true,..Input::default()};
+    x.sample.stat_power="on";
+    let mut frames=0;
+    for k in 0..=5 {
+        x.now=1000+350*k;
+        let receipt=d.sampled(p,&x,true)?;
+        assert!(receipt.contains("cpu_goal_0=1800000\n"));
+        assert!(!d.submitted[0] && !d.e.has_cpu_record(0));
+        assert_eq!(fs::read_to_string(&max)?,"2100000");
+        assert_eq!(d.events.armed[0],if k<2 {1800000}else{2100000});
+        frames+=1;
+    }
+    assert_eq!(frames,6);
+    // A new maximum between the normal 250 ms retries must still pass the
+    // full scene + node checks. Event subscription is *not* the writer.
+    fs::write(&msm,"0:3000000")?;fs::write(&max,"3000000")?;x.now+=170;
+    d.sampled(p,&x,true)?;assert!(d.submitted[0]);assert_eq!(d.events.armed[0],1800000);
+    assert_eq!(fs::read_to_string(&max)?.trim(),"1800000");
+    x.package=Some("dev.game".into());x.now+=100;
+    let released=d.sampled(p,&x,true)?;assert!(released.contains("eff_watch=0,"));
+    assert_eq!(d.events.armed,[0;16]);assert_eq!(fs::read_to_string(&max)?.trim(),"3000000");
+    assert!(d.finish()?.is_empty());Ok(())
+}
+
+#[test]
+fn daily_counts_camera_and_handoff_but_not_listed_game() -> io::Result<()> {
+    let m=Mirror::new()?;let p=&m.0;let mut d=Daemon::claim(p)?;assert!(d.prepare(p).is_some());
+    let mut x=Input{screen:Some(true),confirmed:true,package:Some("dev.daily".into()),source:"window".into(),..Input::default()};
+    x.sample.daily_mw=Some(1000);x.sample.stat_power="on";d.record_daily(1000,true,&x);
+    x.camera=true;x.package=Some("dev.camera".into());x.sample.daily_mw=Some(3000);x.sample.stat_power="handback";
+    d.record_daily(2000,true,&x);d.record_daily(2500,true,&x);
+    x.camera=false;x.package=Some("dev.both".into());d.record_daily(3000,true,&x);d.record_daily(4000,true,&x);
+    x.confirmed=false;d.record_daily(4500,true,&x);d.record_daily(5500,true,&x);
+    let mut s=String::new();d.eff.render(&mut s);
+    assert!(s.contains("eff_daily=3000,1500,3500,0,1000,1500,0,0,0,0\n"),"{s}");
+    assert!(!d.e.has_records());assert!(d.finish()?.is_empty());Ok(())
+}

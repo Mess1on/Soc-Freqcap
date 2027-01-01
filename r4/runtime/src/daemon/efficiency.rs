@@ -104,12 +104,20 @@ impl Axis {
 
 #[derive(Default)]
 pub(super) struct Efficiency {
+    pub(super) eco: super::economy::Economy,
     axes: [Axis; 17],
+    daily: super::daily::Daily,
+    by_app: super::usage::Usage,
+    usage_at: i64,
+    recording:super::power_log::Session,
+    first_value:bool,
     pub(super) shadow:super::shadow::Shadow,
     pub(super) eligible: bool,
     pub(super) window_frame: bool,
     pub(super) deferred:u64,
     coalesced: u64,
+    pub(super) idle_axes: u16,
+    quiet_checks: u64,
     paths: [u64;5],
     pub(super) peak_checks:u64,
     pub(super) peak_submits:u64,
@@ -156,7 +164,13 @@ fn classify(
     Class::Pending
 }
 impl Efficiency {
+    pub(super) fn note_arms(&mut self,mask:u16){
+        self.idle_axes=mask;
+        if mask!=0 { self.quiet_checks=self.quiet_checks.saturating_add(1); }
+    }
     pub(super) fn invalidate(&mut self) {
+        self.eco.boundary();
+        self.idle_axes=0;
         self.eligible = false;
         self.window_frame=false;
         self.shadow.reset();
@@ -197,10 +211,13 @@ impl Efficiency {
                 x.constrained
             );
         }
+        let _=writeln!(extra,"eff_watch={},{}",self.idle_axes,self.quiet_checks);
+        self.daily.render(extra);
         self.shadow.render(extra);
         self.shadow.render_totals(extra,self.deferred);
         let [forced,game,hint,mixed,home]=self.paths;
         let _=writeln!(extra,"eff_routes={forced},{game},{hint},{mixed},{home},{},{}",self.peak_checks,self.peak_submits);
+        self.eco.render(extra);
         if out.len() > 8191 {
             out.truncate(start);
         }
@@ -358,8 +375,61 @@ impl Daemon {
     pub(super) fn replay_duplicate(&self,p:&Paths,mask:u32,now:i64,focus:&sf_foreground::Observer,repeated:bool)->bool {
         self.eff.veto_domain(mask,now).is_some_and(|(id,x)|self.check_duplicate(p,focus,id,x,repeated))
     }
+    pub(crate) fn harmless_wake(&self,p:&Paths,focus:&sf_foreground::Observer)->bool{
+        self.eff.eligible && self.scene==Scene::Normal && !self.retry_handoff && !self.game_pending
+            && self.events.stream.below_threshold_batch() && self.permitted(p)
+            && self.session.as_deref().is_some_and(|pkg|focus.stable_package(&p.root,pkg)
+                || (self.eff.window_frame && focus.unchanged_window_group(&p.root,pkg,|s|self.cfg.is_game(s))))
+            && sf_sensors::charging_now(&p.root)==Some(false)
+    }
+    pub(crate) fn note_dark_hint(&mut self){self.eff.eco.dark+=1;}
     pub(crate) fn count_merge(&mut self) {
         self.eff.coalesced = self.eff.coalesced.saturating_add(1);
+    }
+    pub(crate) fn daily_boundary(&mut self){self.eff.daily.reset_source();self.eff.by_app.cut();}
+    pub(crate) fn archive_usage(&self,p:&Paths){
+        if self.owner.alive(){self.eff.recording.checkpoint(p);}
+    }
+    pub(crate) fn advance_usage(&mut self,p:&Paths,ts:i64,input:&Input){
+        let s=&input.sample;
+        let charging=s.charging || s.stat_power=="plugged";
+        if ts<=0 || !self.owner.alive(){return;}
+        if self.eff.recording.update(p,ts,charging,!charging && s.stat_power!="unknown",input.screen==Some(true)){
+            self.eff.by_app=Default::default();self.eff.daily=Default::default();
+            self.eff.usage_at=0;self.eff.first_value=false;
+        }
+        self.eff.recording.idle_base.get_or_insert((s.off_ms,s.off_uah));
+    }
+    pub(crate) fn record_daily(&mut self, at:i64, valid:bool, input:&Input){
+        let s=&input.sample;
+        let scene=if !valid || !self.cfg.valid_strategy() || s.stat_power=="unknown" || input.screen.is_none(){"lost"}
+            else if s.charging || s.stat_power=="plugged" {"plugged"}
+            else if input.screen==Some(false){"off"}
+            else if !input.confirmed || input.package.is_none() || input.source=="underlay" {"unknown"}
+            else if input.package.as_deref().is_some_and(|p|self.cfg.is_game(p)){"game"}
+            else if matches!(s.stat_power,"sensor"|"on"|"handback") {"daily"} else {"unknown"};
+        self.eff.daily.sample(at,scene,s.daily_mw,s.daily_gauge);
+        self.eff.by_app.sample(at,scene,input.package.as_deref().unwrap_or(""),Some(i64::from(s.capacity)),s.daily_mw,
+            s.daily_mw.map(|_|s.current_ma),s.pack_temp);
+    }
+    // Snapshot only in root-private tmpfs, never embedded in the shareable status/logs.
+    pub(crate) fn publish_usage(&mut self,p:&Paths,ts:i64,input:&Input){
+        if ts<=0 {return;}
+        let first=!self.eff.first_value && self.eff.by_app.has_estimate();
+        if !first && self.eff.usage_at>0 && (0..15_000).contains(&ts.saturating_sub(self.eff.usage_at)) {return;}
+        self.eff.first_value|=first;
+        self.eff.usage_at=ts;
+        if !self.owner.alive() {return;}
+        let s=&input.sample;
+        let mut text=format!("usage_token={},{}\nusage_time={ts}\nusage_sensors={},{},{},{}\n",std::process::id(),crate::stamp(&p.lock()),s.pack_uv.unwrap_or(-1),s.pack_temp.unwrap_or(-1),s.capacity,s.pack_full.unwrap_or(-1));
+        let id=self.eff.recording.id();
+        if !id.is_empty(){
+            let (t,q)=self.eff.recording.idle_base.unwrap_or_default();
+            let _=writeln!(text,"usage_id={id}\nusage_idle={},{}",(s.off_ms-t).max(0),(s.off_uah-q).max(0));
+        }
+        self.eff.by_app.render(&mut text);
+        if text.len()<=48_256 && self.owner.alive(){let _=crate::lifecycle::write_atomic(&p.runtime,"usage.frame",text.as_bytes());}
+        if self.eff.recording.due(ts,input.screen==Some(true)){self.archive_usage(p);}
     }
     pub(crate) fn window_causes(&mut self,paths:[u64;5]){self.eff.paths=paths;}
     pub(crate) fn meter_frame(&mut self, m: sf_sensors::MeterSummary) {

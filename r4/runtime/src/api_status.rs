@@ -99,6 +99,23 @@ fn snapshot(p: &Paths, module: &Path) -> (Vec<u8>, bool) {
     (Vec::new(), false)
 }
 
+pub(crate) fn usage_report(p:&Paths)->Option<Vec<u8>> {
+    use std::os::unix::fs::MetadataExt;
+    if crate::lifecycle::paused(p) || crate::lifecycle::blocked(p) {return None;}
+    let before=owner(p)?;
+    let dir=crate::lifecycle::runtime_identity(&p.runtime).ok()?;
+    let path=p.runtime.join("usage.frame");
+    let meta=path.symlink_metadata().ok()?;
+    if !meta.is_file() || meta.nlink()!=1 || meta.mode()&0o077!=0 || meta.uid()!=p.runtime.metadata().ok()?.uid() {return None;}
+    let bytes=read_small(&path,48_256).ok()?;
+    let text=std::str::from_utf8(&bytes).ok()?;
+    let mut lines=text.lines();
+    if lines.next()?!=format!("usage_token={},{}",before.0,before.2) {return None;}
+    let t=lines.next()?.strip_prefix("usage_time=")?.parse::<i64>().ok()?;
+    if t<=0 || !(0..=45000).contains(&service::elapsed_ms().saturating_sub(t)) || !text.ends_with('\n') || text.contains('\0') || !lines.all(|l|l.starts_with("usage_")) {return None;}
+    (owner(p)==Some(before) && dir==crate::lifecycle::runtime_identity(&p.runtime).ok()?).then_some(bytes)
+}
+
 fn owner(p: &Paths) -> Option<(i32, u64, u64)> {
     let generation = stamp(&p.lock());
     let pid = current_owner(p)?;

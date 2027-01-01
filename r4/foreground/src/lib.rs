@@ -19,6 +19,7 @@ mod window;
 
 use root::Root;
 use screen::Screen;
+use std::cell::Cell;
 use std::path::Path;
 use top::Snapshot;
 use window::Pick;
@@ -51,6 +52,10 @@ pub struct Observer {
     failed_at: Option<i64>,
     ignore_acc: bool,
     paths: [u64; 5],
+    // Set only by `idle_dark_hint`; consumed by the next full observe so its
+    // power evidence is always re-verified strictly even before the old due
+    // period. Never grants anything and never survives invalidation.
+    revalidate_power: Cell<bool>,
 }
 impl Observer {
     /// Window probe causes, not permissions. No names, no per-sample history.
@@ -58,6 +63,7 @@ impl Observer {
     pub fn window_causes(&self)->[u64;5]{self.paths}
     pub fn invalidate(&mut self) {
         self.screen.invalidate(); self.previous = None; self.last_ms = None; self.failed_at = None;
+        self.revalidate_power.set(false);
     }
     pub fn set_acc(&mut self, enabled: bool) {
         if self.ignore_acc == enabled { self.ignore_acc = !enabled; self.invalidate(); }
@@ -89,7 +95,26 @@ impl Observer {
         }
         Ok(())
     }
+    /// A pre-existing hint enables a revocation watch, not a new grant.
+    pub fn has_hint(&self)->bool { self.previous.as_ref().is_some_and(|p|p.hint.is_some()) }
     pub fn deep_idle(&self) -> bool { self.screen.deep_idle() }
+    /// Veto-only light check for a caller that is already in a normal,
+    /// trusted-dark phase with no control active and nothing to restore.
+    /// True means only: the same root, the last verified dark state and the
+    /// previously selected fast panel still agree and the panel still reads
+    /// dark. Any uncertainty or positive wake signal returns false. It never
+    /// issues a window or power RPC, never returns a package or authorizes a
+    /// write/off-screen cap. Returning true only marks the *next* full
+    /// `observe` (`sample`/`patrol`) to force its strict power verification
+    /// even if the old due period has not elapsed. Keep separate
+    /// screen/charging/media and deep-sleep lease checks; do not use it while
+    /// a lease is active.
+    pub fn idle_dark_hint(&self, root: &Path) -> bool {
+        let Ok(root) = Root::new(root) else { return false };
+        let ok = self.root == Some(root.id) && self.screen.trusted_dark(&root);
+        if ok { self.revalidate_power.set(true); }
+        ok
+    }
     /// An off-screen limit requires both a reliable fast wake signal and the
     /// independent system power observation, never a zero node alone.
     pub fn dark_panel(&self, root: &Path) -> Option<DarkPanel> {
@@ -105,32 +130,54 @@ impl Observer {
         self.sample_with_game(root, now_ms, force, |_| false)
     }
     pub fn sample_with_game(&mut self, root: &Path, now_ms: i64, force: bool, game: impl Fn(&str) -> bool) -> Focus {
-        self.observe(root,now_ms,force,force,game)
+        self.observe(root,now_ms,force,force,game,|_|false)
     }
     /// Recheck window identity without forcing two independent system RPCs.
     /// Untrusted/transitioning panels keep the previous strict power cadence.
     pub fn patrol(&mut self,root:&Path,now_ms:i64,held:bool,verify_idle:bool,game:impl Fn(&str)->bool)->Focus {
         let power=verify_idle || (held && !self.screen.stable_lit());
-        self.observe(root,now_ms,held||verify_idle,power,game)
+        self.observe(root,now_ms,held||verify_idle,power,game,|_|false)
     }
-    fn observe(&mut self,root:&Path,now_ms:i64,force:bool,force_power:bool,game:impl Fn(&str)->bool)->Focus {
+    /// A clean group with a per-app overlay would need a strict read again
+    /// after the sensors. Request the strict observation from the outset;
+    /// a contradictory focus revokes the clean hint, never grants it.
+    pub fn patrol_strict(&mut self,root:&Path,now:i64,held:bool,verify:bool,game:impl Fn(&str)->bool,strict:impl Fn(&str)->bool)->Focus{
+        let power=verify || (held && !self.screen.stable_lit());
+        self.observe(root,now,held||verify,power,game,strict)
+    }
+    /// Only an already released game may reuse a positive power result for
+    /// less than a second. Always requery the window. A possible game exit
+    /// requires a second full power + window pair before any daily decision.
+    pub fn released_game(&mut self,root:&Path,now:i64,game:impl Fn(&str)->bool)->Focus {
+        let recent=self.screen.recent_awake(now);
+        let f=self.observe(root,now,true,!recent,&game,|_|false);
+        if !recent || f.screen_on==Some(false) || (f.confirmed && !f.overlay
+            && f.screen_on==Some(true) && f.source=="window" && f.package.as_deref().is_some_and(&game)) {return f;}
+        if f.confirmed && f.screen_on==Some(true) && f.package.is_some() {
+            return self.observe(root,now,true,true,game,|_|false);
+        }
+        f
+    }
+    fn observe(&mut self,root:&Path,now_ms:i64,force:bool,force_power:bool,game:impl Fn(&str)->bool,strict:impl Fn(&str)->bool)->Focus {
         let Ok(root) = Root::new(root) else { self.invalidate(); return Focus::missing(None, false); };
         if self.root != Some(root.id) { self.screen = Screen::default(); self.root = Some(root.id); self.invalidate(); }
         if self.last_ms.is_some_and(|at| now_ms < at) { self.invalidate(); }
         if force { self.previous=None; self.failed_at=None; }
         self.last_ms = Some(now_ms);
-        let lit = self.screen.sample(&root, now_ms, force_power);
+        let hinted = self.revalidate_power.replace(false);
+        let lit = self.screen.sample(&root, now_ms, force_power || hinted);
         if lit == Some(false) { self.previous = None; self.failed_at = None; return Focus::missing(lit, false); }
         let before = Snapshot::read(&root, !self.ignore_acc);
         if self.previous.as_ref() != Some(&before) { self.failed_at = None; }
         let clean = before.top.clean();
         let direct = before.agreed();
         let game_seen = before.top.contains_game(&game);
-        let slow = force || (direct.is_none() && (before.hint.is_some() || game_seen || clean.is_none() || clean.is_some_and(package::home)));
+        let needs_direct=clean.is_some_and(&strict);
+        let slow = force || needs_direct || (direct.is_none() && (before.hint.is_some() || game_seen || clean.is_none() || clean.is_some_and(package::home)));
         let can_back_off = !force && !game_seen && before.hint.is_none();
         if slow && can_back_off && self.failed_at.is_some_and(|t| (0..8_000).contains(&now_ms.saturating_sub(t))) { return Focus::missing(lit, before.top.mixed); }
         if slow {
-            let index=if force {0} else if game_seen {1} else if before.hint.is_some(){2}
+            let index=if force || needs_direct {0} else if game_seen {1} else if before.hint.is_some(){2}
                 else if clean.is_none(){3} else {4};
             self.paths[index]=self.paths[index].saturating_add(1);
         }
@@ -142,6 +189,9 @@ impl Observer {
             return Focus::missing(lit.filter(|x|*x),false);
         }
         self.previous = Some(after); self.failed_at = None;
+        if needs_direct && window.as_ref().is_none_or(|p| p.source!="window" || p.overlay || clean!=Some(&p.package)) {
+            self.previous=None;return Focus::missing(lit,true);
+        }
         if let Some(pick) = window { return Focus::found(pick, lit, true); }
         if overlay { return Focus::missing(lit, true); }
         if let Some(p) = direct.filter(|_| !force) { return Focus::found(Pick::new(p, "acc", false), lit, true); }

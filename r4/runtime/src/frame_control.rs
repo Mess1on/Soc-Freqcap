@@ -2,7 +2,9 @@
 //! The controller makes proposals. Only a read-back device lease proves ownership.
 mod budget;
 mod limits;
+mod trial;
 use budget::{Budget,Window};
+use trial::{Ledger,Probe};
 use crate::{config::Config, daemon::Input, read_small, threads::pressure::{Layout,Load,Meter}, Paths};
 use sf_device::{Engine,Policy};
 use std::{os::unix::fs::MetadataExt,path::Path};
@@ -83,6 +85,7 @@ pub(crate) struct Controller {
     reserves:[i64;16],
     axis:Option<Axis>,
     clean:bool,
+    ledger:Ledger,
     pub reason:&'static str,
 }
 
@@ -177,6 +180,9 @@ impl Controller {
         if load.share[i]<100 || load.peak[i]>=850 {return Err("queue");}
         let next=axis.lower(pol,current,self.references[i]);
         let required=demand+self.reserves[i];
+        // GPU pressure only vetoes a new downward probe. Never postpone a
+        // relaxation, queue guard or mandatory handback.
+        self.clean &= input.sample.gpu_busy<90;
         self.clean &= next.and_then(|v|score(load,i,current,v,required)).is_some() && !(load.weak && held.is_some());
         let feedback=self.window.push(frame.intervals,at,budget,target_fps,held.is_some())?;
         self.reason=if held.is_none(){"baseline"}else if self.window.settle_until!=0{"settling"}else{"stable"};
@@ -184,24 +190,33 @@ impl Controller {
             budget::Feedback::Wait=>return Ok(held),
             budget::Feedback::Relax=>{
                 // Returning the last step is a complete handback, not a new
-                // request for the hardware maximum.
+                // request for the hardware maximum. It is never held back: the
+                // ledger only makes the *next* downward probe wait.
                 self.reason="relax";
+                self.ledger.returned(at);
                 pol.frequencies.iter().copied().find(|v| *v>current && *v<pol.hw_max && !pol.boost.contains(v))
                     .ok_or("frame_debt")?
             }
             budget::Feedback::Reduce=>{
-                let step=self.clean && at-self.since>=2000;
+                // One fast window during a loading screen or a scene change is
+                // not proof of headroom; two comparable clean windows are.
+                let proven=self.ledger.confirm(Probe::read(&load,i),self.clean);
+                let free=self.ledger.permitted(at);
+                let step=proven && free && Ledger::dwell(self.since,at);
                 self.clean=true;
                 if !step {
+                    if !proven {self.reason="transition";}
+                    else if !free {self.reason="backoff";}
                     if held.is_none() && at-self.since>8000 {return Err("no_headroom");}
                     return Ok(held);
                 }
+                self.ledger.stepped();
                 self.reason="step";
                 next.ok_or("no_headroom")?
             }
         };
         self.clean=true;
-        self.window.settle_until=at.saturating_add(1200);
+        self.window.isolate(at);
         self.since=at;
         Ok(Some((pol.id,pol.hw_max,target)))
     }
@@ -229,6 +244,19 @@ mod tests {
         c.pause(500,"stale");
         assert!(!c.ready("dev.game",6499));
         assert!(c.ready("dev.game",6500) && c.ready("dev.other",600));
+    }
+    #[test]
+    fn a_session_reset_forgets_a_returned_probe_and_its_pause() {
+        let at=10_000;
+        let mut c=Controller{game:"dev.game".into(),..Controller::default()};
+        c.ledger.returned(at);
+        assert!(!c.ledger.permitted(at+1));
+        // Any error path clears the trial bookkeeping, never postpones it.
+        c.pause(at,"burst");
+        assert!(c.ledger.permitted(0));
+        assert!(!c.ready("dev.game",at+11_999) && c.ready("dev.game",at+12_000));
+        // A different package is never blocked by this session's pause.
+        assert!(c.ready("dev.other",at));
     }
     #[test]
     fn choose_spare_domain_not_hottest_thread() {

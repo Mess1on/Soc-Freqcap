@@ -68,7 +68,11 @@ fn headers(out:&mut String,p:&Paths,c:&Config,status:&str) {
     out.push_str("gpu_min_lock=0\ngpu_boost_off=0\nbig_min=0\nbigoffline=0\ncpu_min_lock=0\ncpu_floor_m=0\n");
     let screen=match fields.get("SCREEN_POLICY").unwrap_or_default().to_ascii_lowercase().as_str(){"uncap"=>"uncap","keep"=>"keep",_=>"cap"};
     let _=writeln!(out,"screen_uncap={}\nscreen_policy={screen}\nsoff_interval={}\nidle_interval={}\nidle_current_ma={}\nidle_hold={}\nwake_delta={}",u8::from(fields.on("SCREEN_UNCAP",false)),n("SOFF_INTERVAL",5,300,15),n("IDLE_INTERVAL",10,300,30),n("IDLE_CURRENT_MA",20,2000,250),n("IDLE_HOLD_CYCLE",1,10,2),n("WAKE_DELTA_MA",20,2000,150));
-    let unit=if fields.get("BATT_CURRENT_UNIT").is_some_and(|s|s.eq_ignore_ascii_case("ma")){"ma"}else{"ua"};
+    let unit=match fields.get("BATT_CURRENT_UNIT").map(str::trim){
+        Some(v) if v.eq_ignore_ascii_case("ma")=>"ma",
+        Some(v) if v.eq_ignore_ascii_case("ua")=>"ua",
+        _=>"auto",
+    };
     let step=n("PSI_STEP",1,10,5);let gain=n("PSI_GAIN",0,30,5);
     let _=writeln!(out,"batt_unit={unit}\nboot_full={}\npsi_adapt={}\npsi_gain={}\npsi_step={step}",c.boot,u8::from(fields.on("PSI_ADAPT",true)),if gain<step{0}else{gain});
     let high=n("TH_HIGH",35,110,75);let low=n("TH_LOW",30,105,68);let step=n("TH_STEP",1,10,5);let m=n("TH_MAX",0,60,25);

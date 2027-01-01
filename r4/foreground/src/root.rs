@@ -92,7 +92,19 @@ impl Root {
         child(&self.dir, OsStr::new("proc"), DIR)
     }
     pub(crate) fn process(dir:&File, pid:u32) -> io::Result<File> {
-        child(dir,OsStr::new(&pid.to_string()),DIR)
+        // Stack decimal digits avoid one temporary allocation per PID on
+        // every snapshot read. The bytes still go through the same bounded
+        // single-component openat path as any other child name.
+        let mut digits=[0u8;10];
+        let mut at=digits.len();
+        let mut value=pid;
+        loop {
+            at-=1;
+            digits[at]=b'0'+(value%10) as u8;
+            value/=10;
+            if value==0 {break;}
+        }
+        child(dir,OsStr::from_bytes(&digits[at..]),DIR)
     }
     pub(crate) fn process_file(dir:&File, name:&str) -> io::Result<File> {
         let f=child(dir,OsStr::new(name),libc::O_RDONLY)?;

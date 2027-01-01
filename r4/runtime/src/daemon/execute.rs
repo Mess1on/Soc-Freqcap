@@ -81,11 +81,18 @@ impl Daemon {
         self.random = [None; 16];
         self.retry_handoff = true;
         self.temporary = [None; 16];
+        self.contact.reset();
         self.game_pending |= self.game_cap.take().is_some();
         let left = self.e.handoff()?;
         self.game_pending &= !left.is_empty();
         self.retry_handoff = !left.is_empty() && !left.only_masked();
         Ok(left)
+    }
+    pub(crate) fn finish_recording(mut self,p:&Paths)->io::Result<Pending>{
+        self.events.suspend();
+        lifecycle::clean_shutdown(&self.owner,&mut self.e)?;
+        self.archive_usage(p);
+        Ok(self.e.pending())
     }
     pub fn finish(mut self) -> io::Result<Pending> {
         self.events.suspend();
@@ -187,6 +194,8 @@ impl Daemon {
             self.e.clear_expired();
         }
         if decision.reset_drift {
+            self.contact.reset();
+            self.limiter=Default::default();
             self.e.reset_cpu_observations();
             for plan in &mut self.plans {plan.forget_denial();}
             self.eff.invalidate();
@@ -202,6 +211,7 @@ impl Daemon {
             }
         }
         if decision.release_controls {
+            self.contact.reset();
             self.controls.set_scene_core(0, false);
             // Re-online CPUs and restore task groups before restoring affinity.
             self.controls.release(p)?;
@@ -322,12 +332,18 @@ impl Daemon {
         }
         let limiter_enabled = apply.limiter;
         if limiter_enabled {
-            self.limiter.sample(p, &self.cfg, input, &policies);
+            let busy = !self.check_interaction(p,input);
+            if !busy && p.root==std::path::Path::new("/") {
+                self.eff.eco.map.refresh(&p.root,&policies,crate::mono_ms());
+            }
+            if busy {self.limiter.interrupt(input.now);} else {
+                self.limiter.sample(p, &self.cfg, input, &policies);
+            }
         } else {
             self.limiter = Default::default();
+            self.contact.reset();
         }
         let evidence_ok = self.evidence(p, input, apply, &policies);
-        let now = input.now;
         let mut goals = [0u32; 16];
         // Topology changes cannot transfer a dwell to an absent policy.
         let mut seen = 0u16;
@@ -350,7 +366,8 @@ impl Daemon {
                 self.cpu[i] = Report::default();
             }
         }
-        self.events.arm(now, goals);
+        // The final readback, not this proposal, decides event sensitivity.
+        self.events.armed=goals;
         self.apply_gpu(p, input, apply.gpu_pct)
     }
 
@@ -393,7 +410,7 @@ impl Daemon {
         if requested && !park {
             self.min_state = "floor";
         }
-        let trial = if park {
+        let mut trial = if park {
             Some(policy.hw_min)
         } else {
             live.and_then(|cpu| {
@@ -406,6 +423,21 @@ impl Daemon {
                 )
             })
         };
+        if !park && trial.is_some_and(|next| {
+            let other=self.temporary.iter().enumerate().any(|(j,t)|j!=i && t.is_some());
+            let held=self.temporary[i].map_or(baseline,|old|old.applied);
+            other || !self.e.holding_cpu(policy.id,held) || !self.e.owns_cpu_request(policy.id)
+                || policy.boost.contains(&next) || policy.boost.contains(&baseline)
+                || self.eff.eco.map.assess(policy.id,baseline,next)==Some(false)
+                || (p.root==std::path::Path::new("/") && (self.eff.eco.map.assess(policy.id,baseline,next)!=Some(true)
+                    || !self.contact.check(p,crate::mono_ms()) || self.random.iter().any(Option::is_some)
+                    || self.threads.has_pending() || self.submitted.iter().any(|s|*s) || self.retry_handoff
+                    || self.e.pending().settling!=0 || self.e.pending().fault || self.e.pending().masked!=0
+                    || self.e.pending().walt || self.e.pending().msm || self.e.pending().mtk))
+                || !self.eff.eco.can_try(policy.id,now)
+        }) {
+            self.limiter.reject(i,now);trial=None;
+        }
         let target = apply.ceiling(policy, trial.unwrap_or(base));
         // Keep the trial identity separately: the last receipt is cleared
         // when an offline policy disappears, even if its lease is still live.
@@ -502,10 +534,26 @@ impl Daemon {
             Proposal::Waiting => Report::idle(target, "matched"),
             Proposal::Backoff => Report::idle(target, "pending"),
             Proposal::Patrol { half_step, extra } => {
-                let Some(r) = self.patrol(p, policy.id, target, park, half_step, extra)? else {
+                let denied = if !retry_peak && !park && !half_step && extra.is_none() && trial.is_none()
+                    && !limiter_enabled && !self.cfg.smart && self.plans[i].retry_peak(policy)
+                    && !self.retry_handoff && input.confirmed && !input.sample.charging && self.permitted(p) {
+                    self.e.deferred_patrol(policy,target)
+                } else {None};
+                if denied.is_some(){ self.eff.eco.fast_denials+=1; }
+                let result=if trial.is_some() && !park {
+                    if !self.before_submit(p)? { return Ok(false); }
+                    let (owner,cfg,stamp,contact)=(&self.owner,&self.cfg,self.stamp,&self.contact);
+                    let permit=||Self::authorized(owner,cfg,stamp,p) && (p.root!=std::path::Path::new("/") ||
+                        (contact.quiet() && sf_sensors::charging_now(&p.root)==Some(false)
+                            && (0..=220).contains(&crate::mono_ms().saturating_sub(now))));
+                    submit(&mut self.e, &mut self.events.stats, &mut self.submitted, Axis::Cpu(i),
+                        |e| e.try_owned_step(policy.id,baseline,target,&permit).map(Some))?
+                } else {match denied {Some(r)=>Some(r), None=>self.patrol(p, policy.id, target, park, half_step, extra)?}};
+                let Some(r) = result else {
                     return Ok(false);
                 };
                 if retry_peak && r.submitted {self.eff.peak_submits=self.eff.peak_submits.saturating_add(1);}
+                if trial.is_some() && !park && !r.submitted { self.limiter.reject(i,now); }
                 if trial.is_some() && r.submitted {
                     self.temporary[i] = Some(super::Temporary {applied:r.target,baseline,members:policy.members,park});
                 }

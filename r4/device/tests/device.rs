@@ -937,3 +937,45 @@ fn broken_topology_breaks_a_pending_sample() -> io::Result<()> {
     assert_eq!(e.apply_cpu(6,2112000)?.status,Status::Pending);
     assert!(!e.owns_cpu_request(6));Ok(())
 }
+
+#[test]
+fn negative_preflight_requires_the_same_unowned_node_and_loses_on_change() -> io::Result<()> {
+    let f=Fixture::cpu()?;
+    let mut e=f.engine()?;
+    f.put("proc/oplus_freqreq_monitor/fqm_enable","enabled=1\n")?;
+    f.put("proc/oplus_freqreq_monitor/fqm_dump_enable","1\n")?;
+    f.put("proc/oplus_freqreq_monitor/fqm_dump", "cnt, 1\nreq, index, timestamp, cluster, pid, larget_min, smallest_max, min, max, max_cluster, comm, utc, stack\n7, 3, 1, 1, 44, 0, 42, 0, 4396800, 1, fixture, time, freq_qos_update_request<-store_scaling_max_freq<-other\n")?;
+    let p=e.topology()?.into_iter().find(|v| v.id==6).unwrap();
+    assert!(e.deferred_patrol(&p,2438400).is_none());
+    for _ in 0..3 {assert!(!e.apply_cpu(6,2438400)?.submitted);}
+    if e.cpu_gate(6)=="fqm_expired" {
+        let r=e.deferred_patrol(&p,2438400).unwrap();
+        assert_eq!(r.status,Status::Pending);
+        assert!(!r.submitted && !e.has_cpu_record(6));
+        assert!(e.deferred_patrol(&p,2112000).is_none());
+        f.put(MSM,"6:4396800 7:4396800")?;
+        assert!(e.deferred_patrol(&p,2438400).is_none());
+        f.put(MSM,"6:2147483647 7:2147483647")?;
+        f.put(MAX6,"4608000")?;
+        assert!(e.deferred_patrol(&p,2438400).is_none());
+        assert_eq!(e.apply_cpu(6,2438400)?.status,Status::Applied);
+        assert!(e.deferred_patrol(&p,2438400).is_none());
+        assert!(e.handoff()?.is_empty());
+        assert_eq!(f.read(MAX6)?.trim(),"4608000");
+    }
+    Ok(())
+}
+
+#[test]
+fn one_step_needs_settled_ownership_and_a_second_permission_at_commit()->io::Result<()>{
+    let f=Fixture::cpu()?;let mut e=f.engine()?;
+    assert!(!e.try_owned_step(0,1996800,1900800,&||true)?.submitted);
+    assert_eq!(e.apply_cpu(0,1996800)?.actual,Some(1996800));
+    let called=std::cell::Cell::new(0);
+    let o=e.try_owned_step(0,1996800,1900800,&||{called.set(called.get()+1);called.get()==1})?;
+    assert!(!o.submitted);assert_eq!(called.get(),2);assert_eq!(f.read(MAX0)?.trim(),"1996800");
+    assert!(!e.try_owned_step(0,1996800,787200,&||true)?.submitted);
+    assert!(e.try_owned_step(0,1996800,1900800,&||true)?.submitted);
+    f.put(MAX0,"787200")?;assert!(!e.withdraw_cpu(0,1900800,1996800)?);
+    assert_eq!(f.read(MAX0)?.trim(),"787200");assert!(e.handoff()?.is_empty());assert_eq!(f.read(MAX0)?.trim(),"787200");Ok(())
+}

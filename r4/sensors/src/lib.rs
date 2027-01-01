@@ -94,6 +94,12 @@ pub struct Sample {
     pub relief_mask: u32,
     pub current_ma: i64,
     pub power_mw: i64,
+    /// Passive battery-accounting samples, never control inputs.
+    pub daily_mw: Option<i64>,
+    pub pack_temp: Option<i64>,
+    pub pack_uv: Option<i64>,
+    pub pack_full: Option<i64>,
+    pub daily_gauge: Option<(i64,i64)>,
     pub energy_mj: u64,
     pub covered_ms: i64,
     pub off_ms: i64,
@@ -113,7 +119,7 @@ impl Default for Sample {
             fsm: 0, psi_steps: 0, stall: -1, psi_base: 0, psi_frozen: 0, avg10x100: 0,
             psi_pct: -1, psi_total_us:None, skin_c: -1, adpf: -1, smart_temp: -1, cpu_busy: -1,
             cpu_weighted: -1, peak: -1, prime: -1, gpu_busy: -1, wait: 0, alpha: 0,
-            relief_mask: 0, current_ma: -1, power_mw: -1, energy_mj: 0,
+            relief_mask: 0, current_ma: -1, power_mw: -1, daily_mw:None, pack_temp:None, pack_uv:None, pack_full:None, daily_gauge:None, energy_mj: 0,
             covered_ms: 0, off_ms: 0, off_uah: 0, meter: -1, stat_power: "unknown",
         }
     }
@@ -185,6 +191,7 @@ impl Monitor {
         self.thermal_ms = Some(now_ms);
         self.last_c = s.temperature_milli / 1000;
         s.vendor = fs.vendor_caps();
+        s.gpu_busy = fs.gpu_busy();
     }
 
     /// `now_ms` is monotonic elapsed time (include suspend for standby stats).

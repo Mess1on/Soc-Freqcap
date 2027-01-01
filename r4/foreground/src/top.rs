@@ -53,15 +53,15 @@ struct Identity {
     native: bool,
 }
 
-fn identity(dir:&std::fs::File, live:bool, pid: u32) -> Option<Identity> {
+fn identity(dir:&std::fs::File, live:bool, pid: u32, raw:&mut String, command:&mut Vec<u8>) -> Option<Identity> {
     // Bind stat and argv0 to the same task directory even across PID reuse.
     let task=Root::process(dir,pid).ok()?;
     let start = match Root::process_file(&task,"stat") {
         Ok(file) => {
-            let mut s=String::with_capacity(512);
-            file.take(4097).read_to_string(&mut s).ok()?;
-            if s.len()>4096 || s.contains('\0'){return None;}
-            let (id, stat) = s.split_once(" (")?;
+            raw.clear();
+            file.take(4097).read_to_string(raw).ok()?;
+            if raw.len()>4096 || raw.contains('\0'){return None;}
+            let (id, stat) = raw.split_once(" (")?;
             if id.parse::<u32>().ok()? != pid { return None; }
             let (_, tail) = stat.rsplit_once(") ")?;
             // Field 22 relative to field 3; comm itself may contain ') '.
@@ -72,8 +72,8 @@ fn identity(dir:&std::fs::File, live:bool, pid: u32) -> Option<Identity> {
         Err(e) if !live && e.kind() == io::ErrorKind::NotFound => None,
         Err(_) => return None,
     };
-    let mut command = Vec::with_capacity(256);
-    Root::process_file(&task,"cmdline").ok()?.take(256).read_to_end(&mut command).ok()?;
+    command.clear();
+    Root::process_file(&task,"cmdline").ok()?.take(256).read_to_end(command).ok()?;
     let end = command.iter().position(|&c| c == 0).unwrap_or(command.len());
     if end == 0 || end >= 256 { return None; }
     let name = std::str::from_utf8(&command[..end]).ok()?;
@@ -110,8 +110,16 @@ impl Top {
         let Some((source, list)) = group(root) else { return Self::default() };
         let mut top = Self { source: Some(source), entries: Vec::with_capacity(list.len()), ..Self::default() };
         let dir=root.proc_dir().ok();
+        // Reusing two bounded scratch buffers keeps the per-PID snapshot walk
+        // from allocating on every entry. Values are cleared before each use,
+        // so no bytes from a previous PID can survive into the next identity.
+        let mut raw=String::with_capacity(512);
+        let mut command=Vec::with_capacity(256);
         for pid in list {
-            let entry = dir.as_ref().and_then(|base|identity(base,root.live,pid));
+            let entry = match dir.as_ref() {
+                Some(base) => identity(base,root.live,pid,&mut raw,&mut command),
+                None => None,
+            };
             if let Some(name) = entry.as_ref().and_then(|p| package::base(&p.argv0)) {
                 if package::auxiliary(name) {
                     top.mixed = true;

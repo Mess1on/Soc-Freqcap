@@ -83,6 +83,11 @@ impl Observation {
     }
 }
 
+// Some drivers publish mV. Normalize only at the statistics boundary;
+// hardware controls still consume the platform contract without guessing.
+fn pack_voltage(v:Option<i64>)->Option<i64>{
+    match v? {n @ 2500..=10000=>Some(n*1000),n=>valid_voltage(Some(n))}
+}
 fn valid_voltage(voltage_uv: Option<i64>) -> Option<i64> {
     voltage_uv.filter(|&value| (2_500_000..=10_000_000).contains(&value))
 }
@@ -298,20 +303,27 @@ pub fn charging_now(root: &std::path::Path) -> Option<bool> {
     }))
 }
 
-fn current(raw: i64, microamps: bool) -> Option<i64> {
-    let magnitude = raw.checked_abs()?;
-    Some(if magnitude >= 10_000 || microamps { magnitude / 1000 } else { magnitude })
+fn current(raw: i64, unit: MeterUnit, legacy_microamps: bool) -> Option<i64> {
+    let magnitude=raw.checked_abs()?;
+    match unit {
+        MeterUnit::Milliamps => (magnitude<=MAX_CURRENT_MA).then_some(magnitude),
+        MeterUnit::Microamps => (magnitude<=MAX_CURRENT_UA).then_some(magnitude/1000),
+        MeterUnit::Conflict => None,
+        // Legacy display only. Never admitted to the calibrated daily meter.
+        MeterUnit::Uncalibrated => Some(if magnitude>=10_000 || legacy_microamps {magnitude/1000}else{magnitude}),
+    }
 }
 
 fn power(ma: i64, uv: i64) -> i64 {
-    if (0..20_000).contains(&ma) && (2_500_000..=10_000_000).contains(&uv) {
+    if (0..=MAX_CURRENT_MA).contains(&ma) && (2_500_000..=10_000_000).contains(&uv) {
         ma * uv / 1_000_000
     } else { -1 }
 }
 
-fn battery_meter(root: &Root<'_>) -> Option<i64> {
+fn battery_meter(root: &Root<'_>, full_out:&mut Option<i64>) -> Option<i64> {
     let full = root.num(&format!("{BAT}/charge_full")).filter(|&v| v > 0)
         .or_else(|| root.num(&format!("{BAT}/charge_full_design")))?;
+    *full_out=(300_000..=30_000_000).contains(&full).then_some(full);
     let remaining = root.num(&format!("{BAT}/charge_counter"))?;
     ((300_000..=30_000_000).contains(&full) && remaining > 0 && remaining <= full * 11 / 10)
         .then_some(remaining)
@@ -319,6 +331,8 @@ fn battery_meter(root: &Root<'_>) -> Option<i64> {
 
 #[derive(Default)]
 pub(crate) struct Energy {
+    last_dc: Option<(i64,i64)>,
+    last_full: Option<i64>,
     previous: Option<(i64, i64)>,
     counter: Option<(i64, i64)>,
     covered: i64,
@@ -369,13 +383,22 @@ impl Energy {
         s.capacity = root.num(&format!("{BAT}/capacity")).filter(|&v| v <= 100).map_or(-1, |v| v as i32);
         let raw_current = root.read(&format!("{BAT}/current_now"), 63)
             .and_then(|v| v.trim().parse::<i64>().ok());
-        s.current_ma = raw_current.and_then(|v| current(v, c.microamps)).unwrap_or(-1);
+        s.current_ma = raw_current.and_then(|v| current(v, unit, c.microamps)).unwrap_or(-1);
         let voltage = root.num(&format!("{BAT}/voltage_now"));
         s.power_mw = power(s.current_ma, voltage.unwrap_or(-1));
+        s.pack_uv=pack_voltage(voltage);
+        // Reuse the charging sample; only one additional temperature read per five seconds.
+        if s.charging || !self.last_dc.is_some_and(|(t,_)|(0..5000).contains(&now.saturating_sub(t))) {
+            let dc=if s.charging {s.battery_temp_deci_c} else {root.num(&format!("{BAT}/temp")).unwrap_or(-1)};
+            self.last_dc=Some((now,dc));
+        }
+        s.pack_temp=self.last_dc.map(|(_,v)|v).filter(|v|(0..=850).contains(v));
         let discharging = status.eq_ignore_ascii_case("discharging");
-        let plugged = s.charging || (discharging && ["usb", "wireless", "ac"].iter().any(|name| {
+        let plugged = s.charging || status.eq_ignore_ascii_case("not charging")
+            || (discharging && ["usb", "wireless", "ac", "dock"].iter().any(|name| {
             root.num(&format!("sys/class/power_supply/{name}/online")) == Some(1)
         }));
+        s.daily_mw = if discharging && !plugged {trusted_power(raw_current,s.pack_uv,unit)} else {None};
         s.stat_power = if plugged { "plugged" } else if !discharging { "unknown" }
             else if off { "off" } else if !daily { "handback" }
             else if s.power_mw > 0 { "on" } else { "sensor" };
@@ -391,15 +414,17 @@ impl Energy {
         if self.slow.is_none_or(|(at, phase)| phase != s.stat_power || now - at >= 5000) {
             self.slow = Some((now, s.stat_power));
             self.integral(now, if s.stat_power == "on" { s.power_mw } else { -1 });
-            let gauge = battery_meter(root);
+            self.last_full=None;
+            let gauge = battery_meter(root,&mut self.last_full);
             let remaining = if s.stat_power == "off" {
                 self.meter_ok = Some(gauge.is_some());
                 gauge
             } else { None };
             self.standby(now, remaining);
-            let external = plugged || status.eq_ignore_ascii_case("not charging")
-                || root.num("sys/class/power_supply/dock/online")==Some(1);
-            let phase = if external {
+            // A level offset from the UI percentage is not itself a multiplier.
+            // Only changes over the same uninterrupted period are comparable.
+            s.daily_gauge = if discharging && !plugged { gauge.zip(s.pack_uv) } else { None };
+            let phase = if plugged {
                 Phase::Charging
             } else if discharging {
                 if off { Phase::Off } else if daily { Phase::On } else { Phase::Other }
@@ -408,6 +433,7 @@ impl Energy {
             };
             meter.observe(now, phase, unit, raw_current, voltage, gauge);
         }
+        s.pack_full=self.last_full;
         s.energy_mj = self.mj;
         s.covered_ms = self.covered;
         s.off_ms = self.off;
@@ -421,11 +447,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn vendor_millivolts_only_normalized_in_passive_meter(){
+        for v in [3955,3955000]{assert_eq!(pack_voltage(Some(v)),Some(3_955_000));}
+        for v in [-1,0,2400,10001,1500000,10000001]{assert_eq!(pack_voltage(Some(v)),None);}
+        assert_eq!(power(500,3955),-1);
+    }
+    #[test]
     fn units_and_invalid_gaps() {
-        assert_eq!(current(-454000, false), Some(454));
-        assert_eq!(current(-540, false), Some(540));
-        assert_eq!(current(1120, true), Some(1));
-        assert_eq!(current(i64::MIN, false), None);
+        assert_eq!(current(-454000, MeterUnit::Uncalibrated, false), Some(454));
+        assert_eq!(current(-540, MeterUnit::Uncalibrated, false), Some(540));
+        assert_eq!(current(1120, MeterUnit::Microamps, true), Some(1));
+        assert_eq!(current(i64::MIN, MeterUnit::Uncalibrated, false), None);
         assert_eq!(power(500, 4_000_000), 2000);
         assert_eq!(power(500, 4000), -1);
         let mut e = Energy::default();
@@ -449,6 +481,11 @@ mod tests {
 
     #[test]
     fn meter_units_and_trusted_power_are_explicit() {
+        assert_eq!(current(12000,MeterUnit::Milliamps,false),Some(12000));
+        assert_eq!(current(12000,MeterUnit::Microamps,true),Some(12));
+        assert_eq!(current(500_000,MeterUnit::Milliamps,false),None);
+        assert_eq!(current(-500,MeterUnit::Conflict,false),None);
+        assert_eq!(current(500_000,MeterUnit::Uncalibrated,false),Some(500));
         assert_eq!(MeterUnit::parse("BATT_CURRENT_UNIT=ua\n"), MeterUnit::Microamps);
         assert_eq!(MeterUnit::parse("BATT_CURRENT_UNIT=UA\r\n"), MeterUnit::Microamps);
         assert_eq!(MeterUnit::parse("BATT_CURRENT_UNIT=ma\n"), MeterUnit::Milliamps);
