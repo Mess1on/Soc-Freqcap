@@ -296,9 +296,14 @@ impl Daemon {
             let stamp = self.stamp;
             let permit = || Self::authorized(owner, cfg, stamp, p);
             // Return an old affinity before changing the task's allowed mask.
+            // 关闭线程分配时先归还任何残留亲和性，
+            // 跳过只为判断是否需归还而做的重复 cpuset 节点核查，交由 step()
+            // 执行完整的写前/写后与外部接管检查。
+            let binding = cfg.enabled("THREAD_ALLOC") || cfg.enabled("THREAD_ALLOC_GAME");
             if scene_core == 2
                 || (scene_core == 0 && cfg.enabled("BIG_OFFLINE"))
-                || self.controls.cpuset_change(p, cfg, &self.topology)
+                || (self.controls.cpuset_scope(cfg)
+                    && (!binding || self.controls.cpuset_change(p, cfg, &self.topology)))
             {
                 self.threads.yield_tasks(p)?;
             }

@@ -87,26 +87,27 @@ impl Edge {
     pub(super) fn fd(&self) -> i32 {
         self.fd.as_ref().map_or(-1, AsRawFd::as_raw_fd)
     }
-    pub(super) fn changed(&mut self, now: i64) -> bool {
-        let Some(file) = &mut self.fd else {
-            return false;
-        };
+    /// None: no event. Some(false): strictly unrelated directory event.
+    /// Some(true): invalidate on a hint change or any watcher failure.
+    pub(super) fn changed(&mut self, now: i64) -> Option<bool> {
+        let file = self.fd.as_mut()?;
         let mut bytes = [0u8; 2048];
         match file.read(&mut bytes) {
             Ok(n) if n > 0 && n < bytes.len() => {
                 if let Some(b) = relevant(&bytes[..n]) {
-                    return b;
+                    return Some(b);
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return false,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return None,
             _ => (),
         }
         self.fd = None;
         self.retry = now.saturating_add(60_000);
-        true
+        Some(true)
     }
 }
 fn relevant(mut b: &[u8]) -> Option<bool> {
+    if b.is_empty() {return None;}
     let mut hit = false;
     while !b.is_empty() {
         let mask = u32::from_ne_bytes(b.get(4..8)?.try_into().ok()?);
@@ -123,6 +124,7 @@ fn relevant(mut b: &[u8]) -> Option<bool> {
         let n = u32::from_ne_bytes(b.get(12..16)?.try_into().ok()?) as usize;
         let names = b.get(16..16usize.checked_add(n)?)?;
         let end = names.iter().position(|c| *c == 0)?;
+        if end==0 || mask & (libc::IN_MOVED_TO|libc::IN_MOVED_FROM|libc::IN_DELETE)==0 {return None;}
         hit |= &names[..end] == b"fg_acc";
         b = &b[16 + n..];
     }
@@ -140,6 +142,9 @@ mod tests {
         assert_eq!(relevant(&b), Some(true));
         b[21] = b'x';
         assert_eq!(relevant(&b), Some(false));
+        let mut paired=b.to_vec(); b[21]=b'c';paired.extend_from_slice(&b);
+        assert_eq!(relevant(&paired),Some(true));
+        assert_eq!(relevant(&[]),None);
         b[4..8].copy_from_slice(&libc::IN_Q_OVERFLOW.to_ne_bytes());
         assert_eq!(relevant(&b), None);
         assert_eq!(relevant(&b[..5]), None);

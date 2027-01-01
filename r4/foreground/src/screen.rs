@@ -36,9 +36,10 @@ fn power(root: &Root, panel: Option<&DarkPanel>) -> (Option<bool>, bool) {
         if let Some((key, val)) = s.split_once(['=', ':']) {
             match (key.trim(), val.trim()) {
                 ("mDeviceIdleMode", "true" | "1") => idle = true,
-                ("mDeviceIdleMode", "false" | "0") => {},
+                ("mDeviceIdleMode", "false" | "0") => veto = true,
                 ("mDeviceIdleMode", _) => veto = true,
-                ("mIsPowered" | "mProximityPositive" | "mInteractive", "true" | "1") => veto = true,
+                ("mIsPowered" | "mProximityPositive" | "mInteractive", "false" | "0") => {},
+                ("mIsPowered" | "mProximityPositive" | "mInteractive", _) => veto = true,
                 _ => {}
             }
         }

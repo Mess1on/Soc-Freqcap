@@ -106,7 +106,7 @@ pub(crate) fn read(file: &File, limit: usize) -> io::Result<String> {
     if !file.metadata()?.is_file() {
         return Err(invalid());
     }
-    let mut data = String::with_capacity(limit.min(128));
+    let mut data = String::with_capacity(if limit > 1_000_000 { 16_384 } else { limit.min(128) });
     file.take(limit as u64 + 1).read_to_string(&mut data)?;
     if data.len() > limit || data.contains('\0') {
         return Err(invalid());
@@ -115,8 +115,9 @@ pub(crate) fn read(file: &File, limit: usize) -> io::Result<String> {
 }
 
 // Read through EOF or one overflow byte; never accept a truncated prefix.
-fn number(mut file: &File) -> io::Result<i64> {
+fn number(file: &File) -> io::Result<i64> {
     if !file.metadata()?.is_file() { return Err(invalid()); }
+    let mut file=file;
     let mut buf = [0; 64];
     let mut used = 0;
     while used < buf.len() {
@@ -208,6 +209,47 @@ impl Reader {
     }
 }
 
+// Read-only acceleration for multi-component directories. Never cache a
+// resolved pathname, a file descriptor or an authorization across probes.
+// Keep every original leaf open (including all submission checks) intact.
+#[cfg(any(target_os="linux",target_os="android"))]
+fn pinned_dir(base:&File, path:&str) -> Option<io::Result<File>> {
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    static AVAILABLE:AtomicU8=AtomicU8::new(0);
+    if !path.contains('/') || path.len()>=512 {return None;}
+    match AVAILABLE.load(Relaxed) {
+        2=>return None,
+        0=>{
+            // Do not probe an optional syscall inside a filtered process.
+            // SAFETY: PR_GET_SECCOMP takes no pointer arguments.
+            if unsafe{libc::prctl(libc::PR_GET_SECCOMP,0,0,0,0)}!=0 {
+                AVAILABLE.store(2,Relaxed);return None;
+            }
+            AVAILABLE.store(1,Relaxed);
+        }
+        _=>{}
+    }
+    if path.split('/').any(|p| matches!(p,""|"."|"..") || p.len()>255) || path.as_bytes().contains(&0) {
+        return Some(Err(invalid()));
+    }
+    let mut name=[0u8;512];name[..path.len()].copy_from_slice(path.as_bytes());
+    // Linux open_how v0, RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS. This also
+    // rejects magic links. A missing node or a link is never a retry hint.
+    let how=[(EXTRA|DIRECTORY) as u64,0,0x08|0x04];
+    // SAFETY: base remains borrowed, the terminated path and three aligned
+    // u64s outlive this call. Only a successfully opened fd changes owner.
+    let fd=unsafe{libc::syscall(libc::SYS_openat2,base.as_raw_fd(),name.as_ptr(),how.as_ptr(),std::mem::size_of_val(&how))};
+    if fd>=0 {
+        // SAFETY: openat2 has returned a unique descriptor.
+        return Some(Ok(unsafe{File::from_raw_fd(fd as i32)}));
+    }
+    let err=io::Error::last_os_error();
+    if matches!(err.raw_os_error(), Some(libc::ENOSYS|libc::EINVAL|libc::E2BIG)) {
+        AVAILABLE.store(2,Relaxed);return None;
+    }
+    Some(Err(err))
+}
+
 pub(crate) struct Root {
     base: File,
     live: bool,
@@ -238,7 +280,10 @@ impl Root {
         } else {
             path
         };
-        let mut parts = absolute.strip_prefix('/').ok_or_else(invalid)?.split('/');
+        let relative=absolute.strip_prefix('/').ok_or_else(invalid)?;
+        #[cfg(any(target_os="android",target_os="linux"))]
+        if let Some(dir)=pinned_dir(&self.base,relative) {return dir;}
+        let mut parts = relative.split('/');
         let first = open(&self.base, parts.next().ok_or_else(invalid)?, DIRECTORY)?;
         parts.try_fold(first, |fd, part| open(&fd, part, DIRECTORY))
     }
@@ -331,5 +376,32 @@ impl Root {
             return Err(invalid());
         }
         Ok(dir)
+    }
+}
+
+#[cfg(test)]
+mod p10_checks {
+    use super::*;
+    #[test]
+    fn no_directory_cache_or_link_fallback() -> io::Result<()> {
+        use std::os::unix::fs::symlink;
+        let temp=std::env::temp_dir().join(format!("sfc-dir-check-{}",std::process::id()));
+        fs::create_dir(&temp)?;
+        let t=temp.canonicalize()?;
+        fs::create_dir_all(t.join("a/b/c"))?;
+        fs::write(t.join("a/b/c/value"),"90")?;
+        let r=Root::new(&t)?;
+        assert_eq!(r.number("/a/b/c/value")?,90);
+        for bad in ["/a/b/../b/c/value","/a//b/c/value","/a/./b/c/value","/a/b/c/val\0ue"] {
+            assert!(r.number(bad).is_err());
+        }
+        fs::rename(t.join("a/b"),t.join("a/orig"))?;
+        symlink("orig",t.join("a/b"))?;
+        assert!(r.number("/a/b/c/value").is_err());
+        fs::remove_file(t.join("a/b"))?;
+        fs::create_dir_all(t.join("a/b/c"))?;
+        fs::write(t.join("a/b/c/value"),"100")?;
+        assert_eq!(r.number("/a/b/c/value")?,100);
+        fs::remove_dir_all(&t)
     }
 }

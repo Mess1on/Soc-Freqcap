@@ -7,7 +7,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
     fs::{self, OpenOptions},
-    io::{self, Write},
+    io::{self, Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
@@ -104,12 +104,26 @@ impl Key {
     }
     fn read(self, p: &Paths) -> io::Result<Node> {
         let path = self.resolve(p)?;
-        let m = path.symlink_metadata()?;
+        // Bind inode and value to the same descriptor even if a driver
+        // recreates the path between metadata lookup and the actual read.
+        // The submit path still reopens and checks the live value separately.
+        let fd = crate::open_read(&path)?;
+        let m = fd.metadata()?;
         if !m.is_file() || m.nlink() != 1 || m.mode() & 0o222 == 0 {
             return Err(invalid());
         }
-        let raw = read_small(&path, 512)?;
-        let text = std::str::from_utf8(&raw).map_err(|_| invalid())?;
+        let mut raw = [0u8; 513];
+        let mut n = 0;
+        loop {
+            match (&fd).read(&mut raw[n..]) {
+                Ok(0) => break,
+                Ok(k) => { n += k; if n == raw.len() {return Err(invalid());} },
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        let raw = &raw[..n];
+        let text = std::str::from_utf8(raw).map_err(|_| invalid())?;
         let value = if matches!(self, Self::Cpuset(..)) {
             mask(text).ok_or_else(invalid)?
         } else {
@@ -651,6 +665,18 @@ impl Controls {
                 None => self.owned.contains_key(key),
             })
     }
+    /// 仅判断本帧是否可能触碰 cpuset 层，不读取任何节点；用于决定是否需先交还
+    /// 线程亲和性。step() 仍完整执行写前/写后、外部接管与冲突退出检查。
+    pub(crate) fn cpuset_scope(&self, c: &Config) -> bool {
+        let requested = self.cpuset_supported
+            && !self.cpuset.is_empty()
+            && Self::cpuset_requested(c)
+            && !self.scene_only
+            && self.scene_core == 0
+            && !c.enabled("BIG_OFFLINE")
+            && self.offline() == 0;
+        requested || self.owned.keys().any(|k| matches!(k, Key::Cpuset(_)))
+    }
     pub(crate) fn step(
         &mut self,
         p: &Paths,
@@ -684,30 +710,14 @@ impl Controls {
                 if park && pol.members & self.peak != 0 {
                     continue;
                 }
-                let dir = p.cpus().join(format!("cpufreq/policy{id}"));
-                if !read_small(&dir.join("scaling_governor"), 32)
-                    .is_ok_and(|s| String::from_utf8_lossy(&s).trim() == GOV[g])
-                {
-                    continue;
-                }
-                let rank = topo
-                    .iter()
-                    .filter(|v| v.hw_max > pol.hw_max)
-                    .map(|v| v.hw_max)
-                    .collect::<BTreeSet<_>>()
-                    .len();
-                let name = match k {
-                    0 => format!("KT_UP{rank}"),
-                    1 => format!("KT_DN{rank}"),
-                    _ => "KT_HISPEED".to_owned(),
-                };
-                let custom = if mode == 3 {
-                    c.fields
-                        .get(&name)
-                        .and_then(|v| v.parse::<u32>().ok())
-                        .filter(|v| *v <= key.limit())
+                let rank = if mode == 3 {
+                    topo.iter()
+                        .filter(|v| v.hw_max > pol.hw_max)
+                        .map(|v| v.hw_max)
+                        .collect::<BTreeSet<_>>()
+                        .len()
                 } else {
-                    None
+                    0
                 };
                 let preset = if k != 0 || GOV[g] == "schedutil" {
                     None
@@ -718,9 +728,31 @@ impl Controls {
                 } else {
                     Some(1000)
                 };
-                if let Some(v) = custom.or(preset) {
-                    wanted.insert(key, v);
+                // 先确定是否有目标，只为实际要写入的键核验当前调速器，
+                // 避免预设模式下对无目标的 k 读取无关节点。
+                let custom = if mode == 3 {
+                    let name = match k {
+                        0 => format!("KT_UP{rank}"),
+                        1 => format!("KT_DN{rank}"),
+                        _ => "KT_HISPEED".to_owned(),
+                    };
+                    c.fields
+                        .get(&name)
+                        .and_then(|v| v.parse::<u32>().ok())
+                        .filter(|v| *v <= key.limit())
+                } else {
+                    None
+                };
+                let Some(v) = custom.or(preset) else {
+                    continue;
+                };
+                let dir = p.cpus().join(format!("cpufreq/policy{id}"));
+                if !read_small(&dir.join("scaling_governor"), 32)
+                    .is_ok_and(|s| String::from_utf8_lossy(&s).trim() == GOV[g])
+                {
+                    continue;
                 }
+                wanted.insert(key, v);
             }
         }
         // Use the same decision as the pre-affinity handback check above.
@@ -1102,6 +1134,103 @@ mod tests {
             fs::read_to_string(p.root.join("dev/cpuset/top-app/cpus"))?.trim(),
             "0-7"
         );
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn key_read_preserves_size_limit_and_rejects_replaced_inode() -> io::Result<()> {
+        let (p, root) = fixture()?;
+        let key=Key::Cpuset(0);
+        let path=key.path(&p);
+        let original=key.read(&p)?;
+        fs::rename(&path, path.with_extension("old"))?;
+        fs::write(&path,"0-7\n")?;
+        assert!(key.write(&p,original,7).is_err());
+        assert_eq!(fs::read_to_string(&path)?,"0-7\n");
+        fs::write(&path,format!("0-7{}", " ".repeat(510)))?;
+        assert!(key.read(&p).is_err());
+        fs::remove_dir_all(root)
+    }
+    #[test]
+    fn cpuset_scope_covers_request_and_owned_ledger_without_node_reads() -> io::Result<()> {
+        let topo = [policy(0, 0b0000_1111, 0, 400), policy(4, 0b1111_0000, 3, 100)];
+        let legacy = Config::parse(crate::config::Fields::parse(
+            "STRATEGY=cap\nKERNEL_TUNE=3\nKT_CPUSET=1\n",
+        ));
+        let explicit = Config::parse(crate::config::Fields::parse(
+            "STRATEGY=cap\nR4_OPT_KERNEL_TUNE=1\nKERNEL_TUNE=3\nR4_OPT_KT_CPUSET=1\nKT_CPUSET=1\n",
+        ));
+        let off = Config::parse(crate::config::Fields::parse(
+            "STRATEGY=cap\nKERNEL_TUNE=0\nR4_OPT_KT_CPUSET=1\nKT_CPUSET=1\n",
+        ));
+        let (_p, root) = fixture()?;
+        let need = Controls {
+            cpuset: (0..CPUSET_GROUPS.len()).map(Key::Cpuset).collect(),
+            cpuset_supported: true,
+            ..Default::default()
+        };
+        assert!(!need.cpuset_scope(&legacy));
+        assert!(need.cpuset_scope(&explicit));
+        fs::remove_dir_all(root.join("dev/cpuset"))?;
+        assert!(need.cpuset_scope(&explicit));
+        fs::remove_dir_all(root)?;
+
+        let (p, root) = fixture()?;
+        let mut controls = Controls {
+            cpuset: (0..CPUSET_GROUPS.len()).map(Key::Cpuset).collect(),
+            cpuset_supported: true,
+            ..Default::default()
+        };
+        controls.step(&p, &explicit, &topo, || true)?;
+        assert!(controls.cpuset_active);
+        // 关闭预设后仍须先归还旧亲和性，再由 step() 撤销已记账的 cpuset。
+        assert!(controls.cpuset_scope(&off));
+        controls.release(&p)?;
+        assert!(!controls.cpuset_scope(&off));
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn preset_targets_do_not_require_governor_reads_for_unused_knobs() -> io::Result<()> {
+        let (p, root) = fixture()?;
+        let topo = [policy(0, 15, 0, 400), policy(4, 240, 3, 100)];
+        let dir = p.cpus().join("cpufreq/policy4");
+        fs::create_dir_all(dir.join("walt"))?;
+        fs::write(dir.join("scaling_governor"), "walt")?;
+        for (name, value) in [
+            ("up_rate_limit_us", "200"),
+            ("down_rate_limit_us", "200"),
+            ("hispeed_load", "90"),
+        ] {
+            fs::write(dir.join("walt").join(name), value)?;
+        }
+        let mut controls = Controls {
+            kernel: (0..3).map(|k| Key::Kernel(4, 0, k)).collect(),
+            ..Default::default()
+        };
+        // 省电预设只覆盖升频间隔；降频与 hispeed 保持原值，不为无目标键读取 governor。
+        let preset = Config::parse(crate::config::Fields::parse(
+            "STRATEGY=cap\nR4_OPT_KERNEL_TUNE=1\nKERNEL_TUNE=2\n",
+        ));
+        controls.step(&p, &preset, &topo, || true)?;
+        assert_eq!(
+            fs::read_to_string(dir.join("walt/up_rate_limit_us"))?.trim(),
+            "750"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("walt/down_rate_limit_us"))?.trim(),
+            "200"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("walt/hispeed_load"))?.trim(),
+            "90"
+        );
+        // 调速器节点缺失时预设也不得写入，行为与原先读取失败一致。
+        fs::remove_file(dir.join("scaling_governor"))?;
+        controls.step(&p, &preset, &topo, || true)?;
+        assert!(!controls.has_effects());
         fs::remove_dir_all(root)?;
         Ok(())
     }

@@ -200,14 +200,16 @@ pub(crate) fn run(p:&Paths)->io::Result<()> {
                 let sleeping=daemon.sleeping();
                 let wakes=daemon.wake_count();
                 let mask=daemon.idle_mask(p,part)?;
-                if daemon.foreground_edge(){sampler.foreground.invalidate();sampler.strict_edge=true;break;}
+                let edge=daemon.foreground_edge();
+                if edge==Some(true){sampler.foreground.invalidate();sampler.strict_edge=true;break;}
                 if daemon.active_trial() {break;}
                 // A single-domain early signal can only be merged up to the
                 // *original* 350 ms deadline. A second event always goes full.
                 if !merged && delay==350 && !sleeping && !daemon.stopping()
                     && elapsed_ms()<deadline && !daemon.idle_changed(p)
                     && (if mask!=0 {daemon.redundant_vote(p,mask,mono_ms(),&sampler.foreground)}
-                        else {daemon.wake_count()!=wakes && daemon.harmless_wake(p,&sampler.foreground)}) {
+                        else if daemon.wake_count()!=wakes {daemon.harmless_wake(p,&sampler.foreground)}
+                        else {edge==Some(false) && daemon.may_absorb_sibling(p,&sampler.foreground)}) {
                     left=deadline.saturating_sub(elapsed_ms()).clamp(0, i64::from(part)) as i32;
                     if left>0 {daemon.count_merge();merged=true;continue;}
                 }

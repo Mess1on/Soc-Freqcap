@@ -387,48 +387,6 @@ fn reused_snapshot_buffers_keep_each_pid_identity_bounded() {
 }
 
 #[test]
-fn idle_dark_hint_is_veto_only_and_next_full_sample_revalidates_power() {
-    let f=Fixture::new(); let mut o=Observer::default();
-    // No verified state, relative path or another root can never offer it.
-    assert!(!o.idle_dark_hint(&f.0));
-    assert!(!o.idle_dark_hint(std::path::Path::new("relative")));
-    assert!(!o.idle_dark_hint(&Fixture::new().0));
-    f.write(PANEL,"0"); f.write(POWER,"mWakefulness=Asleep\nmDeviceIdleMode=true");
-    let empty=Fixture::new();
-    let mut unknown=Observer::default();
-    empty.write(PANEL,"0");
-    assert_eq!(unknown.sample(&empty.0,1,false).screen_on,None);
-    assert!(!unknown.idle_dark_hint(&empty.0),"unverified dark is not a hint");
-    let base=sf_foreground::query_costs();
-    assert_eq!(o.sample(&f.0,10,false).screen_on,Some(false));
-    let dark=sf_foreground::query_costs();
-    assert!(dark[2].0>base[2].0 && dark[0].0==base[0].0,"dark sample owns one power read");
-    // The hint only re-reads the selected fast panel: no RPC and no state change.
-    assert!(o.idle_dark_hint(&f.0));
-    assert_eq!(sf_foreground::query_costs(),dark,"idle hint must not issue RPC");
-    // A lit, missing or changed panel vetoes immediately without any RPC.
-    f.write(PANEL,"77");
-    assert!(!o.idle_dark_hint(&f.0));
-    assert_eq!(sf_foreground::query_costs(),dark);
-    f.remove(PANEL);
-    assert!(!o.idle_dark_hint(&f.0));
-    f.write(PANEL,"0");
-    assert!(o.idle_dark_hint(&f.0));
-    // The next full sample still does its strict power verification even
-    // before the old due period; the hint cannot suppress or renew it.
-    let strict=o.patrol(&f.0,100,false,false,|_|false);
-    assert_eq!(strict.screen_on,Some(false));
-    let after_strict=sf_foreground::query_costs();
-    assert!(after_strict[2].0>dark[2].0,"full sample must revalidate power");
-    assert!(o.idle_dark_hint(&f.0));
-    // A later positive power observation wins over the previous dark hint.
-    f.write(POWER,"mWakefulness=Awake");
-    assert_eq!(o.patrol(&f.0,200,false,false,|_|false).screen_on,Some(true));
-    assert!(sf_foreground::query_costs()[2].0>after_strict[2].0);
-    assert!(!o.idle_dark_hint(&f.0));
-}
-
-#[test]
 fn clean_overlay_target_needs_direct_window_and_torn_answer_revokes(){
     let f=Fixture::new(); f.write(GROUP,"33");f.write("proc/33/cmdline","dev.overlay");f.write(PANEL,"42");
     f.write(POWER,"mWakefulness=Awake");let mut o=Observer::default();
@@ -437,4 +395,77 @@ fn clean_overlay_target_needs_direct_window_and_torn_answer_revokes(){
     let good=probe(&mut o,100);assert!(good.confirmed);assert_eq!(good.source,"window");
     f.write(WINDOW,"mCurrentFocus=Window{1 u0 dev.other/.A}");assert!(!probe(&mut o,400).confirmed);
     f.remove(WINDOW);assert!(!probe(&mut o,600).confirmed);
+}
+
+#[test]
+fn p9_unknown_power_cannot_authorize_an_app_or_waste_a_window() {
+    let f=Fixture::new();let mut o=Observer::default();
+    f.write(GROUP,"41 42");f.write("proc/41/cmdline","dev.one");f.write("proc/42/cmdline","dev.two");
+    f.write(WINDOW,"mCurrentFocus=Window{u0 dev.one/.Main}");
+    let x=o.patrol(&f.0,100,false,false,|_| false);
+    assert_eq!(x.screen_on,None);assert!(!x.confirmed && x.package.is_none());
+    assert_eq!(o.window_causes(),[0;5]);
+    f.write(PANEL,"35");f.write(POWER,"mWakefulness=Awake");
+    let y=o.patrol(&f.0,450,false,false,|_|false);
+    assert_eq!(y.package.as_deref(),Some("dev.one"));assert!(y.confirmed);
+}
+
+#[test]
+fn p9_failed_mixed_probes_back_off_once_but_never_cache_a_positive() {
+    let f=Fixture::new();let mut o=Observer::default();
+    f.write(GROUP,"31 32");f.write(PANEL,"60");f.write(POWER,"mWakefulness=Awake");
+    f.write("proc/31/cmdline","dev.one");f.write("proc/32/cmdline","com.android.systemui");
+    for t in [100,450,800,1150,1500,1850]{
+        let x=o.patrol(&f.0,t,false,false,|_|false);
+        assert!(!x.confirmed && x.package.is_none());
+    }
+    assert_eq!(o.window_causes()[3],3);
+    f.write(WINDOW,"mCurrentFocus=Window{u0 dev.game/.Main}");
+    let x=o.patrol(&f.0,1900,true,false,|p|p=="dev.game");
+    assert_eq!(x.package.as_deref(),Some("dev.game"));
+    f.write(WINDOW,"mCurrentFocus=Window{u0 dev.two/.Main}");
+    assert_eq!(o.patrol(&f.0,2000,false,false,|_|false).package.as_deref(),Some("dev.two"));
+}
+
+#[test]
+fn p9_contradictory_idle_cannot_grant_deep_sleep(){
+    let f=Fixture::new();f.write(PANEL,"0");
+    for suffix in ["mDeviceIdleMode=false","mDeviceIdleMode=0","mIsPowered=unknown","mInteractive=invalid"] {
+        let mut o=Observer::default();
+        f.write(POWER,&format!("mWakefulness=Asleep\nmDeviceIdleMode=true\n{suffix}\n"));
+        assert_eq!(o.sample(&f.0,10,true).screen_on,Some(false));
+        assert!(!o.deep_idle(),"{suffix}");assert!(o.dark_panel(&f.0).is_none());
+    }
+}
+
+#[test]
+fn p9_input_cannot_hide_conflicting_focus_on_default_display(){
+    let f=Fixture::new();f.write(PANEL,"120");f.write(POWER,"mWakefulness=Awake");
+    let mut o=Observer::default();
+    for second in ["name='dev.game/.Main'","name='NotificationShade'","name='com.android.systemui/.Panel'","broken"]{
+        f.write(INPUT,&format!("FocusedWindows:\n displayId=0, name='dev.one/.Main'\n displayId=0, {second}\n"));
+        let x=o.sample(&f.0,100,true);assert!(!x.confirmed && x.package.is_none());
+    }
+}
+
+#[test]
+fn p10_malformed_tail_cannot_confirm_prior_focus() {
+    let f=Fixture::new(); f.write(PANEL,"90");f.write(POWER,"mWakefulness=Awake");
+    f.write(GROUP,"33 34");f.write("proc/33/cmdline","dev.chat");f.write("proc/34/cmdline","com.android.systemui");
+    let mut o=Observer::default();
+    let path=f.0.join(WINDOW);
+    fs::write(&path,b"mCurrentFocus=Window{u0 dev.chat/.Main}\nmCurrentFocus=Window{u0 dev.\xff/.Other}\n").unwrap();
+    let x=o.sample(&f.0,100,true);
+    assert!(!x.confirmed && x.package.is_none());
+    f.write(WINDOW,"mCurrentFocus=Window{u0 dev.game/.Main}\n");
+    assert_eq!(o.sample(&f.0,450,true).package.as_deref(), Some("dev.game"));
+}
+
+#[test]
+fn p10_live_pid_without_start_cannot_confirm_a_clean_group() {
+    let f=Fixture::new(); f.write(PANEL,"90");f.write(POWER,"mWakefulness=Awake");
+    f.write(GROUP,"33");f.write("proc/33/cmdline","dev.chat");
+    f.write("proc/33/stat",&format!("33 (x) S {}0 1", "0 ".repeat(18)));
+    let mut o=Observer::default();
+    assert!(!o.sample(&f.0,100,false).confirmed);
 }

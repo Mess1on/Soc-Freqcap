@@ -141,6 +141,7 @@ pub struct Engine {
     screen_off: bool,
     resume_at: i64,
     samples: [Option<cpu::Sample>; 16],
+    confirming: [Option<Policy>; 16],
     cpu_gate: [&'static str;16],
     observed_max: [Option<i64>;16],
     vote_nodes: [Option<(fs::Node, String)>;16],
@@ -161,7 +162,7 @@ impl Engine {
         }
         Ok(Self {
             startup: !journal.rows.is_empty(), root, journal,
-            screen_off: false, resume_at: 0, samples: [None; 16],
+            screen_off: false, resume_at: 0, samples: [None; 16], confirming:Default::default(),
             cpu_gate: ["-";16],observed_max: [None;16], vote_nodes:Default::default(), expired:Default::default(),denied_siblings:Default::default(),fqm_deferred:0, gpu_retry: 0, gpu_errors: 0, handoff: HandoffReport::default(),
         })
     }
@@ -197,24 +198,24 @@ impl Engine {
     /// Cancel only volatile evidence; never discard a live restoration record.
     pub fn reset_cpu_observations(&mut self) {
         self.clear_expired();
-        self.samples.fill(None);
+        self.samples.fill(None); self.confirming.fill(None);
         self.vote_nodes.fill(None);
     }
     pub fn forget_cpu_observation(&mut self,id:usize) {
-        if id<16 { self.samples[id]=None; self.vote_nodes[id]=None; self.expired[id]=None; }
+        if id<16 { self.samples[id]=None; self.confirming[id]=None; self.vote_nodes[id]=None; self.expired[id]=None; }
     }
     pub fn fqm_deferred(&self)->u64{self.fqm_deferred}
     pub fn set_screen_off(&mut self, off: bool) {
         if self.screen_off != off {
             self.clear_expired();
-            self.samples.fill(None);
+            self.samples.fill(None); self.confirming.fill(None);
         }
         self.screen_off = off;
     }
 
     pub fn defer_cpu(&mut self, duration: Duration) {
         self.clear_expired();
-        self.samples.fill(None);
+        self.samples.fill(None); self.confirming.fill(None);
         let ms = i64::try_from(duration.as_millis()).unwrap_or(i64::MAX);
         self.resume_at = now_ms().saturating_add(ms);
     }
@@ -234,7 +235,7 @@ impl Engine {
 
     pub fn handoff(&mut self) -> io::Result<Pending> {
         self.clear_expired();
-        self.samples.fill(None);
+        self.samples.fill(None); self.confirming.fill(None);
         self.gpu_retry = 0;
         self.gpu_errors = 0;
         self.journal.lock(&self.root)?;

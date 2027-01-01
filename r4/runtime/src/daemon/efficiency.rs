@@ -375,6 +375,11 @@ impl Daemon {
     pub(super) fn replay_duplicate(&self,p:&Paths,mask:u32,now:i64,focus:&sf_foreground::Observer,repeated:bool)->bool {
         self.eff.veto_domain(mask,now).is_some_and(|(id,x)|self.check_duplicate(p,focus,id,x,repeated))
     }
+    pub(crate) fn may_absorb_sibling(&self,p:&Paths,focus:&sf_foreground::Observer)->bool {
+        self.eff.eligible && self.scene==Scene::Normal && !self.retry_handoff && !self.game_pending
+            && focus.has_hint() && self.session.as_deref().is_some_and(|pkg|focus.stable_package(&p.root,pkg))
+            && sf_sensors::charging_now(&p.root)==Some(false) && self.permitted(p)
+    }
     pub(crate) fn harmless_wake(&self,p:&Paths,focus:&sf_foreground::Observer)->bool{
         self.eff.eligible && self.scene==Scene::Normal && !self.retry_handoff && !self.game_pending
             && self.events.stream.below_threshold_batch() && self.permitted(p)

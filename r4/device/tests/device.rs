@@ -979,3 +979,87 @@ fn one_step_needs_settled_ownership_and_a_second_permission_at_commit()->io::Res
     f.put(MAX0,"787200")?;assert!(!e.withdraw_cpu(0,1900800,1996800)?);
     assert_eq!(f.read(MAX0)?.trim(),"787200");assert!(e.handoff()?.is_empty());assert_eq!(f.read(MAX0)?.trim(),"787200");Ok(())
 }
+
+#[test]
+fn deferred_patrol_rejects_a_policy_changed_after_topology() -> io::Result<()> {
+    let f=Fixture::cpu()?;let mut e=f.engine()?;
+    let dump="proc/oplus_freqreq_monitor/fqm_dump";
+    let list=MAX6.replace("scaling_max_freq","scaling_available_frequencies");
+    f.put("proc/oplus_freqreq_monitor/fqm_enable","enabled=1\n")?;
+    f.put("proc/oplus_freqreq_monitor/fqm_dump_enable","1\n")?;
+    f.put(dump, "cnt, 1\nreq, index, timestamp, cluster, pid, larget_min, smallest_max, min, max, max_cluster, comm, utc, stack\n7, 3, 1, 1, 44, 0, 42, 0, 4396800, 1, fixture, time, freq_qos_update_request<-store_scaling_max_freq<-other\n")?;
+    let p=e.topology()?.into_iter().find(|v| v.id==6).unwrap();
+    for _ in 0..3 {assert!(!e.apply_cpu(6,2438400)?.submitted);}
+    if e.cpu_gate(6)=="fqm_expired" {
+        let r=e.deferred_patrol(&p,2438400).unwrap();
+        assert_eq!(r.status,Status::Pending);
+        // The frame-start policy still lists 2438400; the live table no longer
+        // does. The negative preflight must not reuse the stale snapshot.
+        f.put(&list,"768000 883200 2112000 3398400 4396800")?;
+        assert!(e.deferred_patrol(&p,2438400).is_none());
+        assert!(!e.has_cpu_record(6) && !e.owns_cpu_request(6));
+        assert_eq!(f.read(MAX6)?.trim(),"4396800");
+    }
+    Ok(())
+}
+
+#[test]
+fn same_limit_different_proof_never_reuses_first_sample() -> io::Result<()> {
+    for change in ["request", "timestamp", "cluster", "table"] {
+        let f=Fixture::cpu()?;let mut e=f.engine()?;
+        let mut t=libc::timespec{tv_sec:0,tv_nsec:0};
+        // SAFETY: writable LP64 timespec, same clock as the FQM driver.
+        assert_eq!(unsafe{libc::clock_gettime(libc::CLOCK_MONOTONIC,&mut t)},0);
+        let at=t.tv_sec*1000+t.tv_nsec/1000000;
+        let dump="proc/oplus_freqreq_monitor/fqm_dump";
+        let row=|req,ts,cid|format!("cnt, 1\nreq, index, timestamp, cluster, pid, larget_min, smallest_max, min, max, max_cluster, comm, utc, stack\n{req}, 3, {ts}, {cid}, 44, 0, 42, 0, 4396800, 1, fixture, time, freq_qos_update_request<-store_scaling_max_freq<-other\n");
+        f.put("proc/oplus_freqreq_monitor/fqm_enable","enabled=1\n")?;
+        f.put("proc/oplus_freqreq_monitor/fqm_dump_enable","1\n")?;
+        f.put(dump,&row(7,at,1))?;
+        assert!(!e.apply_cpu(6,2438400)?.submitted);
+        assert_eq!(e.cpu_gate(6),"stabilizing");
+        std::thread::sleep(Duration::from_millis(215));
+        match change {
+            "request"=>f.put(dump,&row(8,at,1))?,
+            "timestamp"=>f.put(dump,&row(7,at+1,1))?,
+            "cluster"=>{for cpu in [6,7]{f.put(&format!("sys/devices/system/cpu/cpu{cpu}/topology/cluster_id"),"2")?;}f.put(dump,&row(7,at,2))?;},
+            _=>f.put(&MAX6.replace("scaling_max_freq","scaling_available_frequencies"),"768000 883200 2112000 2438400 4396800")?,
+        }
+        assert!(!e.apply_cpu(6,2438400)?.submitted,"reused earlier {change}");
+        assert_eq!(e.cpu_gate(6),"stabilizing");
+        assert!(!e.has_cpu_record(6));assert_eq!(f.read(MAX6)?.trim(),"4396800");
+        std::thread::sleep(Duration::from_millis(215));
+        assert_eq!(e.apply_cpu(6,2438400)?.status,Status::Applied);
+        assert!(e.handoff()?.is_empty());assert_eq!(f.read(MAX6)?.trim(),"4396800");
+    }
+    Ok(())
+}
+
+#[test]
+fn changed_table_must_revoke_both_negative_paths() -> io::Result<()> {
+    let f=Fixture::cpu()?; let mut e=f.engine()?;
+    let dump="proc/oplus_freqreq_monitor/fqm_dump";
+    let list=MAX6.replace("scaling_max_freq","scaling_available_frequencies");
+    f.put("proc/oplus_freqreq_monitor/fqm_enable","enabled=1\n")?;
+    f.put("proc/oplus_freqreq_monitor/fqm_dump_enable","1\n")?;
+    let row=|stamp|format!("cnt, 1\nreq, index, timestamp, cluster, pid, larget_min, smallest_max, min, max, max_cluster, comm, utc, stack\n7, 3, {stamp}, 1, 44, 0, 42, 0, 4396800, 1, fixture, time, freq_qos_update_request<-store_scaling_max_freq<-other\n");
+    let mut t=libc::timespec{tv_sec:0,tv_nsec:0};
+    // SAFETY: t is a writable timespec. Historical timestamps use MONOTONIC.
+    assert_eq!(unsafe {libc::clock_gettime(libc::CLOCK_MONOTONIC,&mut t)},0);
+    let at=t.tv_sec*1000+t.tv_nsec/1_000_000;
+    // Only a host with a minute of uptime can have an expired real record.
+    if at>60_001 {
+        f.put(dump,&row(1))?;
+        for _ in 0..3 {assert!(!e.apply_cpu(6,2438400)?.submitted);}
+        assert_eq!(e.cpu_gate(6),"fqm_expired");
+    }
+    // Goal still legal but another OPP disappears. A new record arrives.
+    f.put(&list,"768000 883200 2112000 2438400 4396800")?;
+    f.put(dump,&row(at))?;
+    let new=e.topology()?.into_iter().find(|p|p.id==6).unwrap();
+    assert!(e.deferred_patrol(&new,2438400).is_none());
+    assert!(!e.apply_cpu(6,2438400)?.submitted);
+    assert_eq!(e.cpu_gate(6),"stabilizing");
+    assert!(!e.has_cpu_record(6));assert_eq!(f.read(MAX6)?.trim(),"4396800");
+    Ok(())
+}

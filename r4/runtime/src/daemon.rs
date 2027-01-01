@@ -179,6 +179,7 @@ pub struct Daemon {
     owner:Owner,
     selector:Selector,
     scene:Scene,
+    verified_dark:bool,
     e:Engine,
     events:Watch,
     eff:efficiency::Efficiency,
@@ -232,7 +233,7 @@ impl Daemon {
         let started=mono_ms();
         Ok(Self {owner,controls,threads,topology,edge:Default::default(),contact:Default::default(),limiter:Default::default(),random:[None;16],temporary:[None;16],
             quiet:Default::default(),random_reason:"inactive",
-            min_state:"off",trial:Default::default(),game_cap:None,game_pending:false,session:None,selector:Selector::default(),scene:Scene::Recovery,e:engine,
+            min_state:"off",trial:Default::default(),game_cap:None,game_pending:false,session:None,selector:Selector::default(),scene:Scene::Recovery,verified_dark:false,e:engine,
             eff:Default::default(),events:Watch::new(paths.root==std::path::Path::new("/")),fas:sf_fas::Observer::default(),stamp:None,cfg,started,tick:0,drift:Default::default(),submitted:[false;17],gpu_before:None,gpu_path:None,
             retry_handoff:!pending.is_empty(),gpu:Report::default(),gpu_request:0,cpu:[Report::default();16],
             failures:0,last_daily:None,plans:[CpuPlan::default();16],
@@ -269,7 +270,10 @@ impl Daemon {
     }
     // No lease, no outstanding handback, and no writer dependent on darkness.
     pub(crate) fn passive_dark(&self)->bool {
-        self.scene==Scene::Off && self.action==ControlAction::Handoff && self.failures==0
+        // A listed game stays classified Game while dark. No client may
+        // control it in this branch. A missing focus alone is not darkness.
+        self.verified_dark && (self.scene==Scene::Off || self.plain_game_handoff())
+            && self.action==ControlAction::Handoff && self.failures==0
             && !self.sleeping() && !self.retry_handoff && !self.game_pending && self.game_cap.is_none()
             && !self.e.has_records() && !self.controls.has_effects() && !self.threads.has_pending()
             && !self.cfg.enabled("THREAD_ALLOC") && !self.cfg.enabled("THREAD_ALLOC_GAME")
@@ -302,6 +306,7 @@ impl Daemon {
             failures: self.failures,
         };
         let decision = self.selector.decide(&self.cfg, input, loaded, previous);
+        self.verified_dark=loaded && input.screen==Some(false) && input.package.is_none();
         let frame = self.execute(p, input, decision)?;
         let text = self.observe_receipt(p, input)?.render(&frame.status);
         self.owner.publish(&text)?;
@@ -310,8 +315,10 @@ impl Daemon {
     pub(crate) fn watch_hint(&mut self,p:&Paths,on:bool){
         self.edge.arm(&p.root,mono_ms(),on && self.cfg.fields.on("FG_ACC",true));
     }
-    pub(crate) fn foreground_edge(&mut self)->bool {
-        if self.edge.changed(mono_ms()) {self.eff.eco.early+=1;true} else {false}
+    pub(crate) fn foreground_edge(&mut self)->Option<bool> {
+        let event=self.edge.changed(mono_ms());
+        if event==Some(true) {self.eff.eco.early=self.eff.eco.early.saturating_add(1);}
+        event
     }
     pub fn idle_once(&mut self,p:&Paths,delay:i32)->io::Result<()>{self.idle_mask(p,delay).map(|_|())}
     pub(crate) fn wake_count(&self)->u64 {self.events.stats.wakes}

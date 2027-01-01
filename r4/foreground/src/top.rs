@@ -10,7 +10,7 @@ const TASKS: &str = "dev/cpuset/top-app/tasks";
 const PUSH: &str = "data/user/0/com.mess1on.socfreqcap/files/fg_acc";
 
 fn ids(raw: &str) -> Option<Vec<u32>> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(16);
     for token in raw.split_ascii_whitespace() {
         if out.len() >= 63 || !token.bytes().all(|b| b.is_ascii_digit()) { return None; }
         let pid = token.parse().ok()?;
@@ -67,7 +67,7 @@ fn identity(dir:&std::fs::File, live:bool, pid: u32, raw:&mut String, command:&m
             // Field 22 relative to field 3; comm itself may contain ') '.
             let mut fields = tail.split_ascii_whitespace();
             if matches!(fields.next()?, "Z" | "X" | "x") { return None; }
-            Some(fields.nth(18)?.parse().ok()?)
+            Some(fields.nth(18)?.parse::<u64>().ok().filter(|t|*t>0)?)
         }
         Err(e) if !live && e.kind() == io::ErrorKind::NotFound => None,
         Err(_) => return None,
@@ -105,9 +105,16 @@ pub(crate) struct Top {
     best: Option<String>,
 }
 
+fn is_observer(source:&str,pid:u32,observer:Option<u32>)->bool {
+    matches!(source,PROCS|UNIFIED) && observer==Some(pid)
+}
+
 impl Top {
     fn scan(root: &Root) -> Self {
         let Some((source, list)) = group(root) else { return Self::default() };
+        // A hot-started observer can itself belong to top-app. It cannot
+        // own an Activity. Never filter by executable name, uid or ancestry.
+        let observer=root.live.then(std::process::id);
         let mut top = Self { source: Some(source), entries: Vec::with_capacity(list.len()), ..Self::default() };
         let dir=root.proc_dir().ok();
         // Reusing two bounded scratch buffers keeps the per-PID snapshot walk
@@ -116,6 +123,7 @@ impl Top {
         let mut raw=String::with_capacity(512);
         let mut command=Vec::with_capacity(256);
         for pid in list {
+            if is_observer(source,pid,observer) {continue;}
             let entry = match dir.as_ref() {
                 Some(base) => identity(base,root.live,pid,&mut raw,&mut command),
                 None => None,
@@ -197,7 +205,9 @@ fn push(root: &Root) -> Option<Hint> {
     // Older Android releases alias /data/user/0 to /data/data. Allow only
     // that exact system mapping; never resolve the app-controlled subtree.
     let file = root.file(PUSH).or_else(|e| {
-        if root.live && std::fs::canonicalize("/data/user/0")
+        // O_PATH|O_DIRECTORY|O_NOFOLLOW returns ENOTDIR for the legacy
+        // user-0 symlink. A missing regular hint cannot become an alias.
+        if root.live && matches!(e.raw_os_error(),Some(libc::ENOTDIR|libc::ELOOP)) && std::fs::canonicalize("/data/user/0")
             .is_ok_and(|p| p == std::path::Path::new("/data/data"))
         {
             root.file("data/data/com.mess1on.socfreqcap/files/fg_acc")
@@ -233,6 +243,29 @@ impl Snapshot {
         Self { top, hint }
     }
 
+    // Compare live membership, birth time and argv0 with an existing
+    // snapshot. Reopen every PID through this scan's proc fd, not a cache.
+    // Sorting, grouping and auxiliary classification are deterministic, so
+    // identical raw inputs imply the same derived flags. An early mismatch
+    // can only revoke the old observation, never select a different app.
+    pub fn unchanged(&self, root:&Root, acc:bool) -> bool {
+        let Some((source,list))=group(root) else {
+            return self.top==Top::default() && (if acc {push(root)} else {None})==self.hint;
+        };
+        if self.top.source!=Some(source) {return false;}
+        let observer=root.live.then(std::process::id);
+        let mut ids=list.into_iter().filter(|&pid|!is_observer(source,pid,observer));
+        let dir=root.proc_dir().ok();
+        let mut raw=String::with_capacity(512);
+        let mut command=Vec::with_capacity(256);
+        for (pid,old) in &self.top.entries {
+            if ids.next()!=Some(*pid){return false;}
+            let new=dir.as_ref().and_then(|d|identity(d,root.live,*pid,&mut raw,&mut command));
+            if &new!=old {return false;}
+        }
+        ids.next().is_none() && (if acc {push(root)} else {None})==self.hint
+    }
+
     pub fn agreed(&self) -> Option<&str> {
         let app = self.top.clean()?;
         self.hint.as_ref().filter(|h| h.verified && h.package == app).map(|_| app)
@@ -242,6 +275,15 @@ impl Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_the_observers_exact_live_pid_is_inert() {
+        for source in [PROCS,UNIFIED] {
+            assert!(is_observer(source,173,Some(173)));
+            assert!(!is_observer(source,173,None));
+            assert!(!is_observer(source,174,Some(173)));
+        }
+        assert!(!is_observer(TASKS,173,Some(173)));
+    }
     #[test]
     fn bounded_pid_grammar() {
         assert_eq!(ids(" 33 99\t10\r\n33"), Some(vec![10, 33, 99]));
@@ -263,5 +305,36 @@ mod tests {
         for bad in ["com.test.app\nwindow", "com.test.app\nwindow\nextra", "com.test\0", "bad..pkg", "com.oplus.games", "com.test:remote"] {
             assert!(parse_push(bad, 100, 100).is_none());
         }
+    }
+}
+
+#[cfg(test)]
+mod p10_checks {
+    use super::*;
+    #[test]
+    fn compare_is_equivalent_to_full_snapshot_across_changes() -> io::Result<()> {
+        use std::fs;
+        let temp=std::env::temp_dir().join(format!("sfc-compare-{}",std::process::id()));
+        fs::create_dir(&temp)?;
+        let t=temp.canonicalize()?;
+        for file in [PROCS,TASKS,PUSH,"proc/31/stat","proc/33/stat"] {
+            fs::create_dir_all(t.join(file).parent().unwrap())?;
+        }
+        let root=Root::new(&t)?;
+        let mut snapshots=Vec::new();
+        for (key,data) in [(PROCS,"31 33"),("proc/31/cmdline","dev.one"),("proc/33/cmdline","system_server"),
+            (PUSH,"dev.one\nwindow\n"),(PROCS,"33 31 31"),("proc/33/cmdline","dev.two"),
+            ("proc/31/cmdline","dev.one:push"),(PUSH,"dev.two\n"),(PROCS,"31"),(PROCS,"garbage"),
+            (TASKS,"31"),(PROCS,""),(PROCS,"31 34"),(PROCS,"31 33 34")] {
+            fs::write(t.join(key),data)?;
+            for acc in [true,false] {
+                let fresh=Snapshot::read(&root,acc);
+                snapshots.push(fresh);
+                for s in &snapshots {
+                    assert_eq!(s.unchanged(&root,acc),*s==Snapshot::read(&root,acc));
+                }
+            }
+        }
+        fs::remove_dir_all(t)
     }
 }

@@ -67,6 +67,15 @@ fn relevant_window(bytes: &[u8]) -> bool {
 #[derive(Clone, Copy)]
 pub(crate) enum Query { Window, Input, Power, WeChatCamera, AlipayCamera }
 
+// A pipe signals data, EOF and HUP without timer polling. There is no
+// cancellation callback to run for a Window/Input query. Retain 8 ms polls
+// for live power vetoes and waitpid fallback when a pidfd is unavailable.
+#[cfg(any(test,target_os="android"))]
+fn poll_ms(query:Query,eof:bool,pidfd:bool,left:std::time::Duration)->i32 {
+    let cap=if matches!(query,Query::Window|Query::Input) && (!eof || pidfd){1000}else{8};
+    left.as_nanos().div_ceil(1_000_000).min(cap) as i32
+}
+
 impl Query {
     fn slot(self) -> usize {
         match self {
@@ -178,9 +187,8 @@ impl Query {
                 let mut p = libc::pollfd { fd: if eof { exit_fd.as_ref().map_or(-1,AsRawFd::as_raw_fd) } else { fd }, events: libc::POLLIN, revents: 0 };
                 // Round up: truncating a sub-millisecond remainder to 0 would
                 // make poll return immediately and busy-spin until the deadline.
-                let left = deadline.saturating_duration_since(Instant::now()).as_micros().min(8_000);
-                if left==0 { break; }
-                let ms = i32::try_from(left.div_ceil(1000)).unwrap_or(1).max(1);
+                let ms=poll_ms(self,eof,exit_fd.is_some(),deadline.saturating_duration_since(Instant::now()));
+                if ms==0 {break;}
                 let ready=unsafe { libc::poll(&mut p, 1, ms) };
                 if eof && ready>0 {exit_fd=None;}
                 if ready < 0 {
@@ -202,14 +210,26 @@ impl Query {
     }
 }
 
+// Search only the initialized part of a bounded read. No retained pointers.
+fn newline(bytes:&[u8])->usize {
+    // SAFETY: the slice is valid for its length; memchr returns null or a
+    // pointer into that very slice, and no output pointer leaves this call.
+    let hit=unsafe{libc::memchr(bytes.as_ptr().cast(), i32::from(b'\n'), bytes.len())};
+    if hit.is_null(){bytes.len()}else{hit as usize - bytes.as_ptr() as usize + 1}
+}
+
 struct Feed<F> { line: F, partial: Vec<u8>, remaining: usize, relevant: fn(&[u8]) -> bool }
 impl<F: FnMut(&str)> Feed<F> {
     fn read(&mut self, stream: &mut impl Read) -> io::Result<bool> {
         let mut buf = [0; 8192];
         let n = stream.read(&mut buf)?;
         self.remaining = self.remaining.checked_sub(n).ok_or(io::ErrorKind::InvalidData)?;
-        for bytes in buf[..n].split_inclusive(|&b| b == b'\n') {
-            if self.partial.len() + bytes.len() > 16384 || bytes.contains(&0) { return Err(io::ErrorKind::InvalidData.into()); }
+        let mut data=&buf[..n];
+        if data.contains(&0) {return Err(io::ErrorKind::InvalidData.into());}
+        while !data.is_empty() {
+            let (bytes, rest)=data.split_at(newline(data));
+            data=rest;
+            if self.partial.len() + bytes.len() > 16384 { return Err(io::ErrorKind::InvalidData.into()); }
             if self.partial.is_empty() && bytes.ends_with(b"\n") {
                 Self::line(&mut self.line,bytes,self.relevant)?;
             } else {
@@ -227,8 +247,10 @@ impl<F: FnMut(&str)> Feed<F> {
     }
     fn line(accept: &mut F, bytes: &[u8], relevant: fn(&[u8]) -> bool) -> io::Result<()> {
         if !relevant(bytes) { return Ok(()); }
-        if let Ok(s) = std::str::from_utf8(bytes) {
-            let line = s.trim();
+        // A corrupt relevant record must not silently preserve a previous
+        // focus or defeat a power veto. Fail the entire source, not one row.
+        {
+            let line=std::str::from_utf8(bytes).map_err(|_|io::ErrorKind::InvalidData)?.trim();
             if line.starts_with("Permission Denial:") || (line.starts_with("***") && line.contains("DUMP TIMEOUT")) {
                 return Err(io::ErrorKind::InvalidData.into());
             }
@@ -241,6 +263,18 @@ impl<F: FnMut(&str)> Feed<F> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pipe_waits_follow_readiness_without_weakening_power_or_exit_checks() {
+        use std::time::Duration as D;
+        for q in [Query::Window,Query::Input] {
+            assert_eq!(poll_ms(q,false,false,D::from_millis(961)),961);
+            assert_eq!(poll_ms(q,true,true,D::from_millis(57)),57);
+            assert_eq!(poll_ms(q,true,false,D::from_millis(57)),8);
+            assert_eq!(poll_ms(q,false,false,D::from_nanos(1)),1);
+            assert_eq!(poll_ms(q,false,false,D::ZERO),0);
+        }
+        assert_eq!(poll_ms(Query::Power,false,false,D::from_millis(932)),8);
+    }
     #[test]
     fn window_prefilter_keeps_authority_and_veto_records() {
         for text in ["   Display: mDisplayId=0", "  * Task{", "mCurrentFocus=null", "mFocusedApp=", "mResumedActivity:","topResumedActivity=", "mTopFullscreenOpaqueWindowState=", "\u{2003}mCurrentFocus=", "Display #1"] {
@@ -262,6 +296,16 @@ mod tests {
         assert_eq!(lines, ["mCurrentFocus=null"]);
     }
 
+    #[test]
+    fn chunk_boundaries_do_not_lose_vetoes_or_accept_invalid_utf8() {
+        for step in [1,3,64,8191,8192] {
+            for tail in [b"mCurrentFocus=\xff\n".as_slice(),b"mCurrentFocus=\0\n",b"*** DUMP TIMEOUT ***\n"] {
+                let mut row=vec![b'x';8189];row.push(b'\n');row.extend_from_slice(tail);
+                let mut feed=Feed{line:|_:&str|{},partial:Vec::new(),remaining:32768,relevant:relevant_window};
+                assert!(row.chunks(step).any(|mut buf|feed.read(&mut buf).is_err()));
+            }
+        }
+    }
     #[test]
     fn whole_and_fragmented_lines_obey_identical_safety_limits() {
         for n in [1,2,7,64,8192] {

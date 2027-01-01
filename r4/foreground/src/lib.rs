@@ -50,6 +50,7 @@ pub struct Observer {
     last_ms: Option<i64>,
     screen: Screen,
     failed_at: Option<i64>,
+    mixed_failure: Option<i64>,
     ignore_acc: bool,
     paths: [u64; 5],
     // Set only by `idle_dark_hint`; consumed by the next full observe so its
@@ -62,7 +63,7 @@ impl Observer {
     /// Order: forced, game, conflicting hint, mixed/incomplete, launcher.
     pub fn window_causes(&self)->[u64;5]{self.paths}
     pub fn invalidate(&mut self) {
-        self.screen.invalidate(); self.previous = None; self.last_ms = None; self.failed_at = None;
+        self.screen.invalidate(); self.previous = None; self.last_ms = None; self.failed_at = None; self.mixed_failure=None;
         self.revalidate_power.set(false);
     }
     pub fn set_acc(&mut self, enabled: bool) {
@@ -90,7 +91,7 @@ impl Observer {
         let root=Root::new(root).map_err(|_|None)?;
         if self.root!=Some(root.id) || self.screen.changed(&root){return Err(None);}
         if self.screen.on==Some(false){return Ok(());}
-        if self.previous.as_ref()!=Some(&Snapshot::read(&root,!self.ignore_acc)) {
+        if !self.previous.as_ref().is_some_and(|s|s.unchanged(&root,!self.ignore_acc)) {
             return Err(self.screen.on.filter(|lit|*lit && !self.screen.changed(&root)));
         }
         Ok(())
@@ -166,7 +167,10 @@ impl Observer {
         self.last_ms = Some(now_ms);
         let hinted = self.revalidate_power.replace(false);
         let lit = self.screen.sample(&root, now_ms, force_power || hinted);
-        if lit == Some(false) { self.previous = None; self.failed_at = None; return Focus::missing(lit, false); }
+        if lit == Some(false) {
+            self.previous=None; self.failed_at=None; self.mixed_failure=None;
+            return Focus::missing(lit,false);
+        }
         let before = Snapshot::read(&root, !self.ignore_acc);
         if self.previous.as_ref() != Some(&before) { self.failed_at = None; }
         let clean = before.top.clean();
@@ -174,21 +178,35 @@ impl Observer {
         let game_seen = before.top.contains_game(&game);
         let needs_direct=clean.is_some_and(&strict);
         let slow = force || needs_direct || (direct.is_none() && (before.hint.is_some() || game_seen || clean.is_none() || clean.is_some_and(package::home)));
+        if slow && (before.top.mixed || before.top.candidate().is_none()) && lit.is_none() && !force && !game_seen && !needs_direct {
+            self.previous=None; self.failed_at=None; self.mixed_failure=None;
+            return Focus::missing(None,false);
+        }
         let can_back_off = !force && !game_seen && before.hint.is_none();
+        // No cached app: only an unsuccessful, neither forced nor game-related
+        // pair of lookups may suppress another attempt. Take, never renew.
+        let failed=self.mixed_failure.take();
+        if slow && can_back_off && !needs_direct && before.top.mixed
+            && self.previous.as_ref()==Some(&before) && self.screen.stable_lit()
+            && failed.is_some_and(|at| (1..600).contains(&now_ms.saturating_sub(at))) {
+            return Focus::missing(lit,true);
+        }
         if slow && can_back_off && self.failed_at.is_some_and(|t| (0..8_000).contains(&now_ms.saturating_sub(t))) { return Focus::missing(lit, before.top.mixed); }
         if slow {
             let index=if force || needs_direct {0} else if game_seen {1} else if before.hint.is_some(){2}
                 else if clean.is_none(){3} else {4};
             self.paths[index]=self.paths[index].saturating_add(1);
         }
-        let (window, overlay) = if slow { window::probe(&root, &game) } else { (None, false) };
-        let after = Snapshot::read(&root, !self.ignore_acc);
+        let (window, overlay) = if slow { window::probe(&root, &game, needs_direct) } else { (None, false) };
+        let unchanged = before.unchanged(&root, !self.ignore_acc);
         if self.screen.changed(&root) { self.invalidate(); return Focus::missing(None,false); }
-        if before != after {
+        if !unchanged {
             self.previous=None;self.failed_at=None;
             return Focus::missing(lit.filter(|x|*x),false);
         }
-        self.previous = Some(after); self.failed_at = None;
+        self.previous = Some(before); self.failed_at = None;
+        let Some(before)=self.previous.as_ref() else {return Focus::missing(lit,true);};
+        let clean=before.top.clean();let direct=before.agreed();
         if needs_direct && window.as_ref().is_none_or(|p| p.source!="window" || p.overlay || clean!=Some(&p.package)) {
             self.previous=None;return Focus::missing(lit,true);
         }
@@ -199,7 +217,10 @@ impl Observer {
             if before.hint.as_ref().is_some_and(|h| h.package != p) { return Focus::missing(lit, false); }
             return Focus::found(Pick::new(p, "top", false), lit, !slow);
         }
-        if before.top.mixed { return Focus::missing(lit, true); }
+        if before.top.mixed {
+            if can_back_off && self.screen.stable_lit() { self.mixed_failure=Some(now_ms); }
+            return Focus::missing(lit, true);
+        }
         if let Some(h) = &before.hint {
             if h.verified && before.top.empty() { return Focus::found(Pick::new(&h.package, "acc", false), lit, false); }
         } else if let Some(p) = before.top.candidate().filter(|p| !game(p)) {

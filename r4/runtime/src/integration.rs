@@ -1683,3 +1683,18 @@ fn dark_hint_only_after_full_release_and_no_control_requests() -> io::Result<()>
     d.sampled(p,&lit,true)?;assert!(!d.passive_dark());
     assert!(d.finish()?.is_empty());Ok(())
 }
+
+#[test]
+fn p9_released_game_dark_wait_does_not_need_a_second_service_query() -> io::Result<()> {
+    let m=Mirror::new()?;let p=&m.0;let mut d=Daemon::claim(p)?;
+    m.tick(&mut d,"dev.game",0)?;
+    assert!(d.plain_game_handoff());assert!(!d.passive_dark());
+    let dark=Input{now:mono_ms(),screen:Some(false),..Input::default()};
+    assert!(d.prepare(p).is_some()); d.sampled(p,&dark,true)?;
+    assert_eq!(d.current_scene(),Scene::Game);
+    assert!(d.passive_dark(),"no active writer: a corroborated dark panel can supply the intermediate veto");
+    m.tick(&mut d,"dev.game",0)?;assert!(!d.passive_dark());
+    let gap=Input{now:mono_ms(),screen:Some(true),..Input::default()};
+    d.sampled(p,&gap,true)?;assert!(!d.passive_dark());
+    assert!(d.finish()?.is_empty());Ok(())
+}

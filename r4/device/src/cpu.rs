@@ -44,6 +44,12 @@ pub struct Policy {
 }
 
 impl Policy {
+    // tier is assigned after discovering the other policies, not part of
+    // the pinned policy itself. Compare the sorted OPP sets, not whitespace.
+    fn same_domain(&self, q:&Policy) -> bool {
+        self.id==q.id && self.members==q.members && self.hw_min==q.hw_min && self.hw_max==q.hw_max
+            && self.frequencies==q.frequencies && self.boost==q.boost
+    }
     pub fn snap(&self, target_khz: i64) -> Option<i64> {
         self.frequencies.iter().copied().rev().find(|&v| v <= target_khz)
     }
@@ -173,10 +179,9 @@ impl Engine {
 
     /// Scheduling hint only; no journal, no ownership and no write.
     pub fn cpu_max_at_peak(&self,p:&Policy)->bool {
-        p.id<16 && p.hw_max>0 && !p.frequencies.is_empty()
-            && self.root.number(&format!("{}/cpuinfo_max_freq",dir(p.id))).ok()==Some(p.hw_max)
-            && self.journal.get(&max_path(p.id)).is_none()
-            && self.root.number(&max_path(p.id)).ok()==Some(p.hw_max)
+        if p.id>=16 || p.hw_max<=0 || p.frequencies.is_empty() || self.journal.get(&max_path(p.id)).is_some() {return false;}
+        let Ok(d)=self.root.reader(&dir(p.id)) else {return false;};
+        d.number("cpuinfo_max_freq").ok()==Some(p.hw_max) && d.number("scaling_max_freq").ok()==Some(p.hw_max)
     }
 
     /// Cheap continuity check during the optional dwell. Never authorizes a
@@ -272,9 +277,9 @@ impl DeniedSiblings {
 }
 #[cfg(test)]
 fn fqm(text:&str,cluster:i64,current:i64,now:i64,reason:&mut &'static str)->io::Result<()> {
-    fqm_scan(text,cluster,current,now,reason,None)
+    fqm_scan(text,cluster,current,now,reason,None).map(|_| ())
 }
-fn fqm_scan(text: &str, cluster: i64, current: i64, now: i64, reason:&mut &'static str, mut hints:Option<&mut DeniedSiblings>) -> io::Result<()> {
+fn fqm_scan(text: &str, cluster: i64, current: i64, now: i64, reason:&mut &'static str, mut hints:Option<&mut DeniedSiblings>) -> io::Result<Evidence> {
     if let Some(h)=hints.as_deref_mut(){h.mask=0;}
     *reason="fqm_format";
     let mut lines = text.split_terminator('\n');
@@ -326,7 +331,12 @@ fn fqm_scan(text: &str, cluster: i64, current: i64, now: i64, reason:&mut &'stat
     }
     *reason=if conflict {"fqm_conflict"} else if latest==0 {"fqm_missing"}
         else if now-latest>60_000 {"fqm_expired"} else if value!=current {"fqm_mismatch"}
-        else {*reason="-";return Ok(());};
+        else {
+            // The short request number is only a change detector. A match
+            // never overrides age, value, conflict, MSM, or ledger checks.
+            *reason="-";
+            return Ok(Evidence::Fqm { cluster, request:request.ok_or_else(invalid)?, latest });
+        };
     if let Some(h)=hints.filter(|h|h.enabled && *reason=="fqm_expired") {
         h.at=now;
         h.mask=0;
@@ -341,7 +351,7 @@ fn fqm_scan(text: &str, cluster: i64, current: i64, now: i64, reason:&mut &'stat
 enum Evidence {
     Unmonitored,
     Regular,
-    Fqm,
+    Fqm { cluster:i64, request:i64, latest:i64 },
 }
 
 // Negative observations only. An expired proof never establishes a baseline,
@@ -430,16 +440,16 @@ fn evidence(root: &Root, p: &Policy, current: i64, off: bool, gate: &mut &'stati
             *gate="fqm_dump";
             let text = monitor_dir.text("fqm_dump", 2050 * 511)?;
             *gate="fqm_proof";
-            if let Err(err)=fqm_scan(&text,cluster,current,now_ms(),gate,denied.as_mut().map(|d|&mut *d.siblings)){
-                if *gate=="fqm_expired" {
-                    if let Some(mut t)=denied {
-                        if let Some(old)=prior { t.key.first=old.first;t.key.n=old.n.saturating_add(1); }
-                        *t.slot=Some(t.key);
-                    }
+            let failure=match fqm_scan(&text,cluster,current,now_ms(),gate,denied.as_mut().map(|d|&mut *d.siblings)) {
+                Ok(proof)=>return Ok(proof), Err(err)=>err,
+            };
+            if *gate=="fqm_expired" {
+                if let Some(mut t)=denied {
+                    if let Some(old)=prior { t.key.first=old.first;t.key.n=old.n.saturating_add(1); }
+                    *t.slot=Some(t.key);
                 }
-                return Err(err);
             }
-            Ok(Evidence::Fqm)
+            Err(failure)
         }
         _ => Err(invalid()),
     }
@@ -623,6 +633,7 @@ impl Engine {
         // Consume the earlier observation even on I/O failure. Only a new
         // fully qualified observation can arm the next attempt.
         let mut earlier=self.samples[index].take();
+        let candidate_policy=self.confirming[index].take();
         let last_expired=self.expired[index].take();
         self.vote_nodes[index]=None;
         self.cpu_gate[index]="-";
@@ -638,6 +649,7 @@ impl Engine {
         // Max + OPP/mask are from one pinned directory in this probe. The
         // separate writer still reopens the path and rechecks node + policy.
         let p=read_policy(&initial?,id)?;
+        let same_table=candidate_policy.as_ref().is_some_and(|old|old.same_domain(&p));
         let base = p.snap(target_khz).unwrap_or(0);
         if !self.can_apply()? {
             self.samples[index] = None;
@@ -693,17 +705,23 @@ impl Engine {
             let mut why="-";
             let mut veto=None;
             let denial=(!off && !park && extra.is_none()).then_some(Denial{
-                old:last_expired, key:Expired{node,members:p.members,goal,cluster:-1,first:now,last:now,n:1},slot:&mut self.expired[index],siblings:&mut self.denied_siblings});
+                old:last_expired.filter(|_|same_table), key:Expired{node,members:p.members,goal,cluster:-1,first:now,last:now,n:1},slot:&mut self.expired[index],siblings:&mut self.denied_siblings});
             let Ok(proof) = evidence(&self.root, &p, node.raw, off, &mut why, &mut veto,denial) else {
                 if why=="fqm_deferred" {self.fqm_deferred=self.fqm_deferred.saturating_add(1);}
+                // An expired observation and an affirmative first sample are
+                // mutually exclusive. Keep the pinned table for either, never
+                // use it as a substitute for a live submission-time read.
+                if self.expired[index].is_some(){self.confirming[index]=Some(p);}
                 self.cpu_gate[index]=why;
                 self.vote_nodes[index]=veto.map(|text|(node,text));
                 self.samples[index] = None;
                 return result(Status::Pending);
             };
+            if !same_table { earlier=None; }
             let sample = Sample { since: now, id: node.id, value: node.raw, evidence: proof, goal, mask: p.members };
             if !stable(&mut earlier, sample, now) {
                 self.samples[index]=earlier;
+                self.confirming[index]=Some(p);
                 self.cpu_gate[index]="stabilizing";
                 return result(Status::Pending);
             }
@@ -789,6 +807,10 @@ impl Engine {
     pub fn deferred_patrol(&mut self, p: &Policy, goal: i64) -> Option<Outcome> {
         let i = p.id as usize;
         let old = (*self.expired.get(i)?)?;
+        if !self.confirming[i].as_ref()?.same_domain(p) {
+            self.expired[i]=None; self.confirming[i]=None;
+            return None;
+        }
         let now = now_ms();
         if self.startup || self.screen_off || now <= 0 || now < self.resume_at
             || !old.defer(now) || self.samples[i].is_some() || self.has_cpu_record(p.id)
@@ -796,14 +818,22 @@ impl Engine {
             || goal >= old.node.raw || old.node.raw >= p.hw_max || p.snap(goal) != Some(goal)
             || !old.node.writable() || self.journal.blocked(&self.root) { return None; }
         let d = self.root.reader(&dir(p.id)).ok()?;
+        // The caller's policy is a frame-start snapshot. Re-read it from the
+        // same pinned directory as Max/floor and refuse to defer if anything
+        // changed, so a stale OPP table can never stand in for a live one.
+        let q = read_policy(&d, p.id).ok()?;
         let n = d.identified("scaling_max_freq").ok()?.1?;
         let lo = d.number("scaling_min_freq").ok()?;
-        if n != old.node || p.hw_min <= 0 || lo < p.hw_min || lo >= goal
-            || members(&d.text("related_cpus",1023).ok()?).ok()? != p.members { return None; }
+        if !q.same_domain(p) || q.snap(goal) != Some(goal) {
+            self.expired[i]=None; self.confirming[i]=None;
+            return None;
+        }
+        if n != old.node || q.hw_min <= 0 || lo < q.hw_min || lo >= goal
+            || members(&d.text("related_cpus",1023).ok()?).ok()? != q.members { return None; }
         let text = match optional(self.root.text(MSM[0],1023)).ok()? {
             Some(s) => s, None => self.root.text(MSM[1],1023).ok()?,
         };
-        msm_allows(&text,p,n.raw,&mut "-").ok()?;
+        msm_allows(&text,&q,n.raw,&mut "-").ok()?;
         let m = self.root.reader(FQM).ok()?;
         if m.text("fqm_enable",31).ok()?.trim_end() != "enabled=1" || m.number("fqm_dump_enable").ok()? != 1 {return None;}
         let cpus = self.root.reader(BASE).ok()?;

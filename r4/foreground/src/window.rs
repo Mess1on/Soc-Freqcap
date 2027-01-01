@@ -192,6 +192,7 @@ impl Windows {
 #[derive(Default)]
 struct Input {
     section: bool,
+    primary_seen: bool,
     done: bool,
     overlay: bool,
     pick: Option<Pick>,
@@ -206,7 +207,11 @@ impl Input {
         }
         if !s.starts_with("displayId=") { self.done = true; return; }
         let Some(rest) = s.strip_prefix("displayId=0,") else { return };
-        self.done = true;
+        // A second conflicting display-0 record invalidates the whole
+        // fallback. Never promote an overlay, empty title or broken row.
+        let previous=self.primary_seen;
+        self.primary_seen=true;
+        if previous { self.overlay=true; self.pick=None; return; }
         let Some(title) = rest.trim_start().strip_prefix("name='")
             .or_else(|| rest.split_once(" name='").map(|(_, value)| value))
         else { return };
@@ -217,7 +222,7 @@ impl Input {
     }
 }
 
-pub(crate) fn probe(root: &Root, game: &impl Fn(&str) -> bool) -> (Option<Pick>, bool) {
+pub(crate) fn probe(root: &Root, game: &impl Fn(&str) -> bool, direct_only: bool) -> (Option<Pick>, bool) {
     let mut windows = Windows::default();
     if Query::Window.run(root, |line| windows.line(line)) {
         if let Some(pick) = windows.pick(game) {
@@ -227,6 +232,8 @@ pub(crate) fn probe(root: &Root, game: &impl Fn(&str) -> bool) -> (Option<Pick>,
         // Do not convert a floating window into a confirmed exit via input.
         if windows.torn_focus || windows.overlay() { return (None, true); }
     }
+    // A strict per-app decision must come from WM. Input cannot satisfy it.
+    if direct_only { return (None, false); }
     let mut input = Input::default();
     if Query::Input.run(root, |line| input.line(line)) {
         return (input.pick, input.overlay);
