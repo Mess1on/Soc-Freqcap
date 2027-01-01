@@ -37,7 +37,7 @@ fn decimal(s:&str)->Option<i64> {
     if !s.bytes().all(|b|b.is_ascii_digit()) {return None;}
     s.parse().ok()
 }
-fn health(owner:Option<i32>,status:&str,heartbeat:&str,now:i64)->(&'static str,i64) {
+pub(crate) fn health(owner:Option<i32>,status:&str,heartbeat:&str,now:i64)->(&'static str,i64) {
     let Some(pid)=owner else {return ("offline",0);};
     let unique=|key:&str| {
         let mut values=status.lines().filter_map(|line|line.strip_prefix(key));

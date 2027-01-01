@@ -201,6 +201,10 @@ pub fn dispatch(p:&Paths,args:&[OsString])->Option<i32> {
             let Ok(plan)=sleep_caps::report(p) else {return Some(1)};
             let _=out.write_all(plan.as_bytes());
         }
+        b"log-now" => {
+            if args.len()!=1 {return Some(2);}
+            if out.write_all(api_status::log_now::summary(p).as_bytes()).is_err(){return Some(3);}
+        }
         b"owner-status" => {let _=writeln!(out,"alive={}",u8::from(current_owner(p).is_some()));}
         b"version" => {let _=writeln!(out,"socfreqd {VERSION}");}
         b"usage-history" => {

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 //! App-facing readback. The raw `status` and `export` CLI contracts are separate.
 mod keys;
+pub(crate) mod log_now;
 #[cfg(test)]
 mod tests;
 mod wire;

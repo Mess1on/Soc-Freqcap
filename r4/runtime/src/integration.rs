@@ -19,6 +19,7 @@ impl Mirror {
             }
             for (k,v) in [("related_cpus",mask),("scaling_available_frequencies",table),("scaling_governor","walt")] {m.put(&format!("{C}/policy{id}/{k}"),v)?;}
         }
+        for cpu in 0..8 {m.put(&format!("sys/devices/system/cpu/cpu{cpu}/cpu_capacity"),if cpu<6 {"792"} else {"1024"})?;}
         m.put(G,"900000000")?;
         m.put(&G.replace("max_gpuclk","gpu_available_frequencies"),"900000000 600000000 300000000")?;
         m.put(&G.replace("max_gpuclk","min_gpuclk"),"300000000")?;

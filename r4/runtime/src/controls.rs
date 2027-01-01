@@ -12,6 +12,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod guard;
 const FILE: &str = "controls.saved";
 const BOOST: [&str; 3] = [
     "sys/class/kgsl/kgsl-3d0/dcvs_boost",
@@ -368,7 +369,7 @@ impl Controls {
     pub(crate) fn discover(p: &Paths, topo: &[Policy]) -> Self {
         let mut s = Self::default();
         s.peak = peak(p, topo).unwrap_or(0);
-        s.online = s.peak != 0
+        s.online = s.peak != 0 && guard::derive(p,topo)==Some(s.peak)
             && (1..16)
                 .filter(|i| s.peak & (1 << i) != 0)
                 .all(|i| Key::Online(i).read(p).is_ok());
@@ -684,7 +685,8 @@ impl Controls {
         topo: &[Policy],
         permit: impl Fn() -> bool,
     ) -> io::Result<()> {
-        let park = if self.scene_core == 0 { c.enabled("BIG_OFFLINE") && !c.enabled("BIG_MIN") } else { self.scene_core == 2 } && self.online;
+        let wants_offline = if self.scene_core == 0 { c.enabled("BIG_OFFLINE") && !c.enabled("BIG_MIN") } else { self.scene_core == 2 };
+        let park = wants_offline && self.online;
         let mut wanted = BTreeMap::new();
         if c.enabled("GPU_BOOST_OFF") {
             for key in &self.boost {
@@ -843,30 +845,35 @@ impl Controls {
         } else {
             "blocked"
         };
-        self.offline_state = "off";
+        self.offline_state = if wants_offline {"blocked"} else {"off"};
         if park {
+            let mask = self.peak;
+            let owned = self.offline();
             let safe = || {
                 cpu_mask(p, "online")
-                    .is_some_and(|m| m & 1 != 0 && (m & !self.peak).count_ones() >= 2)
+                    .is_some_and(|m| m & 1 != 0 && (m & !mask).count_ones() >= 2)
             };
             // 初次接管只允许操作当前全部在线的峰值簇；平台先下线的核不归本模块。
-            let owned = self.offline();
-            let mut ok = safe() && (owned != 0 || peak(p, topo) == Some(self.peak))
-                && cpu_mask(p, "online").is_some_and(|m| (m | owned) & self.peak == self.peak);
+            // 每次写前重新用节点独立复核最高域与在线集合，热插拔或拓扑漂移即停。
+            let mut ok = safe()
+                && (owned==mask || guard::settled(p, topo, mask, owned))
+                && cpu_mask(p, "online").is_some_and(|m| (m | owned) & mask == mask);
             for &key in wanted.keys().rev().filter(|k| matches!(k, Key::Online(_))) {
                 if !ok {
                     break;
                 }
-                let mask = self.peak;
+                // 已记账的自有离线集合在提交前重新读取，不能沿用首次判断。
+                let took = self.offline();
                 ok = self.set(p, key, 0, &|| {
                     permit()
+                        && guard::settled(p, topo, mask, took)
                         && cpu_mask(p, "online")
                             .is_some_and(|m| m & 1 != 0 && (m & !mask).count_ones() >= 2)
                 })?;
             }
             ok &= self.offline() == self.peak;
             if p.root == Path::new("/") {
-                ok &= cpu_mask(p, "online").is_some_and(|m| m & self.peak == 0);
+                ok &= cpu_mask(p,"online").zip(cpu_mask(p,"present")).is_some_and(|(on,all)| on == all & !mask);
             }
             if !ok {
                 for i in 1..16 {

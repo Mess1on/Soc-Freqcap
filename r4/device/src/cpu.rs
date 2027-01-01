@@ -4,6 +4,7 @@ use crate::{Engine, Outcome, Release, Status};
 use std::io;
 
 mod plan;
+mod ring;
 
 pub(crate) const MAX: i64 = 10_000_000;
 const BASE: &str = "/sys/devices/system/cpu";
@@ -349,6 +350,7 @@ fn fqm_scan(text: &str, cluster: i64, current: i64, now: i64, reason:&mut &'stat
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Evidence {
+    Ring { cluster:i64, request:i64, latest:i64, pid:i64 },
     Unmonitored,
     Regular,
     Fqm { cluster:i64, request:i64, latest:i64 },
@@ -387,9 +389,10 @@ fn evidence(root: &Root, p: &Policy, current: i64, off: bool, gate: &mut &'stati
     if mask != p.members {
         return Err(invalid());
     }
-    if let Some(text) = msm {
-        let ok=msm_allows(&text,p,current,gate);
-        if *gate=="msm_vote" { *veto=Some(text); }
+    let votes=msm.as_deref();
+    if let Some(text) = votes {
+        let ok=msm_allows(text,p,current,gate);
+        if *gate=="msm_vote" { *veto=Some(text.to_owned()); }
         ok?;
     }
     if !monitor {
@@ -444,6 +447,16 @@ fn evidence(root: &Root, p: &Policy, current: i64, off: bool, gate: &mut &'stati
                 Ok(proof)=>return Ok(proof), Err(err)=>err,
             };
             if *gate=="fqm_expired" {
+                // For normal, lit downward control only. A fresh active-request
+                // dump must independently corroborate the visible base. Never
+                // infer ownership, or use this path during park or a trial.
+                if !off && votes.is_some_and(|s| ring::covered(s,p,current))
+                    && root.number(&format!("{d}/cpuinfo_max_freq")).ok()==Some(p.hw_max)
+                    {
+                    if let Some(active)=ring::live(&text,p,cluster,current,now_ms()) {
+                    *gate="-";return Ok(active);
+                    }
+                }
                 if let Some(mut t)=denied {
                     if let Some(old)=prior { t.key.first=old.first;t.key.n=old.n.saturating_add(1); }
                     *t.slot=Some(t.key);
@@ -717,6 +730,9 @@ impl Engine {
                 self.samples[index] = None;
                 return result(Status::Pending);
             };
+            if matches!(proof,Evidence::Ring{..}) && (park || trial.is_some() || extra.is_some() || off || self.journal.boot.is_none()) {
+                self.cpu_gate[index]="fqm_expired"; return result(Status::Pending);
+            }
             if !same_table { earlier=None; }
             let sample = Sample { since: now, id: node.id, value: node.raw, evidence: proof, goal, mask: p.members };
             if !stable(&mut earlier, sample, now) {
@@ -731,6 +747,7 @@ impl Engine {
         };
         self.samples[index] = None;
         let root = &self.root;
+        if matches!(proof,Some(Evidence::Ring{..})){self.cpu_gate[index]="live_vote";}
         let submitted = self.journal.submit(root, &path, node, goal, || {
             if policy(root, id)? != p {
                 return Err(invalid());

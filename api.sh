@@ -252,12 +252,20 @@ st_status() {
   printf '%s\n' "$result"
 }
 
+_daemon_now() {
+  printf '\n===== %s =====\n' '历史结束 · 以下为本次查询'
+  "$BIN" log-now 2>/dev/null || printf '%s\n' '实时状态不可用，旧日志不代表当前状态。'
+}
+
 st_log() {
   _n=${1:-80}
   is_uint "$_n" || _n=80
   [ "$_n" -gt 400 ] && _n=400
-  [ -f "$LOG" ] || return 0
-  tail -n "$_n" "$LOG" 2>/dev/null
+  if [ -f "$LOG" ] && [ ! -L "$LOG" ]; then
+    printf '%s\n' '===== 守护历史记录（不是当前状态） ====='
+    tail -n "$_n" "$LOG" 2>/dev/null
+  fi
+  _daemon_now
   return 0
 }
 
@@ -288,18 +296,19 @@ cmd_logs() {
   }
 
   case "$_src" in
-    daemon)  _emit 守护 "$LOG" ;;
+    daemon)  [ ! -L "$LOG" ] && _emit "守护历史记录（不是当前状态）" "$LOG" ;;
     sleep)   _emit 深睡 "$DATA/dsleep.log"; _emit 深睡频率 /dev/soc_freqcap/sleep.log ;;
     service) _emit 启动看门狗 "$DATA/service.log" ;;
     install) _emit 安装 "$DATA/install.log" ;;
     all)
-      _emit 守护 "$LOG"
+      [ ! -L "$LOG" ] && _emit "守护历史记录（不是当前状态）" "$LOG"
       _emit 深睡 "$DATA/dsleep.log"
       _emit 深睡频率 /dev/soc_freqcap/sleep.log
       _emit 启动看门狗 "$DATA/service.log"
       _emit 安装 "$DATA/install.log"
       ;;
   esac
+  case "$_src" in daemon|all) _daemon_now ;; esac
   return 0
 }
 
