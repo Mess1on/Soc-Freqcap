@@ -198,6 +198,7 @@ pub struct Daemon {
     game_cap:Option<crate::frame_control::Request>,
     game_pending:bool,
     session:Option<String>,
+    refusal:Option<(u64,u16)>,
     topology:Vec<Policy>,
     stamp:Option<[u64;9]>,
     cfg:Config,
@@ -230,8 +231,14 @@ impl Daemon {
         let topology=engine.topology()?;
         let controls=crate::controls::Controls::discover(paths,&topology);
         let cfg=Config::load(paths)?;
+        // /dev is per boot. This hint only declines writes; never carries a
+        // package name, a baseline or recovery authority.
+        let refusal=crate::read_small(&paths.runtime.join("cpu.yield"),48).ok().and_then(|b|{
+            let (key,bits)=std::str::from_utf8(&b).ok()?.trim().split_once(':')?;
+            Some((key.parse().ok()?,bits.parse().ok()?))
+        });
         let started=mono_ms();
-        Ok(Self {owner,controls,threads,topology,edge:Default::default(),contact:Default::default(),limiter:Default::default(),random:[None;16],temporary:[None;16],
+        Ok(Self {owner,controls,threads,topology,refusal,edge:Default::default(),contact:Default::default(),limiter:Default::default(),random:[None;16],temporary:[None;16],
             quiet:Default::default(),random_reason:"inactive",
             min_state:"off",trial:Default::default(),game_cap:None,game_pending:false,session:None,selector:Selector::default(),scene:Scene::Recovery,verified_dark:false,e:engine,
             eff:Default::default(),events:Watch::new(paths.root==std::path::Path::new("/")),fas:sf_fas::Observer::default(),stamp:None,cfg,started,tick:0,drift:Default::default(),submitted:[false;17],gpu_before:None,gpu_path:None,

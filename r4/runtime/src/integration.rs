@@ -716,15 +716,17 @@ fn random_external_cpumax_drop_waits_then_only_writes_max() -> io::Result<()> {
     let first=m.observe(&mut d,&mut s)?;
     contains_all(&first,&["state=normal","cpu_result_0=matched","cpu_result_6=matched"]);
     m.check("1900800","2112000","600000000");
-    // A platform raise must be pushed back to the module target immediately;
-    // it must not enter the random timer while Max is above the target.
+    // A platform raise cancels ownership. The same context may not fight it.
     m.put(&format!("{C}/policy0/scaling_max_freq"),"3628800")?;
     m.put(&format!("{C}/policy6/scaling_max_freq"),"4608000")?;
     let raised=m.observe(&mut d,&mut s)?;
     contains_all(&raised,&["cpu_goal_0=1900800","cpu_goal_6=2112000"]);
     std::thread::sleep(std::time::Duration::from_millis(220));
     let restored=m.observe(&mut d,&mut s)?;
-    contains_all(&restored,&["cpu_goal_0=1900800","cpu_goal_6=2112000"]);
+    contains_all(&restored,&["cpu_goal_0=1900800","cpu_goal_6=2112000","cpu_gate_0=cpu_external","cpu_gate_6=cpu_external","cap_cpu_writes=2"]);
+    m.check("3628800","4608000","600000000");
+    let switched=m.tick(&mut d,"dev.other",900)?;
+    contains_all(&switched,&["cap_cpu_writes=4"]);
     m.check("1900800","2112000","600000000");
     assert_eq!(fs::read_to_string(m.0.root.join(format!("{C}/policy0/scaling_min_freq")))?.trim(),"787200");
     assert_eq!(fs::read_to_string(m.0.root.join(format!("{C}/policy6/scaling_min_freq")))?.trim(),"883200");
@@ -770,7 +772,10 @@ fn screen_off_does_not_create_new_half_step_or_random_write() -> io::Result<()> 
     }
     d.idle_once(&m.0,210)?; // GPU post-write guard uses the real monotonic clock.
     let wake=m.tick(&mut d,"dev.daily",120_350)?;
-    contains_all(&wake,&["cpu_result_0=pending","cap_cpu_writes=4"]);
+    contains_all(&wake,&["cpu_result_0=pending","cpu_gate_0=cpu_external","cap_cpu_writes=2"]);
+    m.check("3628800","4608000","600000000");
+    let other=m.tick(&mut d,"dev.other",121_000)?;
+    contains_all(&other,&["cpu_result_0=pending","cap_cpu_writes=4"]);
     m.check("2112000","2438400","600000000");
     assert!(d.finish()?.is_empty());
     m.check("3628800","4608000","900000000");
@@ -958,7 +963,10 @@ fn evidence_never_blocks_hard_caps_or_reports_a_stale_success() -> io::Result<()
         }
         m.put(&format!("{C}/policy0/scaling_max_freq"), "3628800")?;
         let recap = daily_at(&m, &mut d, t+13_000)?;
-        contains_all(&recap, &["cpu_submitted_0=1", "cpu_submitted_6=0", "cap_cpu_writes=3"]);
+        contains_all(&recap, &["cpu_submitted_0=0", "cpu_gate_0=cpu_external", "cap_cpu_writes=2"]);
+        m.check("3628800", "2112000", "600000000");
+        let changed=m.tick_at(&mut d,"dev.other",t+14_000)?;
+        contains_all(&changed, &["cpu_submitted_0=1", "cpu_submitted_6=0", "cap_cpu_writes=3"]);
         m.check("1900800", "2112000", "600000000");
         assert!(d.finish()?.is_empty());
     }
@@ -1012,7 +1020,7 @@ fn equal_external_cap_never_starts_a_random_request() -> io::Result<()> {
 fn layered_action_and_block_reason_are_distinct() -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     for (cause, high, phase) in [("floor", "4608000", "blocked"),
-        ("locked", "4608000", "blocked"), ("pending", "4396800", "pending")] {
+        ("locked", "4608000", "blocked"), ("pending", "4396801", "pending")] {
         let m = Mirror::new()?;
         let max = format!("{C}/policy6/scaling_max_freq");
         let min = format!("{C}/policy6/scaling_min_freq");
@@ -1168,10 +1176,12 @@ fn strict_retraction_never_raises_an_external_lower_cap() -> io::Result<()> {
     contains_all(&s, &["rnd_policy_6=readback_pending"]);
     m.check("1785600", "1632000", "600000000");
     m.put(&format!("{C}/policy6/scaling_max_freq"), "1977600")?;
-    load_at(&m, &mut d, t, 13, "dev.daily", 0)?;
+    let s=load_at(&m, &mut d, t, 13, "dev.daily", 0)?;
+    contains_all(&s,&["cpu_gate_6=cpu_external"]);
     m.check("1785600", "1977600", "600000000");
     assert!(d.finish()?.is_empty());
-    m.check("3628800", "4608000", "900000000");
+    // An external value equal to an abandoned trial cannot revive the old lease.
+    m.check("3628800", "1977600", "900000000");
     Ok(())
 }
 
@@ -1698,4 +1708,23 @@ fn p9_released_game_dark_wait_does_not_need_a_second_service_query() -> io::Resu
     let gap=Input{now:mono_ms(),screen:Some(true),..Input::default()};
     d.sampled(p,&gap,true)?;assert!(!d.passive_dark());
     assert!(d.finish()?.is_empty());Ok(())
+}
+
+#[test]
+fn external_yield_survives_restart_but_not_config_generation()->io::Result<()> {
+    let m=Mirror::new()?;let at=mono_ms();
+    let mut d=Daemon::claim(&m.0)?;
+    daily_at(&m,&mut d,at)?;
+    m.put(&format!("{C}/policy0/scaling_max_freq"),"2112000")?;
+    let y=daily_at(&m,&mut d,at+500)?;
+    contains_all(&y,&["cpu_gate_0=cpu_external","cpu_submitted_0=0"]);
+    assert!(d.finish()?.is_empty());
+    let mut d=Daemon::claim(&m.0)?;
+    let y=daily_at(&m,&mut d,at+1100)?;
+    contains_all(&y,&["cpu_gate_0=cpu_external","cpu_submitted_0=0"]);
+    m.check("2112000","2112000","600000000");
+    fs::write(m.0.config(),format!("{CONF}# changed\n"))?;
+    let y=daily_at(&m,&mut d,at+1700)?;
+    contains_all(&y,&["cpu_submitted_0=1"]);
+    assert!(d.finish()?.is_empty());m.check("2112000","4608000","900000000");Ok(())
 }

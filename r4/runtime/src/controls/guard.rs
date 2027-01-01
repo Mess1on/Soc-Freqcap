@@ -425,6 +425,12 @@ mod tests {
         put(&p, "cpu7/cpu_capacity", "1024");
         fs::remove_file(p.cpus().join("cpu3/cpu_capacity"))?;
         assert_eq!(derive(&p, &topo), None);
+        let mut controls=Controls::discover(&p,&topo);
+        assert!(!controls.online);
+        put(&p,"cpu3/cpu_capacity","787");
+        controls.step(&p,&offline_cfg(),&topo,||true)?;
+        assert_eq!(controls.offline(),0xc0);
+        controls.release(&p)?;
         // 没有容量证据时，频率排序本身不能授权下线。
         for cpu in 0..8 {
             let _ = fs::remove_file(p.cpus().join(format!("cpu{cpu}/cpu_capacity")));

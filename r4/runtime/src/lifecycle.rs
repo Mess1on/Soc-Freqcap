@@ -41,7 +41,7 @@ pub(crate) fn runtime_identity(dir:&Path)->io::Result<(u64,u64)> {
     Ok((info.dev(), info.ino()))
 }
 pub fn write_atomic(dir:&Path,name:&str,data:&[u8])->io::Result<()> {
-    if !matches!(name,"usage.ack"|"usage.reset"|"usage.frame"|"heartbeat"|"status"|"topology.saved"|"state"|"pause"|"cores.state"|"fas.last"|"controls.saved"|"affinity.saved"|"sleep.log"
+    if !matches!(name,"cpu.yield"|"usage.ack"|"usage.reset"|"usage.frame"|"heartbeat"|"status"|"topology.saved"|"state"|"pause"|"cores.state"|"fas.last"|"controls.saved"|"affinity.saved"|"sleep.log"
         |"dsleep.log"|"dsleep.pid"|"ds_idle"|"ds_state"|"ds_snap.conf"|"ds_stats.conf"|"ds_wakes.conf"|"ds_white_miss"|"owner"|"pid") {
         return Err(fail("unsupported output"));
     }

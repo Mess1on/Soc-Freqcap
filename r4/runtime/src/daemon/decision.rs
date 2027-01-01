@@ -250,6 +250,7 @@ impl Apply {
             smart_override: !daily && cfg.smart,
         }
     }
+    pub fn scene_id(&self)->Option<usize>{ self.limit.map(|r|r.id) }
     pub fn ceiling(&self, policy: &Policy, target: i64) -> i64 {
         if target <= 0 {
             return target;

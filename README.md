@@ -21,6 +21,12 @@ Soc-Freqcap 可分别限制各 CPU 簇和 GPU 的最高频率。当名单内的�
 
 **R1 Next 下载**：[夸克网盘](https://pan.quark.cn/s/6ac60896e81f) · [GitHub 发布页](https://github.com/Mess1on/Soc-Freqcap/releases/tag/r1-next)。完整 ZIP 已包含配套 App。
 
+## CPU 限频与交权更新
+
+- 常态 CPU 上限参考 [KTU 的上下文让步策略](https://github.com/kktwo2923-creator/powerd-freqcap/tree/dd930ff/ktu) 独立实现。以实际 Max 为基线，常规档无需等待厂商历史请求刷新；外部改值即让步，同一前台、场景和配置内不抢写。最低档保护独立于场景切换。
+- 仅降低可验证上限，不改 CPU Min、温控或调度器。只有账本、节点身份和回读一致才恢复原基线。有效上限不等于单个 QoS 请求，无法辨认外部同值覆写。非标准档、熄屏、游戏、离线和临时试降不扩大权限。
+- 离线要求唯一最高频域（最多两核）与完整容量证据；日志区分历史和当前状态。打包沿用原签名 App，稳定 OTA 独立维护。
+
 ## R1.0.1 Next 源码更新
 
 - 增加只读 GPU 频点探测、实时频率和档数；候选节点不授予写入能力。

@@ -1063,3 +1063,58 @@ fn changed_table_must_revoke_both_negative_paths() -> io::Result<()> {
     assert!(!e.has_cpu_record(6));assert_eq!(f.read(MAX6)?.trim(),"4396800");
     Ok(())
 }
+
+#[test]
+fn foreground_baseline_is_the_live_max_not_peak_or_history()->io::Result<()> {
+    let f=Fixture::cpu()?; let mut e=f.engine()?;
+    e.foreground_context(1,0);
+    f.put(MSM,"6:4396800 7:4396800")?;
+    f.put("proc/oplus_freqreq_monitor/fqm_enable","enabled=1")?;
+    let p=e.topology()?.remove(1);
+    let o=e.foreground_patrol(&p,2438400,false,None,&||true)?;
+    assert_eq!(o.status,Status::Applied);assert!(e.holding_cpu(6,2438400));
+    assert!(e.handoff()?.is_empty());
+    assert_eq!(f.read(MAX6)?.trim(),"4396800");
+    assert_eq!(f.read(MIN6)?.trim(),"883200");
+    Ok(())
+}
+
+#[test]
+fn foreground_rechecks_identity_and_consent_after_intent()->io::Result<()> {
+    let f=Fixture::cpu()?; let mut e=f.engine()?;
+    e.foreground_context(1,0);
+    let mut p=e.topology()?.remove(1);
+    let permit=||!f.0.join(JOURNAL).exists();
+    assert_eq!(e.foreground_patrol(&p,2438400,false,None,&permit)?.status,Status::Rejected);
+    assert!(!e.has_cpu_record(6));
+    p.members=64;
+    assert_eq!(e.foreground_patrol(&p,2438400,false,None,&||true)?.status,Status::Rejected);
+    assert_eq!(f.read(MAX6)?.trim(),"4396800");Ok(())
+}
+
+#[test]
+fn bottom_guard_needs_two_more_equal_full_samples_even_across_contexts()->io::Result<()> {
+    let f=Fixture::cpu()?;let mut e=f.engine()?;
+    f.put(MAX0,"384000")?;e.foreground_context(101,0);
+    assert!(!e.apply_cpu(0,1900800)?.submitted);
+    e.foreground_context(102,0);f.put(MAX0,"3628800")?;
+    assert!(!e.apply_cpu(0,1900800)?.submitted);
+    assert!(!e.apply_cpu(0,1900800)?.submitted);
+    assert!(e.apply_cpu(0,1900800)?.submitted);
+    assert!(e.handoff()?.is_empty());assert_eq!(f.read(MAX0)?.trim(),"3628800");Ok(())
+}
+
+#[test]
+fn changed_baseline_or_replaced_node_never_renews_in_same_context()->io::Result<()> {
+    for replaced in [false,true] {
+        let f=Fixture::cpu()?;let mut e=f.engine()?;e.foreground_context(1,0);
+        assert!(e.apply_cpu(6,2112000)?.submitted);
+        if replaced {fs::rename(f.0.join(MAX6),f.0.join("prior"))?;}
+        f.put(MAX6,"3398400")?;
+        for goal in [2112000,2438400,2112000]{assert!(!e.apply_cpu(6,goal)?.submitted);}
+        assert_eq!(e.cpu_gate(6),"cpu_external");assert!(!e.has_cpu_record(6));
+        e.foreground_context(2,0);assert!(e.apply_cpu(6,2112000)?.submitted);
+        assert!(e.handoff()?.is_empty());assert_eq!(f.read(MAX6)?.trim(),"3398400");
+    }
+    Ok(())
+}

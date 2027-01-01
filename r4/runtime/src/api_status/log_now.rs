@@ -30,6 +30,15 @@ fn describe(raw:&str)->Option<String>{
         let actual=n(&format!("cpu_max_khz_{id}")).filter(|v|*v>0).map_or_else(||"—".to_owned(),|v|v.to_string());
         let _=writeln!(out,"CPU policy{id} · 目标 {goal} / 读回 {actual} kHz · {} · {}",tag(&format!("cpu_result_{id}")),tag(&format!("cpu_gate_{id}")));
     }
+    if let Some(count)=n("cap_cpu_writes"){let _=writeln!(out,"本次运行 CPU 上限提交 {count} 次（不等于持有）");}
+    let _=writeln!(out,"超大核离线 · 能力 {} · 状态 {}",tag("r4_offline"),tag("r4_offline_state"));
+    match tag("r4_offline_state") {
+        "blocked"=>out.push_str("未通过离线保护检查，不强制关核。\n"),
+        "offline"=>out.push_str("已离线的频域可能不出现在本帧。\n"), _=>{}
+    }
+    if (0..16).any(|i|f.get(&format!("cpu_gate_{i}"))=="cpu_external") {
+        out.push_str("外部上限变化，当前场景让步，不重复抢写。\n");
+    }
     let [h,c,w,t,a]=pending;
     let _=writeln!(out,"待处理：交权 {h} · 频率 {c} · WALT {w} · 线程 {t} · FAS {a}");
     out.push_str(if pending==[0;5]{"本帧五项均无待处理项。\n"}else{"存在待处理项，请保留账本并复查。\n"});Some(out)
@@ -45,5 +54,7 @@ mod tests {
         assert!(describe(&raw.replace("ta_pending=0\n","")).is_none());
         assert!(describe(&format!("{raw}tick=8\n")).is_none());
         assert!(describe(&raw.replace(crate::VERSION,"earlier")).is_none());
+        let blocked=describe(&format!("{}r4_offline_state=blocked\n",raw.replace("fqm_expired","cpu_external"))).unwrap();
+        assert!(blocked.contains("不强制关核") && blocked.contains("让步"));
     }
 }

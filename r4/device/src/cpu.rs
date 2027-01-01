@@ -5,6 +5,7 @@ use std::io;
 
 mod plan;
 mod ring;
+pub(crate) mod track;
 
 pub(crate) const MAX: i64 = 10_000_000;
 const BASE: &str = "/sys/devices/system/cpu";
@@ -630,17 +631,25 @@ impl Engine {
         if id >= 16 {
             return Err(invalid());
         }
-        self.checked_ceiling(id,target_khz,park,half_step,extra,None)
+        self.checked_ceiling(id,target_khz,park,half_step,extra,None,None)
     }
 
     /// A short trial cannot acquire a new vote. Check the live baseline and
     /// exact adjacent non-boost OPP again inside the normal writer.
     pub fn try_owned_step(&mut self,id:u32,base:i64,next:i64,guard:&dyn Fn()->bool)->io::Result<Outcome> {
         if id>=16 || base<=next || next<=0 {return Err(invalid());}
-        self.checked_ceiling(id,next,false,false,None,Some((base,guard)))
+        self.checked_ceiling(id,next,false,false,None,Some((base,guard)),None)
     }
+    /// Bind the normal proposal to its exact frequency domain. Recheck the
+    /// coordinator lease after journaling and immediately before fd validation.
+    pub fn foreground_patrol(&mut self, expected:&Policy, target:i64, half:bool, extra:Option<i64>,
+                             permit:&dyn Fn()->bool)->io::Result<Outcome> {
+        if expected.id>=16 || self.context.is_none() || self.screen_off || !permit(){return Err(invalid());}
+        self.checked_ceiling(expected.id,target,false,half,extra,None,Some((expected,permit)))
+    }
+    #[allow(clippy::too_many_arguments)]
     fn checked_ceiling(&mut self,id:u32,target_khz:i64,park:bool,half_step:bool,extra:Option<i64>,
-        trial: Option<(i64,&dyn Fn()->bool)>) -> io::Result<Outcome> {
+        trial: Option<(i64,&dyn Fn()->bool)>, expected: Option<(&Policy,&dyn Fn()->bool)>) -> io::Result<Outcome> {
         let path = max_path(id);
         let index = id as usize;
         // Consume the earlier observation even on I/O failure. Only a new
@@ -661,7 +670,12 @@ impl Engine {
         };
         // Max + OPP/mask are from one pinned directory in this probe. The
         // separate writer still reopens the path and rechecks node + policy.
-        let p=read_policy(&initial?,id)?;
+        let root_dir=initial?;
+        let p=read_policy(&root_dir,id)?;
+        if expected.is_some_and(|(plan,_)|!p.same_domain(plan)) {
+            self.cpu_gate[index]="topology";
+            return Ok(Outcome::new(Status::Rejected,0,Some(node.raw)));
+        }
         let same_table=candidate_policy.as_ref().is_some_and(|old|old.same_domain(&p));
         let base = p.snap(target_khz).unwrap_or(0);
         if !self.can_apply()? {
@@ -669,7 +683,24 @@ impl Engine {
             self.cpu_gate[index]="handoff";
             return Ok(Outcome::new(Status::Pending, base, Some(node.raw)));
         }
+        let foreground=self.context.is_some() && !self.screen_off;
+        let old=self.journal.get(&path);
+        let late=old.is_some_and(|r|r.awaiting_readback(node) && now_ms()>=r.until);
+        let baseline=old.map_or(0,|r|r.before);
+        let foreign=old.is_some_and(|r|r.id!=node.id || (r.wanted!=node.raw && !r.awaiting_readback(node)));
         let owner = self.sync(&path, node)?;
+        let external=foreground && self.tracks[index].observe(node,&p,foreign,
+            matches!(owner,super::Ownership::Confirmed), matches!(owner,super::Ownership::Pending) && !foreign,baseline);
+        if external {
+            self.observed_max[index]=Some(node.raw);
+            self.cpu_gate[index]="cpu_external";
+            let status=match node.raw.cmp(&base){
+                std::cmp::Ordering::Less=>Status::Lower,
+                std::cmp::Ordering::Equal=>Status::Matched,
+                std::cmp::Ordering::Greater=>Status::Pending,
+            };
+            return Ok(Outcome::new(status,base,Some(node.raw)));
+        }
         if base == 0 || target_khz > MAX {
             self.samples[index] = None;
             return Ok(Outcome::new(Status::Floor, base, Some(node.raw)));
@@ -694,7 +725,7 @@ impl Engine {
         if node.raw <= goal || matches!(owner, super::Ownership::Pending) {
             self.samples[index] = None;
             return result(if node.raw < goal { Status::Lower }
-                else if matches!(owner, super::Ownership::Pending) { self.cpu_gate[index]="ownership"; Status::Pending }
+                else if matches!(owner, super::Ownership::Pending) { self.cpu_gate[index]=if late {"readback_late"} else {"ownership"}; Status::Pending }
                 else { Status::Matched });
         }
         if floor(&self.root, &p, node, base, goal, park).is_err() {
@@ -714,7 +745,18 @@ impl Engine {
             return result(Status::Pending);
         }
         let off = self.screen_off;
-        let proof = if matches!(owner, super::Ownership::New) && node.raw != p.hw_max {
+        // Only ordinary, confirmed foreground control gets the direct path.
+        // A non-OPP ceiling still requires the legacy proof; do not invent a
+        // restoration value from a boost vote or a rounded intermediate value.
+        let normal=foreground && !park && trial.is_none() && extra.is_none() && self.journal.boot.is_some()
+            && p.frequencies.contains(&node.raw) && !p.boost.contains(&node.raw);
+        let direct=normal && matches!(owner,super::Ownership::New);
+        if foreground && !park && (p.boost.contains(&goal) || root_dir.text("related_cpus",1023)
+            .and_then(|s|members(&s)).ok()!=Some(p.members)) {
+            self.cpu_gate[index]="topology";
+            return result(Status::Rejected);
+        }
+        let proof = if !direct && matches!(owner, super::Ownership::New) && node.raw != p.hw_max {
             let mut why="-";
             let mut veto=None;
             let denial=(!off && !park && extra.is_none()).then_some(Denial{
@@ -749,6 +791,7 @@ impl Engine {
         let root = &self.root;
         if matches!(proof,Some(Evidence::Ring{..})){self.cpu_gate[index]="live_vote";}
         let submitted = self.journal.submit(root, &path, node, goal, || {
+            if foreground && !park && members(&root.text(&format!("{}/related_cpus",dir(id)),1023)?)?!=p.members {return Err(invalid());}
             if policy(root, id)? != p {
                 return Err(invalid());
             }
@@ -758,10 +801,16 @@ impl Engine {
                 }
             }
             floor(root, &p, node, base, goal, park)?;
-            if trial.is_some_and(|(_,permit)|!permit()) {return Err(invalid());}
+            if trial.is_some_and(|(_,permit)|!permit()) || expected.is_some_and(|(_,permit)|!permit()) {return Err(invalid());}
             Ok(())
         })?;
-        self.outcome(&path, node, goal, submitted, Some)
+        let out=self.outcome(&path, node, goal, submitted, Some)?;
+        if foreground && submitted {
+            self.tracks[index].written(node,&p,goal,out.actual);
+            if self.tracks[index].yielded {self.cpu_gate[index]="cpu_external";}
+            else if direct {self.cpu_gate[index]="baseline";}
+        }
+        Ok(out)
     }
 }
 
@@ -822,6 +871,7 @@ impl Engine {
     /// Never establishes ownership, extends a timer, or arms a successful sample.
     /// On any mismatch leave the normal fresh probe and final submit path intact.
     pub fn deferred_patrol(&mut self, p: &Policy, goal: i64) -> Option<Outcome> {
+        if self.context.is_some(){return None;}
         let i = p.id as usize;
         let old = (*self.expired.get(i)?)?;
         if !self.confirming[i].as_ref()?.same_domain(p) {

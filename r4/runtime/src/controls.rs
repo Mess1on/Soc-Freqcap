@@ -356,6 +356,7 @@ pub(crate) struct Controls {
     cpuset_active: bool,
     cpuset_state: &'static str,
     online: bool,
+    online_retry: i64,
     /// 场景核心覆盖：0 跟随；1 在线；2 离线；3 最低频。由每轮帧设置，不持久化。
     scene_core: u8,
     /// 智能策略仅运行场景核心覆盖时，不连带开启全局 GPU Boost / 内核调优层。
@@ -686,6 +687,17 @@ impl Controls {
         permit: impl Fn() -> bool,
     ) -> io::Result<()> {
         let wants_offline = if self.scene_core == 0 { c.enabled("BIG_OFFLINE") && !c.enabled("BIG_MIN") } else { self.scene_core == 2 };
+        // A missing capacity node at boot is not a permanent denial. Only
+        // probe on demand, without changing a leased mask or clearing conflicts.
+        if wants_offline && !self.online && self.offline()==0 && crate::mono_ms()>=self.online_retry {
+            self.online_retry=crate::mono_ms().saturating_add(5000);
+            if let Some(mask)=guard::derive(p,topo).filter(|&m|peak(p,topo)==Some(m)
+                && (self.peak==0 || self.peak==m) && (1..16).filter(|i|m & (1<<i)!=0)
+                    .all(|i|Key::Online(i).read(p).is_ok_and(|n|n.value==1))) {
+                self.peak=mask;
+                self.online=true;
+            }
+        }
         let park = wants_offline && self.online;
         let mut wanted = BTreeMap::new();
         if c.enabled("GPU_BOOST_OFF") {

@@ -138,6 +138,8 @@ pub struct Engine {
     root: Root,
     journal: Journal,
     startup: bool,
+    context: Option<u64>,
+    tracks: [cpu::track::Track;16],
     screen_off: bool,
     resume_at: i64,
     samples: [Option<cpu::Sample>; 16],
@@ -161,7 +163,7 @@ impl Engine {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "boot_id unavailable"));
         }
         Ok(Self {
-            startup: !journal.rows.is_empty(), root, journal,
+            context:None, tracks:Default::default(), startup: !journal.rows.is_empty(), root, journal,
             screen_off: false, resume_at: 0, samples: [None; 16], confirming:Default::default(),
             cpu_gate: ["-";16],observed_max: [None;16], vote_nodes:Default::default(), expired:Default::default(),denied_siblings:Default::default(),fqm_deferred:0, gpu_retry: 0, gpu_errors: 0, handoff: HandoffReport::default(),
         })
@@ -253,6 +255,7 @@ impl Engine {
             }
             self.handoff = report;
         }
+        self.forget_positions();
         self.startup = false;
         Ok(self.pending())
     }
@@ -278,9 +281,22 @@ impl Engine {
             return Ok(Ownership::New);
         };
         match row.observe(n) {
-            Observation::Wait => Ok(Ownership::Pending),
+            Observation::Wait => {
+                // A lower external clamp is not our request. Retire only a valid
+                // same-node CPU row, never an unresolved old readback.
+                if let Some(i)=cpu::id(path).filter(|_|self.context.is_some() && row.valid()
+                    && row.id==n.id && row.masked(n.raw) && !row.awaiting_readback(n)) {
+                    self.tracks[i as usize].yielded=true;
+                    self.journal.set(&self.root,path,None)?;
+                    return Ok(Ownership::New);
+                }
+                Ok(Ownership::Pending)
+            },
             Observation::Lost => {
                 let replaced = row.id != n.id;
+                if let Some(i)=cpu::id(path).filter(|_|self.context.is_some()) {
+                    self.tracks[i as usize].yielded=true;
+                }
                 self.journal.set(&self.root, path, None)?;
                 // A replacement node requires a new observation on the next patrol.
                 Ok(if replaced { Ownership::Pending } else { Ownership::New })

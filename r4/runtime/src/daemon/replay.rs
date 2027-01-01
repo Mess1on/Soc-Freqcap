@@ -427,7 +427,7 @@ fn shadow_observer_never_submits_and_focus_edges_clear_the_candidate() -> io::Re
 }
 
 #[test]
-fn transient_return_to_peak_rechecks_pending_without_stealing_vote() ->io::Result<()> {
+fn external_peak_yields_until_foreground_changes() ->io::Result<()> {
     let m=Mirror::new()?;let p=&m.0;
     let msm=p.root.join("sys/kernel/msm_performance/parameters/cpu_max_freq");
     let max=p.root.join(CPU).join("scaling_max_freq");
@@ -444,14 +444,16 @@ fn transient_return_to_peak_rechecks_pending_without_stealing_vote() ->io::Resul
     d.sampled(p,&input,true)?; assert!(!d.submitted[0]);
     fs::write(&msm,"0:3000000")?;fs::write(&max,"3000000")?;
     input.now+=70;let b=d.sampled(p,&input,true)?;
-    assert!(b.contains("cpu_submitted_0=1\n"));
-    assert!(b.contains("eff_routes=0,0,0,0,0,1,1\n"));
+    assert!(b.contains("cpu_gate_0=cpu_external\n") && !d.submitted[0]);
+    assert_eq!(fs::read_to_string(&max)?.trim(),"3000000");
+    input.package=Some("dev.other".into());input.now+=400;
+    assert!(d.sampled(p,&input,true)?.contains("cpu_submitted_0=1\n"));
     assert_eq!(fs::read_to_string(&max)?.trim(),"1800000");
     assert!(d.finish()?.is_empty());assert_eq!(fs::read_to_string(max)?.trim(),"3000000");Ok(())
 }
 
 #[test]
-fn denied_plateau_filters_only_interrupts_and_recovers_on_peak() -> io::Result<()> {
+fn ordinary_plateau_ignores_msm_and_stale_fqm_but_yields_on_change() -> io::Result<()> {
     let mut m=Mirror::new()?;m.0.replay_age_ms=Some(0);let p=&m.0; let max=p.root.join(CPU).join("scaling_max_freq");
     fs::write(p.root.join(CPU).join("scaling_available_frequencies"),"500000 1200000 1800000 2100000 2400000 3000000")?;
     let msm=p.root.join("sys/kernel/msm_performance/parameters/cpu_max_freq");
@@ -460,22 +462,27 @@ fn denied_plateau_filters_only_interrupts_and_recovers_on_peak() -> io::Result<(
     let mut d=Daemon::claim(p)?;assert!(d.prepare(p).is_some());
     let mut x=Input{screen:Some(true),confirmed:true,package:Some("dev.daily".into()),source:"window".into(),overlay_valid:true,..Input::default()};
     x.sample.stat_power="on";
+    let fqm=p.root.join("proc/oplus_freqreq_monitor");fs::create_dir_all(&fqm)?;
+    fs::write(fqm.join("fqm_enable"),"enabled=1\n")?;
+    fs::write(fqm.join("fqm_dump_enable"),"1\n")?;
+    fs::write(fqm.join("fqm_dump"),"stale")?;
     let mut frames=0;
     for k in 0..=5 {
         x.now=1000+350*k;
         let receipt=d.sampled(p,&x,true)?;
         assert!(receipt.contains("cpu_goal_0=1800000\n"));
-        assert!(!d.submitted[0] && !d.e.has_cpu_record(0));
-        assert_eq!(fs::read_to_string(&max)?,"2100000");
-        assert_eq!(d.events.armed[0],if k<2 {1800000}else{2100000});
+        assert_eq!(d.submitted[0],k==0);assert!(d.e.has_cpu_record(0));
+        assert_eq!(fs::read_to_string(&max)?.trim(),"1800000");
+        assert_eq!(d.events.armed[0],1800000);
         frames+=1;
     }
     assert_eq!(frames,6);
     // A new maximum between the normal 250 ms retries must still pass the
     // full scene + node checks. Event subscription is *not* the writer.
     fs::write(&msm,"0:3000000")?;fs::write(&max,"3000000")?;x.now+=170;
-    d.sampled(p,&x,true)?;assert!(d.submitted[0]);assert_eq!(d.events.armed[0],1800000);
-    assert_eq!(fs::read_to_string(&max)?.trim(),"1800000");
+    let external=d.sampled(p,&x,true)?;assert!(!d.submitted[0]);
+    assert!(external.contains("cpu_gate_0=cpu_external") && !d.e.has_cpu_record(0));
+    assert_eq!(fs::read_to_string(&max)?.trim(),"3000000");
     x.package=Some("dev.game".into());x.now+=100;
     let released=d.sampled(p,&x,true)?;assert!(released.contains("eff_watch=0,"));
     assert_eq!(d.events.armed,[0;16]);assert_eq!(fs::read_to_string(&max)?.trim(),"3000000");

@@ -123,7 +123,7 @@ impl Daemon {
     fn patrol(
         &mut self,
         p: &Paths,
-        id: u32,
+        policy: &Policy,
         target: i64,
         park: bool,
         half_step: bool,
@@ -132,6 +132,8 @@ impl Daemon {
         if !self.before_submit(p)? {
             return Ok(None);
         }
+        let id=policy.id;
+        let (owner,cfg,stamp)=(&self.owner,&self.cfg,self.stamp);
         submit(
             &mut self.e,
             &mut self.events.stats,
@@ -141,7 +143,7 @@ impl Daemon {
                 if park {
                     e.park_peak(id)
                 } else {
-                    e.patrol_cpu(id, target, half_step, extra)
+                    e.foreground_patrol(policy,target,half_step,extra,&||Self::authorized(owner,cfg,stamp,p))
                 }
                 .map(Some)
             },
@@ -318,6 +320,14 @@ impl Daemon {
     }
 
     fn apply(&mut self, p: &Paths, input: &Input, apply: &Apply) -> io::Result<()> {
+        use std::hash::{DefaultHasher,Hash,Hasher};
+        let mut h=DefaultHasher::new();
+        (input.package.as_deref(),apply.scene_id(),input.frame.camera,self.stamp).hash(&mut h);
+        let key=h.finish();
+        let old=self.refusal.filter(|r|r.0==key).map_or(0,|r|r.1);
+        if self.e.foreground_context(key,old){
+            self.plans.fill(CpuPlan::default());
+        }
         if !self.apply_controls(p, apply)? {
             return Ok(());
         }
@@ -370,6 +380,11 @@ impl Daemon {
                 self.plans[i] = CpuPlan::default();
                 self.cpu[i] = Report::default();
             }
+        }
+        let mask=self.e.refused_axes();
+        if (mask!=0 || self.refusal.is_some()) && self.refusal!=Some((key,mask)) {
+            lifecycle::write_atomic(&p.runtime,"cpu.yield",format!("{key}:{mask}\n").as_bytes())?;
+            self.refusal=(mask!=0).then_some((key,mask));
         }
         // The final readback, not this proposal, decides event sensitivity.
         self.events.armed=goals;
@@ -553,7 +568,7 @@ impl Daemon {
                             && (0..=220).contains(&crate::mono_ms().saturating_sub(now))));
                     submit(&mut self.e, &mut self.events.stats, &mut self.submitted, Axis::Cpu(i),
                         |e| e.try_owned_step(policy.id,baseline,target,&permit).map(Some))?
-                } else {match denied {Some(r)=>Some(r), None=>self.patrol(p, policy.id, target, park, half_step, extra)?}};
+                } else {match denied {Some(r)=>Some(r), None=>self.patrol(p, policy, target, park, half_step, extra)?}};
                 let Some(r) = result else {
                     return Ok(false);
                 };

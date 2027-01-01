@@ -141,6 +141,7 @@ fn classify(
     if !active {
         return Class::Yield;
     }
+    if gate=="cpu_external" {return Class::Yield;}
     if goal <= 0 || effective <= 0 {
         return Class::Unknown;
     }
@@ -198,7 +199,7 @@ impl Efficiency {
         for (i, (calls, failed, ms)) in self.queries.iter().enumerate() {
             let _ = writeln!(extra, "eff_query_{i}={calls},{failed},{ms}");
         }
-        for (i, x) in self.axes.iter().enumerate().filter(|(_, x)| x.at > 0) {
+        for (i, x) in self.axes.iter().enumerate().filter(|(_, x)| x.at > 0 && (x.class!=Class::Yield || x.goal>0)) {
             let _ = writeln!(
                 extra,
                 "eff_axis_{i}={},{},{},{},{},{},{}",
@@ -253,7 +254,10 @@ impl Efficiency {
         }
     }
     pub(super) fn missing(&mut self, id: usize) {
-        self.axes[id] = Axis::default();
+        // Do not carry a live vote, meter interval or a goal through hotplug.
+        // Keep already-accounted time only until the member mask changes.
+        let a=&mut self.axes[id];
+        *a=Axis{members:a.members,total:a.total,owned:a.owned,met:a.met,constrained:a.constrained,..Axis::default()};
     }
     fn veto_domain(&self, mask: u32, now: i64) -> Option<(u32, Axis)> {
         if !self.eligible || mask == 0 {
@@ -459,6 +463,16 @@ impl Daemon {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hotplug_preserves_totals_not_lease_or_elapsed_gap(){
+        let mut e=Efficiency::default();
+        for t in [10,110] {e.axes[6].push(t,192,1800,1800,Class::Own);}
+        e.missing(6);assert_eq!(e.axes[6].at,0);
+        e.axes[6].push(220,192,1800,1800,Class::Own);
+        assert_eq!(e.axes[6].owned,100);
+        e.axes[6].push(300,64,1800,1800,Class::Own);
+        assert_eq!(e.axes[6].owned,0);
+    }
     use super::*;
     #[test]
     fn percentile_is_bounded_and_does_not_claim_exact_durations() {

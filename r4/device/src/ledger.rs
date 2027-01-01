@@ -331,7 +331,7 @@ impl Journal {
         let row = Row {
             path: path.to_owned(), id: current.id, cpu: cpu::id(path).is_some(),
             before: old.as_ref().map_or(current.raw, |r| r.before),
-            previous: current.raw, wanted, until: now_ms().saturating_add(WINDOW), preparing: false,
+            previous: current.raw, wanted, until: now_ms().saturating_add(if cpu::id(path).is_some(){500}else{WINDOW}), preparing: false,
             boot: old.as_ref().and_then(|r| r.boot).or(self.boot),
         };
         let lower = if row.cpu { wanted < current.raw } else { gpu::down(path, current.raw, wanted) };

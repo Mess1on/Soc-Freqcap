@@ -116,6 +116,7 @@ impl Daemon {
                 self.eff.missing(id);
             }
         }
+        let refused=self.e.refused_axes();
         for (p, state) in policies.iter().zip(states) {
             let id = p.id as usize;
             let active = active && self.controls.offline() & p.members == 0;
@@ -127,7 +128,8 @@ impl Daemon {
                 (true, "lower") if max <= 0 || max >= goal => "unconfirmed",
                 (_, result) => result,
             };
-            let gate = self.e.cpu_gate(id as u32);
+            let gate = if active && refused & (1<<id)!=0 {"cpu_external"}
+                else {self.e.cpu_gate(id as u32)};
             // Always export a diagnostic reason. A missing gate means this policy
             // was not reached by the device write path in this frame, not success.
             let gate = if gate == "-" {
