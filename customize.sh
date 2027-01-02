@@ -10,7 +10,6 @@ conflict_found() {
   local name="$1"
   if [ -d "/data/adb/modules/$name" ] || [ -d "/data/adb/modules_update/$name" ]; then
     # 输出不带前缀标记，标记由管理器统一添加。
-    ui_print "  检测到 $name"
     return 0
   fi
   return 1
@@ -25,6 +24,7 @@ for M in Scene_Config_replace Scene5 modules_thermal scene; do
   conflict_found "$M" && {
     ui_print "  请核对其他调度模块是否也在控制 GPU 上限，避免冲突"
     CONFLICT=1
+    break
   }
 done
 
@@ -59,14 +59,14 @@ case "$(getprop ro.build.version.sdk 2>/dev/null)" in
   *) [ "$(getprop ro.build.version.sdk)" -ge 29 ] || abort '需要 Android 10 或更新系统' ;;
 esac
 set_perm "$MODPATH/socfreqd" 0 0 0755
-[ "$("$MODPATH/socfreqd" version 2>/dev/null)" = 'socfreqd R1.0.1 Next' ] || abort 'ARM64 守护无法启动；原有配置未变更'
+[ "$("$MODPATH/socfreqd" version 2>/dev/null)" = 'socfreqd R1.0.2 Next' ] || abort 'ARM64 守护无法启动；原有配置未变更'
 for _root in /data/adb/modules /data/adb/ap/modules /data/adb/ksu/modules /data/adb/modules_update /data/adb/ap/modules_update; do
   _ktu=$_root/powerd_freqcap
   if [ -d "$_ktu" ] && [ ! -f "$_ktu/disable" ] && [ ! -f "$_ktu/remove" ]; then
     abort '请先在管理器停用 KTU 动态智能限频，再安装本模块，避免两套守护同时写频率'
   fi
 done
-ui_print '  配套 App R1.0.1 Next · CPU/GPU 超限下压 · 受控热更新可用，管理器刷入按提示重启'
+ui_print '  配套 App R1.0.2 Next · CPU/GPU 超限下压 · 受控热更新可用，管理器刷入按提示重启'
 # 提示
 MODEL="$(getprop ro.product.model 2>/dev/null)"
 . "$MODPATH/scripts/soc_preset.sh"

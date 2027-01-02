@@ -15,7 +15,7 @@ import time
 
 import compact
 
-R1 = 'R1.0.1 Next'
+R1 = 'R1.0.2 Next'
 OLD_NEXT = 'R1 Next'
 PREV = 'R1 Next Preview1'
 R3 = '2.6 R4 Preview 3'
@@ -107,9 +107,9 @@ def scenario(root, api, svc, case, shell):
     lock = data / 'socfreqd.lock'
     status = root / FRAME
     current = case.startswith('stalled') or case in ('same', 'same_wrong_ver', 'svc_current')
-    version = {'prev_next': OLD_NEXT, 'old_next_down': OLD_NEXT, 'preview_upgrade': PREV, 'preview_same': PREV, 'preview_downgrade': PREV, 'p3': R3, 'p4': R4, 'p3_to_p4': R3, 'p4_to_p3': R4, 'unknown_old': '2.6 R4 Preview 400',
+    version = {'from101':'R1.0.1 Next','prev_next': OLD_NEXT, 'old_next_down': OLD_NEXT, 'preview_upgrade': PREV, 'preview_same': PREV, 'preview_downgrade': PREV, 'p3': R3, 'p4': R4, 'p3_to_p4': R3, 'p4_to_p3': R4, 'unknown_old': '2.6 R4 Preview 400',
                'unknown_r1': R1+'0', 'same_wrong_ver': R4, 'legacy_pair': R4}.get(case, R1)
-    target = {'to_old_next': OLD_NEXT, 'old_next_down': PREV, 'preview_same': PREV, 'preview_downgrade': R4, 'next_downgrade': PREV, 'legacy_pair': R4, 'p3_to_p4': R4, 'p4_to_p3': R3, 'downgrade': R4, 'unknown_disk': R1+'0', 'probe_p4': R4,
+    target = {'to101':'R1.0.1 Next','to_old_next': OLD_NEXT, 'old_next_down': PREV, 'preview_same': PREV, 'preview_downgrade': R4, 'next_downgrade': PREV, 'legacy_pair': R4, 'p3_to_p4': R4, 'p4_to_p3': R3, 'downgrade': R4, 'unknown_disk': R1+'0', 'probe_p4': R4,
               'probe_legacy': '2.6 R3 Down Only'}.get(case, R1)
     put(root/'version', 'socfreqd '+target+'\n')
     put(root/'live', '1\n' if current or case.startswith('probe') or case == 'wrong_alive' else '0\n')
@@ -177,7 +177,7 @@ def scenario(root, api, svc, case, shell):
     return dict(rc=run.returncode,stdout=run.stdout,stderr=run.stderr,calls=calls,paused=(data/'pause').exists(),elapsed_ns=elapsed)
 
 
-CASES = '''same same_wrong_ver p3 p4 r1 prev_next to_old_next old_next_down preview_upgrade preview_same preview_downgrade next_downgrade legacy_pair p3_to_p4 p4_to_p3 downgrade unknown_old unknown_r1 unknown_disk
+CASES = '''same same_wrong_ver from101 to101 p3 p4 r1 prev_next to_old_next old_next_down preview_upgrade preview_same preview_downgrade next_downgrade legacy_pair p3_to_p4 p4_to_p3 downgrade unknown_old unknown_r1 unknown_disk
 stale future duplicate_pid duplicate_ver duplicate_seq malformed truncated oversize
 no_flock wrong_flock_inode wrong_flock_pid wrong_lock lock_link status_link wrong_path wrong_root comm second power pause pause_link
 disable remove safe bad_pid extra_arg version_fail owner_fail contradictory wrong_alive
@@ -189,7 +189,7 @@ probe_r1 probe_p4 probe_legacy probe_conflict svc_current svc_deleted'''.split()
 
 def verify(case, result):
     calls=result['calls']; count=calls.count('restart');rc=result['rc']
-    if case in ('prev_next','r1','p3','p4','legacy_pair','p3_to_p4','preview_upgrade','preview_same'):
+    if case in ('from101','prev_next','r1','p3','p4','legacy_pair','p3_to_p4','preview_upgrade','preview_same'):
         assert (count,rc,result['stdout'])==(1,0,'OK owner 42 -> 84\n') and 'export' not in calls
     elif case=='same': assert (count,rc,result['stdout'])==(0,0,'OK current\n')
     elif case in ('stalled_fresh','stalled_old','stalled_resumed'):assert (count,rc)==(int(case=='stalled_old'),0)

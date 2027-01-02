@@ -87,6 +87,9 @@ fn cpu_rows(out:&mut String,p:&Paths,c:&Config,eng:&Engine,pols:&[Policy],probe:
         let max=sample.max_khz.unwrap_or(0);
         if !probe {let _=writeln!(out,"cpu_{i}={}\ncpucur_{i}={max}",policy.hw_max);}
         let _=writeln!(out,"cpu_min_khz_{i}={}\ncpu_max_khz_{i}={max}\ncpu_cur_khz_{i}={}",sample.min_khz.unwrap_or(0),sample.cur_khz.unwrap_or(0));
+        if (1..=policy.hw_max).contains(&policy.hw_min) {
+            let _=writeln!(out,"cpu_hw_min_khz_{i}={}",policy.hw_min);
+        }
         if probe {continue;}
         let tier=topo.iter().find(|t|t.policy==i as i32).map_or(policy.tier,|t|t.tier);
         let _=writeln!(out,"cpucap_{i}=0\ncpupct_{i}=0\ncpucfg_{i}={}\ncpukey_{i}={}",c.cpu[policy.tier],KEYS[tier]);
@@ -156,23 +159,25 @@ pub(crate) fn render(p:&Paths,cfg:&Config,e:&Engine,topo:&[Policy],status:&[u8],
     if probe {b.push_str("=== cap backend ===\n");backend(&mut b);b.push_str("=== GPU ===\n");}
     // GPU 探测失败不应吞掉 CPU/进程状态；以不可用行降级，写入端仍会拒绝。
     let gpu=if let Some(hint)=gpu_hint {
-        let sample=e.gpu_display().ok().flatten().filter(|(gpu,_)|gpu.hw_max>=10_000_000);
-        let live=sample.as_ref().and_then(|(_,limit)|*limit);
-        if let Some((gpu,_))=&sample {
-            let current=if matches!(gpu.axis,GpuAxis::MtkV2|GpuAxis::Ged) {
-                let peer=e.gpu_peer(hint,&gpu.frequencies);
-                let _=writeln!(b,"gpu_hint={}",peer.as_ref().map_or("none",|v|v.hint.as_str()));
-                peer.and_then(|v|v.current_hz)
-            } else {e.gpu_cur_hz(gpu)};
-            if let Some(cur)=current{let _=writeln!(b,"gpu_cur_hz={cur}");}
+        let sample=e.gpu_ui(hint).ok().flatten().filter(|v|v.gpu.hw_max>=10_000_000);
+        let live=sample.as_ref().and_then(|v|v.limit_hz);
+        if let Some(ui)=&sample {
+            if matches!(ui.gpu.axis,GpuAxis::MtkV2|GpuAxis::Ged) {
+                let _=writeln!(b,"gpu_hint={}",ui.hint.as_deref().unwrap_or("none"));
+            }
+            if ui.asleep {b.push_str("gpu_power_state=sample_idle\n");}
+            else if ui.inactive {b.push_str("gpu_power_state=sample_inactive\n");}
+            if let Some(cur)=ui.current_hz{let _=writeln!(b,"gpu_cur_hz={cur}");}
         } else if let Some(read)=e.gpu_observe(hint) {
+            if read.asleep {b.push_str("gpu_power_state=sample_idle\n");}
+            else if read.inactive {b.push_str("gpu_power_state=sample_inactive\n");}
             // Dedicated keys: a diagnostic table never authorizes config or AI writes.
             let _=writeln!(b,"gpu_observed_hz={}\ngpu_observed_limit_hz={}\ngpu_cur_hz={}\ngpu_observed_steps={}\ngpu_hint={}",
                 read.steps[0],read.limit_hz.unwrap_or(0),read.current_hz.unwrap_or(0),
                 read.steps.iter().map(i64::to_string).collect::<Vec<_>>().join(" "),read.hint);
         } else { b.push_str("gpu_hint=none\n"); }
         let _=writeln!(b,"gpu_limit_hz={}",live.unwrap_or(0));
-        sample.map(|(gpu,_)|gpu)
+        sample.map(|ui|ui.gpu)
     } else {e.gpu().ok().flatten()};
     gpu_rows(&mut b,status,cfg,gpu,probe);
     b

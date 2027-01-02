@@ -69,6 +69,9 @@ impl Daemon {
         Ok(())
     }
     pub(super) fn release(&mut self) -> io::Result<Pending> {
+        self.release_with(false)
+    }
+    fn release_with(&mut self,quiet:bool) -> io::Result<Pending> {
         self.action = ControlAction::Handoff;
         if !self.owner.alive() {
             return Err(io::ErrorKind::AlreadyExists.into());
@@ -83,7 +86,7 @@ impl Daemon {
         self.temporary = [None; 16];
         self.contact.reset();
         self.game_pending |= self.game_cap.take().is_some();
-        let left = self.e.handoff()?;
+        let left = if quiet {self.e.dark_handoff()?} else {self.e.handoff()?};
         self.game_pending &= !left.is_empty();
         self.retry_handoff = !left.is_empty() && !left.only_masked();
         Ok(left)
@@ -129,25 +132,33 @@ impl Daemon {
         half_step: bool,
         extra: Option<i64>,
     ) -> io::Result<Option<Outcome>> {
-        if !self.before_submit(p)? {
-            return Ok(None);
-        }
-        let id=policy.id;
+        if park && !self.before_submit(p)? { return Ok(None); }
         let (owner,cfg,stamp)=(&self.owner,&self.cfg,self.stamp);
-        submit(
+        let revoked=std::cell::Cell::new(false);
+        let entered=std::cell::Cell::new(false);
+        let permit=|| {
+            let valid=Self::authorized(owner,cfg,stamp,p);
+            if !valid {revoked.set(true);} else {entered.set(true);}
+            valid
+        };
+        let result=submit(
             &mut self.e,
             &mut self.events.stats,
             &mut self.submitted,
-            Axis::Cpu(id as usize),
+            Axis::Cpu(policy.id as usize),
             |e| {
-                if park {
-                    e.park_peak(id)
-                } else {
-                    e.foreground_patrol(policy,target,half_step,extra,&||Self::authorized(owner,cfg,stamp,p))
-                }
-                .map(Some)
+                if park {e.park_peak(policy.id)}
+                else {e.foreground_patrol(policy,target,half_step,extra,&permit)}.map(Some)
             },
-        )
+        );
+        if revoked.get() {
+            self.revoke(p)?;
+            // Never swallow a durable journal failure. A refusal before the
+            // first observation has no side effect and returns InvalidData.
+            if let Err(err)=result { if entered.get() || err.kind()!=io::ErrorKind::InvalidData {return Err(err);} }
+            return Ok(None);
+        }
+        result
     }
 
     /// Consume exactly one decision. No queue, cloned command or retry of a
@@ -245,7 +256,10 @@ impl Daemon {
             ControlAction::Hold => self.events.suspend(),
             ControlAction::Standby => self.tighten_sleep(p)?,
             ControlAction::Handoff => {
-                self.release()?;
+                let quiet=self.dark_retry_scope(p) && input.screen==Some(false) && !input.boot
+                    && !input.sample.charging && input.sample.stat_power=="off"
+                    && !input.camera && !input.frame.camera && input.package.is_none();
+                self.release_with(quiet)?;
                 if self.retry_handoff && self.scene.applies() {
                     self.scene = Scene::Recovery;
                 }
@@ -285,8 +299,9 @@ impl Daemon {
         Ok(())
     }
 
-    fn apply_controls(&mut self, p: &Paths, apply: &Apply) -> io::Result<bool> {
+    fn apply_controls(&mut self, p: &Paths, apply: &Apply, now:i64) -> io::Result<bool> {
         let scene_core = apply.scene_core;
+        self.controls.skip_boost(!apply.boost,now);
         self.controls
             .set_scene_core(scene_core, apply.smart_override);
         if apply.controls_run {
@@ -324,11 +339,11 @@ impl Daemon {
         let mut h=DefaultHasher::new();
         (input.package.as_deref(),apply.scene_id(),input.frame.camera,self.stamp).hash(&mut h);
         let key=h.finish();
-        let old=self.refusal.filter(|r|r.0==key).map_or(0,|r|r.1);
-        if self.e.foreground_context(key,old){
+        if self.e.foreground_context(key){
             self.plans.fill(CpuPlan::default());
+            self.controls.boost_boundary();
         }
-        if !self.apply_controls(p, apply)? {
+        if !self.apply_controls(p, apply,input.now)? {
             return Ok(());
         }
         let mut policies = self.e.topology()?;
@@ -345,7 +360,18 @@ impl Daemon {
                 }
             }
         }
-        let limiter_enabled = apply.limiter;
+        // Negative preflight only. No estimate here can start or extend a trial.
+        // Never suppress cleanup and do not let the random path inherit a grant.
+        let dormant=apply.limiter && !self.retry_handoff && self.game_cap.is_none()
+            && self.temporary.iter().all(Option::is_none) && self.random.iter().all(Option::is_none)
+            && (self.cfg.cpumax_random_drop_pct>0 || self.cfg.cpumax_half_step
+                || self.no_neighbour(input,apply,&policies));
+        let limiter_enabled = apply.limiter && !dormant;
+        if dormant {
+            if let Some(a)=self.eff.audit.as_mut(){a.skipped();}
+            self.limiter.interrupt(input.now);
+            self.contact.reset();
+        }
         if limiter_enabled {
             let busy = !self.check_interaction(p,input);
             if !busy && p.root==std::path::Path::new("/") {
@@ -354,7 +380,7 @@ impl Daemon {
             if busy {self.limiter.interrupt(input.now);} else {
                 self.limiter.sample(p, &self.cfg, input, &policies);
             }
-        } else {
+        } else if !dormant {
             self.limiter = Default::default();
             self.contact.reset();
         }
@@ -370,7 +396,7 @@ impl Daemon {
                 continue;
             }
             seen |= 1 << i;
-            if !self.apply_cpu(p, input, apply, &policy, evidence_ok, &mut goals)? {
+            if !self.apply_cpu(p, input, apply, &policy, (evidence_ok,dormant), &mut goals)? {
                 return Ok(());
             }
         }
@@ -381,16 +407,20 @@ impl Daemon {
                 self.cpu[i] = Report::default();
             }
         }
-        let mask=self.e.refused_axes();
-        if (mask!=0 || self.refusal.is_some()) && self.refusal!=Some((key,mask)) {
-            lifecycle::write_atomic(&p.runtime,"cpu.yield",format!("{key}:{mask}\n").as_bytes())?;
-            self.refusal=(mask!=0).then_some((key,mask));
-        }
         // The final readback, not this proposal, decides event sensitivity.
         self.events.armed=goals;
         self.apply_gpu(p, input, apply.gpu_pct)
     }
 
+    fn no_neighbour(&self,input:&Input,apply:&Apply,policies:&[Policy])->bool {
+        if input.frame.ai!=[0;3] || apply.min_requested || policies.is_empty() || self.controls.offline()!=0 {return false;}
+        policies.iter().all(|p|{
+            let base=input.frame.cpu(&self.cfg,p,0);
+            let ceiling=apply.ceiling(p,base);
+            let goal=if ceiling==base {base} else {p.snap(ceiling).unwrap_or(0)};
+            super::pace::wide_only(p,goal)
+        })
+    }
     /// A blocked axis does not block its siblings. A revoked permit aborts
     /// the frame, including observer targets and GPU, without replaying it.
     fn apply_cpu(
@@ -399,7 +429,7 @@ impl Daemon {
         input: &Input,
         apply: &Apply,
         policy: &Policy,
-        evidence_ok: bool,
+        (evidence_ok,dormant): (bool,bool),
         goals: &mut [u32; 16],
     ) -> io::Result<bool> {
         let (now, eligible, limiter_enabled) = (input.now, apply.eligible, apply.limiter);
@@ -410,7 +440,7 @@ impl Daemon {
             && policy.tier == 0;
         // The limiter needs Min, Cur and Max from the same policy snapshot.
         // AI and BIG_MIN alone only need Min. The writer rechecks the floor.
-        let live = if limiter_enabled && !requested {
+        let live = if limiter_enabled && !requested && !dormant {
             Some(self.e.cpu(policy.id)?)
         } else {
             None
@@ -452,8 +482,8 @@ impl Daemon {
                 || (p.root==std::path::Path::new("/") && (self.eff.eco.map.assess(policy.id,baseline,next)!=Some(true)
                     || !self.contact.check(p,crate::mono_ms()) || self.random.iter().any(Option::is_some)
                     || self.threads.has_pending() || self.submitted.iter().any(|s|*s) || self.retry_handoff
-                    || self.e.pending().settling!=0 || self.e.pending().fault || self.e.pending().masked!=0
-                    || self.e.pending().walt || self.e.pending().msm || self.e.pending().mtk))
+                    || {let pending=self.e.pending();pending.settling!=0 || pending.fault || pending.masked!=0
+                        || pending.walt || pending.msm || pending.mtk}))
                 || !self.eff.eco.can_try(policy.id,now)
         }) {
             self.limiter.reject(i,now);trial=None;
@@ -497,7 +527,14 @@ impl Daemon {
         // tighter new goal), never above it and never to hardware peak.
         if let Some(old) = self.random[i] {
             match old.retract(strict_now && policy_ok, policy.members, target) {
-                Retraction::Keep => {}
+                Retraction::Keep => {
+                    // A vendor change ends the extra drop immediately. Do not
+                    // inherit that lease if Max later happens to equal it again.
+                    if !self.e.holding_cpu(policy.id,old.trial) {
+                        self.random[i]=None;
+                        self.plans[i]=CpuPlan::default();
+                    }
+                }
                 Retraction::Forget => {
                     self.random[i] = None;
                     self.plans[i].clear_dwell();
@@ -509,9 +546,13 @@ impl Daemon {
                     if withdrawn {
                         self.random[i] = None;
                         self.plans[i] = CpuPlan::default();
-                        self.cpu[i] =
-                            Report::idle(target, if goal == target { "matched" } else { "lower" });
-                        return Ok(true);
+                        // withdraw_cpu also succeeds when an external owner
+                        // replaced the trial. Compare the live ceiling again
+                        // rather than publishing a fictional successful return.
+                        if self.e.holding_cpu(policy.id,goal) {
+                            self.cpu[i]=Report::idle(target,if goal==target {"matched"} else {"lower"});
+                            return Ok(true);
+                        }
                     } else {
                         self.cpu[i] = Report::idle(old.trial, "pending");
                         self.plans[i].clear_dwell();

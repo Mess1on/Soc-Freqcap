@@ -31,9 +31,10 @@ mod cpu;
 mod fs;
 mod gpu;
 mod ledger;
+mod settle;
 
 pub use cpu::{CpuSnapshot, Policy};
-pub use gpu::{GpuAxis, GpuSnapshot, ObservedGpu};
+pub use gpu::{GpuAxis, GpuSnapshot, GpuUi, ObservedGpu};
 use fs::{now_ms, Root};
 use ledger::{Journal, Row};
 use std::io;
@@ -153,6 +154,7 @@ pub struct Engine {
     gpu_retry: i64,
     gpu_errors: u8,
     handoff: HandoffReport,
+    cooling:settle::Cooling,
 }
 
 impl Engine {
@@ -163,7 +165,7 @@ impl Engine {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "boot_id unavailable"));
         }
         Ok(Self {
-            context:None, tracks:Default::default(), startup: !journal.rows.is_empty(), root, journal,
+            cooling:Default::default(), context:None, tracks:Default::default(), startup: !journal.rows.is_empty(), root, journal,
             screen_off: false, resume_at: 0, samples: [None; 16], confirming:Default::default(),
             cpu_gate: ["-";16],observed_max: [None;16], vote_nodes:Default::default(), expired:Default::default(),denied_siblings:Default::default(),fqm_deferred:0, gpu_retry: 0, gpu_errors: 0, handoff: HandoffReport::default(),
         })
@@ -204,11 +206,12 @@ impl Engine {
         self.vote_nodes.fill(None);
     }
     pub fn forget_cpu_observation(&mut self,id:usize) {
-        if id<16 { self.samples[id]=None; self.confirming[id]=None; self.vote_nodes[id]=None; self.expired[id]=None; }
+        if id<16 { self.tracks[id].interrupt(); self.samples[id]=None; self.confirming[id]=None; self.vote_nodes[id]=None; self.expired[id]=None; }
     }
     pub fn fqm_deferred(&self)->u64{self.fqm_deferred}
     pub fn set_screen_off(&mut self, off: bool) {
         if self.screen_off != off {
+            self.cooling.clear();
             self.clear_expired();
             self.samples.fill(None); self.confirming.fill(None);
         }
@@ -236,21 +239,37 @@ impl Engine {
     }
 
     pub fn handoff(&mut self) -> io::Result<Pending> {
+        self.cooling.clear();
+        self.drain(false)
+    }
+    /// Only for a verified passive screen-off release. Never for shutdown,
+    /// recovery, reconfiguration, games, charge changes or a standby lease.
+    pub fn dark_handoff(&mut self)->io::Result<Pending>{
+        if !self.screen_off || self.startup {return self.handoff();}
+        self.drain(true)
+    }
+    fn drain(&mut self,quiet:bool)->io::Result<Pending>{
         self.clear_expired();
         self.samples.fill(None); self.confirming.fill(None);
         self.gpu_retry = 0;
         self.gpu_errors = 0;
         self.journal.lock(&self.root)?;
         let rows = self.journal.rows.clone();
+        let quiet=quiet && rows.len()==1 && rows[0].cpu;
+        if !quiet {self.cooling.clear();}
         if !rows.is_empty() {
             let mut report = HandoffReport::default();
             for row in rows {
-                match self.restore(&row, true)? {
+                match self.restore_impl(&row,true,quiet)? {
                     Release::Retired(receipt) => {
+                        self.cooling.clear();
                         self.journal.set(&self.root, &row.path, None)?;
                         report.add(receipt);
                     }
-                    Release::Pending { submitted } => report.pending(submitted),
+                    Release::Pending { submitted } => {
+                        if !submitted { self.cooling.clear(); }
+                        report.pending(submitted);
+                    },
                 }
             }
             self.handoff = report;
@@ -272,6 +291,7 @@ enum Ownership {
 
 impl Engine {
     fn can_apply(&mut self) -> io::Result<bool> {
+        self.cooling.clear();
         self.journal.lock(&self.root)?;
         Ok(!self.startup && !self.journal.blocked(&self.root))
     }
@@ -284,9 +304,8 @@ impl Engine {
             Observation::Wait => {
                 // A lower external clamp is not our request. Retire only a valid
                 // same-node CPU row, never an unresolved old readback.
-                if let Some(i)=cpu::id(path).filter(|_|self.context.is_some() && row.valid()
-                    && row.id==n.id && row.masked(n.raw) && !row.awaiting_readback(n)) {
-                    self.tracks[i as usize].yielded=true;
+                if cpu::id(path).is_some() && self.context.is_some() && row.valid()
+                    && row.id==n.id && row.masked(n.raw) && !row.awaiting_readback(n) {
                     self.journal.set(&self.root,path,None)?;
                     return Ok(Ownership::New);
                 }
@@ -294,9 +313,6 @@ impl Engine {
             },
             Observation::Lost => {
                 let replaced = row.id != n.id;
-                if let Some(i)=cpu::id(path).filter(|_|self.context.is_some()) {
-                    self.tracks[i as usize].yielded=true;
-                }
                 self.journal.set(&self.root, path, None)?;
                 // A replacement node requires a new observation on the next patrol.
                 Ok(if replaced { Ownership::Pending } else { Ownership::New })
@@ -357,6 +373,10 @@ impl Engine {
     /// Drain mode classifies external overwrites and boot generations for the
     /// handoff receipt; withdrawal mode keeps the old conservative behavior.
     fn restore(&mut self, original: &Row, draining: bool) -> io::Result<Release> {
+        self.cooling.clear();
+        self.restore_impl(original,draining,false)
+    }
+    fn restore_impl(&mut self, original:&Row, draining:bool, quiet:bool)->io::Result<Release>{
         if original.obsolete() {
             return Ok(Release::Retired(Receipt::Released));
         }
@@ -388,6 +408,10 @@ impl Engine {
             // A replaced node no longer carries our value or identity.
             return Ok(Release::Retired(Receipt::Released));
         }
+        // A delayed exact baseline readback is a match, not another store.
+        if quiet && node.raw==row.before && self.cooling.previous_send(&row,node) {
+            return Ok(Release::Retired(Receipt::Matched));
+        }
         match row.observe(node) {
             Observation::Wait if draining => {
                 if row.awaiting_readback(node) {
@@ -407,6 +431,9 @@ impl Engine {
             Observation::Lost => return Ok(Release::Retired(Receipt::Released)),
             Observation::Owned => {}
         }
+        if quiet && self.cooling.armed() && self.skip_repeat(&row,node,settle::now_ms()) {
+            return Ok(Release::Pending{submitted:true});
+        }
         // Only the last confirmed request on the original node authorizes a
         // release. No policy percentage, hardware peak or cached owner does.
         let result = self.root.submit(&row.path, node, row.before, || {
@@ -420,13 +447,18 @@ impl Engine {
         if result.is_err() {
             return Ok(Release::Pending { submitted: false });
         }
+        if draining && row.cpu {self.cooling.writes=self.cooling.writes.saturating_add(1);}
         let Some(got) = self.readback(&row.path, node, row.cpu) else {
+            self.cooling.clear();
             return Ok(Release::Pending { submitted: draining });
         };
         if draining {
             return Ok(if got.raw == row.before {
                 Release::Retired(Receipt::Matched)
             } else if got.raw == row.wanted {
+                if quiet && got==node && self.journal.checked(&self.root).is_ok() {
+                    self.remember_repeat(&row,node,settle::now_ms());
+                } else { self.cooling.clear(); }
                 // The complete write returned but the old requested value is
                 // still visible: keep it as a submitted, unresolved row.
                 Release::Pending { submitted: true }

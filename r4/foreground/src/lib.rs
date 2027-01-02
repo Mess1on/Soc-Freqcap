@@ -79,6 +79,13 @@ impl Observer {
             && s.hint.as_ref().is_none_or(|h|h.verified && h.package==app))
             && self.screen.stable_lit() && !self.changed(root)
     }
+    /// A failed probe, game, launcher, competing main process, overlay,
+    /// PID substitution or ambiguous identity restores the normal deadline.
+    /// Never returns a package and never authorizes an action.
+    pub fn checkpoint_lit(&self,root:&Path,app:&str,now:i64,protected:impl Fn(&str)->bool)->bool {
+        self.screen.pace_lit(now) && self.previous.as_ref().is_some_and(|s|
+            s.hint.is_none() && s.top.checkpoint(app,&protected)) && !self.changed(root)
+    }
     /// The clean group must refer to the *same* package as the last decision.
     pub fn stable_package(&self, root:&Path, app:&str)->bool {
         self.previous.as_ref().and_then(|s|s.top.clean())==Some(app) && self.stable_lit(root)

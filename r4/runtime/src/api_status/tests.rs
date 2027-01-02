@@ -222,7 +222,7 @@ fn exact_wire_limits_and_no_cli_path_escape() {
 #[test]
 fn efficiency_rows_are_bounded_and_never_create_an_owner() {
     let rows="eff_watch=1,12\neff_daily=20000,15000,30000,8000,10000,1000,0,0,0,3\neff_energy=on,15000,30000,0,0,0\neff_events=3,4\neff_routes=1,2,3,4,5,3,2\neff_shadow=protected,0,0,0,0,0,0\neff_observer=4,2,1,1,30,12,6,2,3\neff_query_0=11,2,100\neff_axis_6=equal,3993600,3993600,10000,0,10000,0\neff_axis_16=yield,0,0,0,0,0,0\n";
-    let frame=format!("pid=42\n{rows}eff_query_4=bad\neff_axis_17=bad\neff_axis_06=bad\neff_fake=bad\n");
+    let frame=format!("pid=42\n{rows}eff_query_4=bad\neff_axis_17=bad\neff_axis_06=bad\neff_fake=bad\naudit_current=bad\naudit_reason=bad\npace_ready=bad\n");
     let ok=reply(HW,&frame,100000);
     assert!(ok.contains(rows) && !ok.contains("bad"),"{ok}");
     assert!(!reply(&HW.replace("alive=1","alive=0"),&frame,100000).contains("eff_"));

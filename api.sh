@@ -1307,7 +1307,7 @@ cmd_pkg() {
     pkg_sec '最近 40 行日志'
     st_log 40
 
-    pkg_sec '这份包缺什么（自动结论，作者先看这段）'
+    pkg_sec '适配检查摘要'
     _np=$(ls -1d /sys/devices/system/cpu/cpufreq/policy* 2>/dev/null | wc -l)
     printf '  policy 目录数 = %s\n' "$_np"
     [ "$_np" = 0 ] && echo '  → CPU 探测只能靠逐核目录或人工给路径（#ovr cpu-dir）'
@@ -1603,7 +1603,7 @@ require_startable() {
 # Exact CLI identities, not module.prop strings or a version prefix.
 owner_version() {
   case "$1" in
-    '2.6 R4 Preview 3'|'2.6 R4 Preview 4'|'R1 Next Preview1'|'R1 Next'|'R1.0.1 Next') return 0 ;;
+    '2.6 R4 Preview 3'|'2.6 R4 Preview 4'|'R1 Next Preview1'|'R1 Next'|'R1.0.1 Next'|'R1.0.2 Next') return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -1786,6 +1786,7 @@ cmd_reconcile_owner() {
   fi
   # Preserve verified R4 upgrades, but never infer downgrade consent from a PID.
   case "$version:$stamp" in
+    'R1.0.2 Next:socfreqd R1.0.1 Next'|'R1.0.2 Next:socfreqd R1 Next'|'R1.0.2 Next:socfreqd R1 Next Preview1'|'R1.0.2 Next:socfreqd 2.6 R4 '*|\
     'R1.0.1 Next:socfreqd R1 Next'|'R1.0.1 Next:socfreqd R1 Next Preview1'|'R1.0.1 Next:socfreqd 2.6 R4 '*|\
     'R1 Next:socfreqd R1 Next Preview1'|'R1 Next:socfreqd 2.6 R4 '*|\
     'R1 Next Preview1:socfreqd 2.6 R4 '*|'2.6 R4 Preview 4:socfreqd 2.6 R4 Preview 3') die OWNER_CHANGED 8 ;;

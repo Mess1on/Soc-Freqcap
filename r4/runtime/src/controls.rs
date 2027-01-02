@@ -13,11 +13,20 @@ use std::{
 };
 
 mod guard;
+mod boost;
 const FILE: &str = "controls.saved";
-const BOOST: [&str; 3] = [
+const BOOST: [&str; 11] = [
     "sys/class/kgsl/kgsl-3d0/dcvs_boost",
     "sys/module/ged/parameters/boost_gpu_enable",
     "sys/module/ged/parameters/enable_gpu_boost",
+    "sys/class/kgsl/kgsl-3d0/min_pwrlevel",
+    "sys/class/kgsl/kgsl-3d0/default_pwrlevel",
+    "sys/class/kgsl/kgsl-3d0/min_clock_mhz",
+    "sys/class/kgsl/kgsl-3d0/devfreq/min_freq",
+    "sys/module/ged/parameters/gpu_bottom_freq",
+    "sys/kernel/ged/hal/custom_boost_gpu_freq",
+    "sys/class/devfreq/gpufreq_core/min_freq",
+    "sys/class/devfreq/gpufreq/min_freq",
 ];
 const GOV: [&str; 3] = ["walt", "sugov_ext", "schedutil"];
 const PARAM: [&str; 3] = ["up_rate_limit_us", "down_rate_limit_us", "hispeed_load"];
@@ -67,7 +76,7 @@ impl Key {
     }
     fn decode(n: usize) -> Option<Self> {
         match n {
-            0..=2 => Some(Self::Boost(n)),
+            0..=10 => Some(Self::Boost(n)),
             // CPU0 永不作为可离线目标；保留专用安全哨兵。
             17..=31 => Some(Self::Online((n - 16) as u32)),
             32..=175 => Some(Self::Kernel(
@@ -81,6 +90,10 @@ impl Key {
     }
     fn limit(self) -> u32 {
         match self {
+            Self::Boost(3|4|8)=>255,
+            Self::Boost(5)=>4000,
+            Self::Boost(6|9|10)=>4_000_000_000,
+            Self::Boost(7)=>4_000_000,
             Self::Kernel(_, _, 2) => 100,
             Self::Kernel(..) => 20000,
             Self::Cpuset(..) => CPUSET_MASK_MAX,
@@ -94,10 +107,7 @@ impl Key {
         let path = self.path(p);
         let real = fs::canonicalize(&path)?;
         if real != path
-            && !(matches!(self, Self::Boost(0))
-                && p.root == Path::new("/")
-                && real.starts_with("/sys/devices")
-                && real.ends_with("kgsl/kgsl-3d0/dcvs_boost"))
+            && !(p.root == Path::new("/") && matches!(self, Self::Boost(i) if boost::valid_path(i,&real)))
         {
             return Err(invalid());
         }
@@ -128,9 +138,11 @@ impl Key {
         let value = if matches!(self, Self::Cpuset(..)) {
             mask(text).ok_or_else(invalid)?
         } else {
-            match text.trim_end() {
-                "Y" if matches!(self, Self::Boost(_)) => 1,
-                "N" if matches!(self, Self::Boost(_)) => 0,
+            // GED may append driver debug metadata below the scalar index.
+            let raw=if self==Self::Boost(boost::GED){text.lines().next().ok_or_else(invalid)?}else{text};
+            match raw.trim_end() {
+                "Y" if matches!(self, Self::Boost(0..=2)) => 1,
+                "N" if matches!(self, Self::Boost(0..=2)) => 0,
                 s => s.parse::<u32>().map_err(|_| invalid())?,
             }
         };
@@ -143,7 +155,10 @@ impl Key {
             value,
         })
     }
-    fn write(self, p: &Paths, before: Node, want: u32) -> io::Result<()> {
+    fn write(self,p:&Paths,before:Node,want:u32)->io::Result<()> {
+        self.submit(p,before,want,&mut false)
+    }
+    fn submit(self, p: &Paths, before: Node, want: u32, attempted:&mut bool) -> io::Result<()> {
         let mut f = OpenOptions::new()
             .write(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
@@ -161,6 +176,7 @@ impl Key {
         } else {
             format!("{want}\n")
         };
+        *attempted=true;
         if f.write(bytes.as_bytes())? != bytes.len() {
             return Err(io::ErrorKind::WriteZero.into());
         }
@@ -349,7 +365,13 @@ pub(crate) struct Controls {
     // Do not fight the driver if it declined a request or changed a node.
     blocked: BTreeSet<Key>,
     peak: u32,
-    boost: Vec<Key>,
+    boost: boost::Plan,
+    boost_applied: bool,
+    boost_check:i64,
+    boost_blocked: bool,
+    boost_skip:bool,
+    boost_window:boost::Window,
+    boost_now:i64,
     kernel: Vec<Key>,
     cpuset: Vec<Key>,
     cpuset_supported: bool,
@@ -379,14 +401,7 @@ impl Controls {
                 .iter()
                 .filter(|pol| pol.tier == 0)
                 .all(|pol| pol.hw_min > 0 && pol.frequencies.first() == Some(&pol.hw_min));
-        // 三个路径是同一类布尔开关的别名，不得在同一轮并写；
-        // 按兼容性顺序只选一个可验证节点，失败时由本轮状态让位。
-        for i in 0..BOOST.len() {
-            if Key::Boost(i).read(p).is_ok() {
-                s.boost.push(Key::Boost(i));
-                break;
-            }
-        }
+        s.boost=boost::discover(p);
         for i in 0..CPUSET_GROUPS.len() {
             let key = Key::Cpuset(i);
             if key.read(p).is_ok() {
@@ -481,7 +496,9 @@ impl Controls {
                 || want > key.limit()
                 || want == base.value
                 || (matches!(key, Key::Cpuset(_)) && (want == 0 || want & !base.value != 0))
-                || (!matches!(key, Key::Kernel(..) | Key::Cpuset(..)) && want != 0)
+                || (matches!(key,Key::Online(_) | Key::Boost(0..=2)) && want!=0)
+                || (matches!(key,Key::Boost(3|4|8)) && want<=base.value)
+                || (matches!(key,Key::Boost(5..=7|9|10)) && (want==0 || want>=base.value))
                 || s.owned.insert(key, Record { base, want }).is_some()
             {
                 return Err(invalid());
@@ -500,6 +517,9 @@ impl Controls {
                 ..r.base
             })
         {
+            if matches!(key,Key::Boost(3..=10)) && !boost::discover(p).valid(key,r.base.value,r.want){
+                return Err(invalid());
+            }
             key.write(p, node, r.base.value)?;
         } else if node != r.base {
             self.blocked.insert(key);
@@ -514,12 +534,15 @@ impl Controls {
         for key in keys
             .iter()
             .filter(|k| matches!(k, Key::Online(_)))
-            .chain(keys.iter().filter(|k| !matches!(k, Key::Online(_))))
+            .chain(keys.iter().rev().filter(|k| matches!(k, Key::Boost(_))))
+            .chain(keys.iter().filter(|k| !matches!(k, Key::Online(_)|Key::Boost(_))))
         {
             if let Err(e) = self.undo(p, *key) {
                 result = Err(e);
             }
         }
+        self.boost_applied=false;
+        self.boost_window.boundary();
         self.gpu_state = "off";
         self.offline_state = "off";
         self.cpuset_active = false;
@@ -571,9 +594,18 @@ impl Controls {
             self.owned.remove(&key);
             return Err(e);
         }
-        if !permit() || key.write(p, base, want).is_err() {
+        if !permit() {
+            // No write occurred. A coincident foreign value is never ours to undo.
+            self.owned.remove(&key);
+            self.save(p)?;
             self.blocked.insert(key);
-            self.undo(p, key)?;
+            return Ok(false);
+        }
+        let mut attempted=false;
+        if key.submit(p,base,want,&mut attempted).is_err() {
+            self.blocked.insert(key);
+            if attempted {self.undo(p,key)?;}
+            else {self.owned.remove(&key);self.save(p)?;}
             return Ok(false);
         }
         if matches!(key, Key::Kernel(..)) {
@@ -581,6 +613,7 @@ impl Controls {
         }
         Ok(true)
     }
+    pub(crate) fn skip_boost(&mut self,skip:bool,now:i64){self.boost_skip=skip;self.boost_now=now;}
     pub(crate) fn set_scene_core(&mut self, mode: u8, isolated: bool) { self.scene_core = mode; self.scene_only = isolated; }
     pub(crate) fn offline(&self) -> u32 {
         self.owned.keys().fold(0, |bits, k| {
@@ -593,6 +626,21 @@ impl Controls {
     }
     pub(crate) fn reset_conflicts(&mut self) {
         self.blocked.clear();
+        self.boost_blocked=false;
+        if !self.boost_applied {self.boost_window.clear();}
+        else {self.boost_window.boundary();}
+    }
+    /// Show the same read-only targets used by the current planner, not the
+    /// old R3 inventory of potential boolean aliases.
+    pub(crate) fn boost_info(p:&Paths)->String {
+        let mut result=String::new();let plan=boost::discover(p);
+        for &(key,want) in &plan.entries {
+            let Ok(n)=key.read(p) else {continue;};
+            let target=if plan.valid(key,n.value,want) {i64::from(want)} else {-1};
+            let Key::Boost(i)=key else {continue;};
+            let _=writeln!(result,"/{} current={} target={target} read=ok",BOOST[i],n.value);
+        }
+        result
     }
     pub(crate) fn has_effects(&self) -> bool {
         !self.owned.is_empty()
@@ -700,11 +748,7 @@ impl Controls {
         }
         let park = wants_offline && self.online;
         let mut wanted = BTreeMap::new();
-        if c.enabled("GPU_BOOST_OFF") {
-            for key in &self.boost {
-                wanted.insert(*key, 0);
-            }
-        }
+        self.boost_tick(p,!self.boost_skip && c.enabled("GPU_BOOST_OFF"),self.boost_now,&permit)?;
         let mode = if !self.scene_only && c.opted("KERNEL_TUNE") {
             match c.fields.get("KERNEL_TUNE") {
                 Some("1") => 1,
@@ -799,36 +843,23 @@ impl Controls {
         let stale = self
             .owned
             .keys()
-            .filter(|k| !wanted.contains_key(k))
+            .filter(|k| !matches!(k,Key::Boost(_)) && !wanted.contains_key(k))
             .copied()
             .collect::<Vec<_>>();
         for key in stale {
             self.undo(p, key)?;
         }
-        let mut boost_ok = !self.boost.is_empty();
         let mut cpuset_ok = cpuset_candidate.is_some();
         for (&key, &value) in &wanted {
             if matches!(key, Key::Online(_)) {
                 continue;
             }
             let ok = self.set(p, key, value, &permit)?;
-            if matches!(key, Key::Boost(_)) {
-                boost_ok &= ok;
-            }
             if matches!(key, Key::Cpuset(_)) {
                 cpuset_ok &= ok;
                 if !ok {
                     self.blocked.insert(key);
                 }
-            }
-        }
-        // GPU 开关是一组互斥的单项事务；任何一个节点失败都不能留下
-        // “部分关闭”的持有状态。undo 只在仍是本模块目标值时回滚，
-        // 外部已改动的节点会被标记并让位，账本也随之收敛。
-        if c.enabled("GPU_BOOST_OFF") && !boost_ok {
-            let boost_keys = self.boost.clone();
-            for key in boost_keys {
-                self.undo(p, key)?;
             }
         }
         // Do not leave a partially applied cpuset layer when one whitelisted
@@ -849,13 +880,6 @@ impl Controls {
             "blocked"
         } else {
             "off"
-        };
-        self.gpu_state = if !c.enabled("GPU_BOOST_OFF") {
-            "off"
-        } else if boost_ok {
-            "active"
-        } else {
-            "blocked"
         };
         self.offline_state = if wants_offline {"blocked"} else {"off"};
         if park {
@@ -902,7 +926,16 @@ impl Controls {
             .keys()
             .any(|k| matches!(k, Key::Kernel(..) | Key::Cpuset(_)));
         let _=writeln!(out,"r4_boost={}\nr4_boost_scene={}\nr4_offline={}\nr4_min={}\nr4_kernel={}\nr4_cpuset={}\nkt_cpuset_presets=1\nr4_limiter=1\nr4_threads=1\nr4_fas=1",
-            u8::from(!self.boost.is_empty()),u8::from(!self.boost.is_empty()),u8::from(self.online),u8::from(self.min),u8::from(!self.kernel.is_empty()),u8::from(self.cpuset_supported));
+            u8::from(!self.boost.entries.is_empty()),u8::from(!self.boost.entries.is_empty()),u8::from(self.online),u8::from(self.min),u8::from(!self.kernel.is_empty()),u8::from(self.cpuset_supported));
+        let src=if self.boost.entries.is_empty(){"none"}else{self.boost.source};
+        let detail=if self.gpu_state=="blocked" {"conflict"}
+            else if self.gpu_state=="checking" {"settling"}
+            else if self.gpu_state=="transient" {"temporary_floor"}
+            else if self.gpu_state=="yielded" {"external"}
+            else if self.boost_applied {
+            if self.owned.keys().any(|k|matches!(k,Key::Boost(_))){"held"}else{"already_low"}
+        } else {"idle"};
+        let _=writeln!(out,"gbo_src={src}\ngbo_detail={detail}");
         let _=writeln!(out,"gbo={}\nr4_offline_state={}\nr4_min_state={min_state}\nkt_active={}\nkt_writes={}\nkt_cpuset_active={}\nkt_cpuset_state={}",
             if self.gpu_state.is_empty(){"off"}else{self.gpu_state},if self.offline_state.is_empty(){"off"}else{self.offline_state},u8::from(kt),self.writes,u8::from(self.cpuset_active),if self.cpuset_state.is_empty(){"off"}else{self.cpuset_state});
     }
@@ -971,43 +1004,160 @@ mod tests {
         }
     }
 
+    fn put_gpu(p:&Paths,path:&str,val:&str)->io::Result<()> {
+        let f=p.root.join(path);fs::create_dir_all(f.parent().unwrap())?;fs::write(f,val)
+    }
+    fn kg(p:&Paths)->io::Result<()> {
+        for (name,v) in [("num_pwrlevels","3"),("gpu_available_frequencies","900000000 500000000 200000000"),
+            ("devfreq/available_frequencies","200000000 500000000 900000000"),("devfreq/min_freq","500000000"),
+            ("min_pwrlevel","1"),("min_clock_mhz","500"),("default_pwrlevel","0"),("thermal_pwrlevel","1"),
+            ("max_gpuclk","500000000"),("dcvs_boost","1")] {
+            put_gpu(p,&format!("sys/class/kgsl/kgsl-3d0/{name}"),v)?;
+        } Ok(())
+    }
     #[test]
-    fn gpu_boost_failure_rolls_back_owned_nodes() -> io::Result<()> {
-        let (p, root) = fixture()?;
-        let path = p.root.join(BOOST[0]);
-        fs::create_dir_all(path.parent().unwrap())?;
-        fs::write(&path, "1\n")?;
-        let key = Key::Boost(0);
-        let mut controls = Controls { boost: vec![key], ..Controls::default() };
-        let cfg = Config::parse(crate::config::Fields::parse(
-            "STRATEGY=cap\nR4_OPT_GPU_BOOST_OFF=1\nGPU_BOOST_OFF=1\n",
-        ));
-        // 先建立真实账本，再模拟外部抢写；失败后不得继续保留目标。
-        assert!(controls.set(&p, key, 0, &|| true)?);
-        fs::write(&path, "1\n")?;
-        controls.step(&p, &cfg, &[], || true)?;
-        assert!(!controls.has_effects());
-        assert_eq!(fs::read_to_string(path)?.trim(), "1");
-        assert_eq!(controls.gpu_state, "blocked");
-        fs::remove_dir_all(root)?;
-        Ok(())
+    fn kgsl_levels_and_devfreq_restore_without_touching_thermal_max_or_switch()->io::Result<()> {
+        let (p,root)=fixture()?;kg(&p)?;
+        let mut c=Controls::discover(&p,&[]);
+        assert_eq!(c.boost.source,"kgsl");
+        c.step_boost(&p,true,&||true)?;
+        assert_eq!(c.gpu_state,"active");
+        for (i,w) in [(3,2),(4,2),(5,500),(6,200000000),(0,1)] {assert_eq!(Key::Boost(i).read(&p)?.value,w);}
+        let path=p.root.join("sys/class/kgsl/kgsl-3d0");
+        assert_eq!(fs::read_to_string(path.join("thermal_pwrlevel"))?,"1");
+        assert_eq!(fs::read_to_string(path.join("max_gpuclk"))?,"500000000");
+        drop(c);Controls::recover(&p)?;
+        for (i,w) in [(3,1),(4,0),(6,500000000)] {assert_eq!(Key::Boost(i).read(&p)?.value,w);}
+        fs::remove_dir_all(root)
+    }
+    #[test]
+    fn gpu_boost_failure_rolls_back_owned_nodes_and_yields_changes()->io::Result<()> {
+        let (p,root)=fixture()?;kg(&p)?;let mut c=Controls::discover(&p,&[]);
+        c.step_boost(&p,true,&||true)?;fs::write(p.root.join(BOOST[3]),"0")?;
+        c.step_boost(&p,true,&||true)?;
+        assert!(!c.has_effects());assert_eq!(c.gpu_state,"blocked");
+        for (i,w) in [(3,0),(4,0),(6,500000000)] {assert_eq!(Key::Boost(i).read(&p)?.value,w);}
+        c.step_boost(&p,true,&||true)?;assert_eq!(Key::Boost(3).read(&p)?.value,0);
+        fs::remove_dir_all(root)
+    }
+    #[test]
+    fn gpu_boost_revocation_and_legacy_journal_are_safe()->io::Result<()> {
+        let (p,root)=fixture()?;kg(&p)?;let mut c=Controls::discover(&p,&[]);
+        let ok=||Key::Boost(3).read(&p).is_ok_and(|n|n.value==1);
+        c.step_boost(&p,true,&ok)?;assert!(!c.has_effects());assert!(ok());
+        assert!(c.set(&p,Key::Boost(0),0,&||true)?);drop(c);
+        Controls::recover(&p)?;assert_eq!(Key::Boost(0).read(&p)?.value,1);
+        for i in 0..BOOST.len(){assert_eq!(Key::decode(i),Some(Key::Boost(i)));}
+        fs::remove_dir_all(root)
+    }
+    #[test]
+    fn ged_floor_uses_index_and_khz_but_not_signed_or_clock_indices()->io::Result<()> {
+        let (p,root)=fixture()?;
+        let t:String=(0..63).map(|i|format!("[{i:02}] freq: {}, volt: 1\n",1820000-26000*i)).collect();
+        put_gpu(&p,"proc/gpufreqv2/stack_working_opp_table",&t)?;
+        put_gpu(&p,"proc/gpufreqv2/stack_signed_opp_table","[66] freq: 26000")?;
+        put_gpu(&p,BOOST[7],"442000")?;put_gpu(&p,BOOST[8],"53\ncommand info\n")?;
+        put_gpu(&p,BOOST[1],"1")?;
+        let mut c=Controls::discover(&p,&[]);c.step_boost(&p,true,&||true)?;
+        assert_eq!(c.gpu_state,"active");assert_eq!(Key::Boost(7).read(&p)?.value,208000);
+        assert_eq!(Key::Boost(8).read(&p)?.value,62);assert_eq!(Key::Boost(1).read(&p)?.value,1);
+        c.release(&p)?;assert_eq!(Key::Boost(7).read(&p)?.value,442000);assert_eq!(Key::Boost(8).read(&p)?.value,53);
+        put_gpu(&p,"sys/kernel/ged/hal/total_gpu_freq_level_count","67")?;
+        assert!(boost::discover(&p).entries.is_empty());fs::remove_dir_all(root)
+    }
+    #[test]
+    fn devfreq_floor_precedes_ged_never_writes_max_or_foreign_floor()->io::Result<()> {
+        let (p,root)=fixture()?;
+        for i in [9,10]{put_gpu(&p,BOOST[i],"500000000")?;put_gpu(&p,&BOOST[i].replace("min_freq","available_frequencies"),"200000000 500000000 900000000")?;}
+        let mut c=Controls::discover(&p,&[]);c.step_boost(&p,true,&||true)?;
+        assert_eq!(Key::Boost(9).read(&p)?.value,200000000);assert_eq!(Key::Boost(10).read(&p)?.value,500000000);
+        c.release(&p)?;assert_eq!(Key::Boost(9).read(&p)?.value,500000000);
+        fs::write(p.root.join(BOOST[9]),"0")?;c.step_boost(&p,true,&||true)?;
+        assert!(!c.has_effects());assert_eq!(Key::Boost(9).read(&p)?.value,0);
+        fs::remove_dir_all(root)
     }
 
     #[test]
-    fn gpu_boost_aliases_select_one_supported_node() -> io::Result<()> {
-        let (p, root) = fixture()?;
-        for path in BOOST {
-            let path = p.root.join(path);
-            fs::create_dir_all(path.parent().unwrap())?;
-            fs::write(path, "1\n")?;
+    fn sun_boost_pulse_never_becomes_restore_baseline()->io::Result<()> {
+        let (p,root)=fixture()?;
+        let kg="sys/class/kgsl/kgsl-3d0";
+        let hz="1100000000 1050000000 967000000 900000000 832000000 734000000 660000000 607000000 525000000 443000000 389000000 342000000 222000000 160000000";
+        for (k,v) in [("gpu_available_frequencies",hz),("devfreq/available_frequencies",hz),("num_pwrlevels","14"),("min_pwrlevel","8"),("default_pwrlevel","12"),("min_clock_mhz","525"),("max_gpuclk","342000000"),("devfreq/min_freq","160000000"),("dcvs_boost","1"),("thermal_pwrlevel","11"),("devfreq/mod_percent","100")] {
+            put_gpu(&p,&format!("{kg}/{k}"),v)?;
         }
-        let controls = Controls::discover(&p, &[]);
-        assert_eq!(controls.boost, vec![Key::Boost(0)]);
-        assert_eq!(Key::decode(Key::Boost(0).id()), Some(Key::Boost(0)));
-        fs::remove_dir_all(root)?;
-        Ok(())
+        let change=|level:&str,mhz:&str|->io::Result<()>{put_gpu(&p,BOOST[3],level)?;put_gpu(&p,BOOST[5],mhz)};
+        let mut c=Controls::discover(&p,&[]);
+        for t in [1,450,950] {c.boost_tick(&p,true,t,&||true)?;assert_eq!(c.gpu_state,"transient");assert!(!c.has_effects());}
+        change("11","342")?;c.boost_tick(&p,true,1400,&||true)?;assert_eq!(c.gpu_state,"transient");
+        change("12","222")?;
+        for t in [1500,1800] {c.boost_tick(&p,true,t,&||true)?;assert_eq!(c.gpu_state,"checking");assert!(!c.has_effects());}
+        c.boost_tick(&p,true,1900,&||true)?;assert_eq!(c.gpu_state,"active");
+        assert_eq!(Key::Boost(3).read(&p)?.value,13);
+        assert_eq!(Key::Boost(4).read(&p)?.value,13);
+        change("8","525")?;
+        c.boost_tick(&p,true,2000,&||true)?;assert_eq!(c.gpu_state,"yielded");assert!(!c.has_effects());
+        assert_eq!(Key::Boost(3).read(&p)?.value,8);
+        assert_eq!(Key::Boost(4).read(&p)?.value,12);
+        change("12","222")?;
+        for t in [2600,3600,4400] {c.boost_tick(&p,true,t,&||true)?;assert_eq!(c.gpu_state,"yielded");}
+        c.boost_boundary();c.boost_tick(&p,true,4700,&||true)?;
+        assert_eq!(c.gpu_state,"checking");c.boost_tick(&p,true,5200,&||true)?;
+        assert_eq!(c.gpu_state,"active");c.release(&p)?;
+        for (k,v) in [("min_pwrlevel","12"),("default_pwrlevel","12"),("devfreq/min_freq","160000000"),("max_gpuclk","342000000"),("thermal_pwrlevel","11"),("dcvs_boost","1"),("devfreq/mod_percent","100")] {
+            assert_eq!(fs::read_to_string(p.root.join(kg).join(k))?.trim(),v);
+        }
+        fs::remove_dir_all(root)
     }
 
+    #[test]
+    fn ged_powerhal_gesture_is_not_a_request_to_overwrite_its_vote()->io::Result<()> {
+        let (p,root)=fixture()?;let path="proc/gpufreqv2/gpufreq_status";
+        let t:String=(0..63).map(|i|format!("[{i:02}] freq: {}\n",1820000-26000*i)).collect();
+        put_gpu(&p,"proc/gpufreqv2/stack_working_opp_table",&t)?;
+        put_gpu(&p,BOOST[8],"53")?;
+        put_gpu(&p,path,"[PPM Floor] LimitIndex: 48, Limiter: 12, Priority: 2\n")?;
+        put_gpu(&p,"proc/gpufreqv2/limit_table","12 POWERHAL 2 0 48 1 1\n")?;
+        let mut c=Controls::discover(&p,&[]);
+        for t in [100,700]{c.boost_tick(&p,true,t,&||true)?;assert_eq!(c.gpu_state,"transient");}
+        assert_eq!(Key::Boost(8).read(&p)?.value,53);
+        put_gpu(&p,path,"[PPM Floor] LimitIndex: 62, Limiter: 0, Priority: 9\n")?;
+        c.boost_tick(&p,true,800,&||true)?;c.boost_boundary();
+        c.boost_tick(&p,true,1200,&||true)?;assert!(!c.has_effects());
+        c.boost_tick(&p,true,1600,&||true)?;assert_eq!(Key::Boost(8).read(&p)?.value,62);
+        c.boost_tick(&p,false,1800,&||true)?;assert_eq!(Key::Boost(8).read(&p)?.value,53);
+        fs::remove_dir_all(root)
+    }
+
+    #[test]
+    fn late_permit_failure_cannot_raise_a_coincident_external_floor()->io::Result<()> {
+        let (p,root)=fixture()?;kg(&p)?;
+        let mut c=Controls::discover(&p,&[]);let key=Key::Boost(3);
+        let permit=||{
+            if p.runtime.join(FILE).exists(){fs::write(p.root.join(BOOST[3]),"2").unwrap();false}else{true}
+        };
+        assert!(!c.set(&p,key,2,&permit)?);assert_eq!(key.read(&p)?.value,2);
+        assert!(!c.has_effects());assert!(!p.runtime.join(FILE).exists());
+        // Simulate an external update between final authorization and fd comparison.
+        fs::write(p.root.join(BOOST[3]),"1")?;c.reset_conflicts();
+        let race=||{if p.runtime.join(FILE).exists(){fs::write(p.root.join(BOOST[3]),"2").unwrap();}true};
+        assert!(!c.set(&p,key,2,&race)?);assert_eq!(key.read(&p)?.value,2);
+        assert!(!c.has_effects());assert!(!p.runtime.join(FILE).exists());fs::remove_dir_all(root)
+    }
+    #[test]
+    fn repeated_external_gpu_changes_do_not_enable_periodic_rewrites()->io::Result<()> {
+        let (p,root)=fixture()?;kg(&p)?;let mut c=Controls::discover(&p,&[]);
+        for t in [100,500,1000,2500,2900,3500] {
+            if t==1000 || t==3500 {put_gpu(&p,BOOST[3],"1")?;}
+            if t==2500 {c.boost_boundary();}
+            c.boost_tick(&p,true,t,&||true)?;
+            if t==500 || t==2900 {assert_eq!(c.gpu_state,"active");}
+        }
+        c.boost_boundary();
+        for t in [6000,7000,11000] {
+            c.boost_tick(&p,true,t,&||true)?;assert_eq!(c.gpu_state,"yielded");assert!(!c.has_effects());
+        }
+        fs::remove_dir_all(root)
+    }
     #[test]
     fn cpuset_mask_is_normalized_and_bounded() {
         assert_eq!(mask("3, 0-1,5-6\n"), Some(0b1101011));

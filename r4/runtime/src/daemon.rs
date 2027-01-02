@@ -25,9 +25,11 @@ mod economy;
 mod pairing;
 mod contact;
 mod edge;
+pub(crate) mod pace;
 mod usage;
 pub(crate) mod power_log;
 mod shadow;
+mod audit;
 mod game;
 mod history;
 mod kin;
@@ -198,7 +200,6 @@ pub struct Daemon {
     game_cap:Option<crate::frame_control::Request>,
     game_pending:bool,
     session:Option<String>,
-    refusal:Option<(u64,u16)>,
     topology:Vec<Policy>,
     stamp:Option<[u64;9]>,
     cfg:Config,
@@ -231,14 +232,8 @@ impl Daemon {
         let topology=engine.topology()?;
         let controls=crate::controls::Controls::discover(paths,&topology);
         let cfg=Config::load(paths)?;
-        // /dev is per boot. This hint only declines writes; never carries a
-        // package name, a baseline or recovery authority.
-        let refusal=crate::read_small(&paths.runtime.join("cpu.yield"),48).ok().and_then(|b|{
-            let (key,bits)=std::str::from_utf8(&b).ok()?.trim().split_once(':')?;
-            Some((key.parse().ok()?,bits.parse().ok()?))
-        });
         let started=mono_ms();
-        Ok(Self {owner,controls,threads,topology,refusal,edge:Default::default(),contact:Default::default(),limiter:Default::default(),random:[None;16],temporary:[None;16],
+        Ok(Self {owner,controls,threads,topology,edge:Default::default(),contact:Default::default(),limiter:Default::default(),random:[None;16],temporary:[None;16],
             quiet:Default::default(),random_reason:"inactive",
             min_state:"off",trial:Default::default(),game_cap:None,game_pending:false,session:None,selector:Selector::default(),scene:Scene::Recovery,verified_dark:false,e:engine,
             eff:Default::default(),events:Watch::new(paths.root==std::path::Path::new("/")),fas:sf_fas::Observer::default(),stamp:None,cfg,started,tick:0,drift:Default::default(),submitted:[false;17],gpu_before:None,gpu_path:None,
@@ -253,11 +248,17 @@ impl Daemon {
         if before[0]!=0 && self.stamp==Some(before) {self.failures=0;return true;}
         if let Ok(cfg)=Config::load(p) {
             if stamps()==before && before[0]!=0 && cfg.valid_strategy() {
+                self.e.cancel_dark_repeat();
                 self.controls.reset_conflicts();
                 self.drift.iter_mut().for_each(drift::Drift::reset);
                 self.quiet.clear();
                 self.eff.invalidate();
                 self.e.reset_cpu_observations();
+                let audit=cfg.fields.get("ECO_AUDIT")==Some("1");
+                if self.eff.audit.is_some() || audit || self.stamp.is_none() {
+                    let _=std::fs::remove_file(p.runtime.join("eco.frame"));
+                }
+                self.eff.audit=audit.then(Box::default);
                 self.cfg=cfg;self.stamp=Some(before);self.failures=0;self.last_daily=None;
                 self.plans=[CpuPlan::default();16];return true;
             }
@@ -269,6 +270,25 @@ impl Daemon {
         // after sampling, before every submission and before granting Kin.
         if !self.reload(p) || self.owner.should_stop() { return None; }
         Some((&self.cfg, &self.e, self.stamp?))
+    }
+    pub(super) fn dark_retry_scope(&self,p:&Paths)->bool {
+        self.verified_dark && self.scene==Scene::Off && self.action==ControlAction::Handoff
+            && self.failures==0 && !self.sleeping() && !self.game_pending && self.game_cap.is_none()
+            && !self.active_trial() && self.random.iter().all(Option::is_none)
+            && !self.controls.has_effects() && !self.threads.has_pending()
+            && !self.cfg.enabled("THREAD_ALLOC") && !self.cfg.enabled("THREAD_ALLOC_GAME")
+            && self.permitted(p)
+    }
+    pub(crate) fn repeat_checkpoint(&mut self,p:&Paths,plugged:Option<bool>,observer:&sf_foreground::Observer)->bool {
+        if !self.retry_handoff || !self.e.restore_cost().2 {return false;}
+        if plugged!=Some(false) || !self.dark_retry_scope(p) || !observer.idle_dark_hint(&p.root) {
+            self.e.cancel_dark_repeat();return false;
+        }
+        // Expiry intentionally preserves only the backoff step; a normal
+        // handoff can never be delayed by an expired/invalid marker.
+        if !self.e.dark_repeat_unchanged(){return false;}
+        self.eff.dark_checks=self.eff.dark_checks.saturating_add(1);
+        true
     }
     pub(crate) fn patrol_due(&self,p:&Paths,plugged:Option<bool>)->bool {
         self.retry_handoff || self.stamp!=Some(Config::identity(p)) ||
@@ -328,6 +348,7 @@ impl Daemon {
         event
     }
     pub fn idle_once(&mut self,p:&Paths,delay:i32)->io::Result<()>{self.idle_mask(p,delay).map(|_|())}
+    pub(crate) fn event_loss(&self)->u64 {self.events.stats.lost.saturating_add(self.events.stream_lost())}
     pub(crate) fn wake_count(&self)->u64 {self.events.stats.wakes}
     pub(crate) fn idle_mask(&mut self,p:&Paths,delay:i32)->io::Result<u32>{
         if self.owner.should_stop(){self.release_all(p)?;return Ok(0);}

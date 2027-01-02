@@ -40,4 +40,4 @@ cargo clippy --manifest-path r4/runtime/Cargo.toml --locked --features preview -
 4. 在受控签名主机保留原签名、包名和版本约束后再封包；
 5. 真机 A/B 验证 CPU/GPU 下压、系统 Min/WALT 所有权、游戏交权和恢复。
 
-仓库当前的 [module.prop](../../module.prop) 与 R1.0.1 Next 一致；构建和候选包仍须以[打包阶段](../../r4/package/preview.py)的校验结果为准。
+仓库当前的 [module.prop](../../module.prop) 与 R1.0.2 Next 一致；构建和候选包仍须以[打包阶段](../../r4/package/preview.py)的校验结果为准。

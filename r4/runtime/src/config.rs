@@ -53,7 +53,7 @@ impl Fields {
             let Some((key,val))=line.split_once('=') else {continue;};
             // Safety switches require a unique, exact value. No truthy aliases.
             let name=key.trim_ascii_end();
-            if matches!(name,"CPUMAX_RANDOM_EVIDENCE"|"DEEP_SLEEP_FREQ") {
+            if matches!(name,"CPUMAX_RANDOM_EVIDENCE"|"DEEP_SLEEP_FREQ"|"PROBE_CADENCE"|"ECO_AUDIT") {
                 let valid=key==name && matches!(val,"0"|"1") && !fields.contains_key(name);
                 fields.insert(name.into(),valid.then(||val.into()));
                 continue;
@@ -202,11 +202,22 @@ impl Config {
         if key == "FAS_ENABLED" { return self.fields.get("STRATEGY")==Some("cap"); }
         if key == "GPU_BOOST_OFF" {
             return matches!(self.fields.get("STRATEGY"),Some("cap"|"smart"))
-                && self.fields.get("R4_OPT_GPU_BOOST_OFF")==Some("1");
+                && self.fields.get("R4_OPT_GPU_BOOST_OFF")==Some("1")
+                && self.fields.get("R4_OPT_GPU_FLOORS")==Some("1");
         }
-        self.fields.get("STRATEGY")==Some("cap") && self.fields.get(&format!("R4_OPT_{key}"))==Some("1")
+        if self.fields.get("STRATEGY")!=Some("cap"){return false;}
+        // Keep exact grants; do not allocate a key on every axis and tick.
+        let name=match key {
+            "LIMITER"=>"R4_OPT_LIMITER", "THREAD_ALLOC"=>"R4_OPT_THREAD_ALLOC",
+            "THREAD_ALLOC_GAME"=>"R4_OPT_THREAD_ALLOC_GAME", "BIG_MIN"=>"R4_OPT_BIG_MIN",
+            "BIG_OFFLINE"=>"R4_OPT_BIG_OFFLINE", "KERNEL_TUNE"=>"R4_OPT_KERNEL_TUNE",
+            "KT_CPUSET"=>"R4_OPT_KT_CPUSET", "KT_PRESETS"=>"R4_OPT_KT_PRESETS",
+            "FAS_OBSERVE"=>"R4_OPT_FAS_OBSERVE",
+            _=>return self.fields.get(&format!("R4_OPT_{key}"))==Some("1"),
+        };
+        self.fields.get(name)==Some("1")
     }
-    pub(crate) fn enabled(&self,key:&str)->bool {self.opted(key) && self.fields.get(key)==Some("1")}
+    pub(crate) fn enabled(&self,key:&str)->bool {self.fields.get(key)==Some("1") && self.opted(key)}
     pub(crate) fn valid_strategy(&self)->bool {
         !self.fields.contains("STRATEGY") || matches!(self.fields.get("STRATEGY"),Some("cap"|"smart"))
     }

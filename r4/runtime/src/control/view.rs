@@ -55,6 +55,9 @@ pub(super) fn render(text: &str, export: bool) -> String {
     else if !export { values.entry(EVIDENCE).or_insert("0"); }
     if !export { values.entry("CHG_UNCAP").or_insert("1"); }
 
+    if !export && crate::config::Fields::parse(text).get("R4_OPT_GPU_FLOORS")!=Some("1") {
+        values.insert("GPU_BOOST_OFF","0");
+    }
     // A dormant legacy switch is not enabled in a preset without a local grant.
     if !export && matches!(values.get("KERNEL_TUNE"), Some(&"1" | &"2"))
         && crate::config::Fields::parse(text).get("R4_OPT_KT_PRESETS") != Some("1") {
@@ -64,6 +67,10 @@ pub(super) fn render(text: &str, export: bool) -> String {
     for key in &keys {
         let k = key.as_str();
         let mut value = values.get(k).copied();
+        if schema::legacy_min(k) {
+            if export {continue;}
+            value=Some("0");
+        }
         if let Some((default, false)) = schema::tuning(k, value.unwrap_or_default()) { value = Some(default); }
         let scene = k.starts_with("SCENE_");
         if export && scene && value.is_none() { continue; }

@@ -28,7 +28,36 @@ fn describe(raw:&str)->Option<String>{
     for id in 0..16 {
         let Some(goal)=n(&format!("cpu_goal_{id}")) else {continue;};
         let actual=n(&format!("cpu_max_khz_{id}")).filter(|v|*v>0).map_or_else(||"—".to_owned(),|v|v.to_string());
-        let _=writeln!(out,"CPU policy{id} · 目标 {goal} / 读回 {actual} kHz · {} · {}",tag(&format!("cpu_result_{id}")),tag(&format!("cpu_gate_{id}")));
+        let _=writeln!(out,"CPU policy{id} · 上限目标 {goal} / 读回 {actual} kHz · {} · {}",tag(&format!("cpu_result_{id}")),tag(&format!("cpu_gate_{id}")));
+        let bound=|k:&str|n(&format!("{k}_{id}")).filter(|x|(1..=10_000_000).contains(x));
+        if let (Some(hw),Some(lo))=(bound("cpu_hw_min_khz"),bound("cpu_min_khz")) {
+            let note=if lo<hw || bound("cpu_max_khz").is_some_and(|v|v<lo){"读数不一致"}
+                else if lo>hw {"系统当前下限较高，来源待核查"} else {"与硬件最低相同"};
+            let _=writeln!(out,"  硬件最低 {hw} / 系统下限 {lo} kHz · {note}（本模块不写 CPU 下限）");
+        }
+    }
+    if let Some((a,b))=f.get("eff_pace").split_once(',').and_then(|(a,b)|Some((a.parse::<u64>().ok()?,b.parse::<u64>().ok()?))){
+        let _=writeln!(out,"窗口巡检 · 延长等待 {a} 次 · 恢复常规复查 {b} 次");
+    }
+    let mut restore=f.get("eff_restore").split(',').map(|v|v.parse::<u64>().ok());
+    if let (Some(Some(writes)),Some(Some(skips)),Some(Some(checks)),Some(Some(armed)),None)=
+        (restore.next(),restore.next(),restore.next(),restore.next(),restore.next()) {
+        if armed<=1 {
+            let _=writeln!(out,"CPU 交权 · 恢复提交 {writes} 次 · 延后重写 {skips} 次 · 只读复查 {checks} 次");
+            if armed==1 && pending[0]>0 {out.push_str("熄屏同值限制仍待确认，保留恢复记录；未计为成功。\n");}
+        }
+    }
+    if (0..16).any(|i|f.get(&format!("cpu_gate_{i}"))=="system_lower") {
+        out.push_str("系统上限低于模块目标，跟随系统，不主动抬高。\n");
+    }
+    if (0..16).any(|i|f.get(&format!("cpu_gate_{i}"))=="system_equal") {
+        out.push_str("系统上限已等于目标，未接管该域。\n");
+    }
+    if (0..16).any(|i|f.get(&format!("cpu_gate_{i}"))=="recap") {
+        out.push_str("检测到上限再次超标，已向下回压，最终结果以各域读回为准。\n");
+    }
+    if (0..16).any(|i|f.get(&format!("cpu_gate_{i}"))=="ramp") {
+        out.push_str("半差阶梯已提交中间档，仍在向目标靠近。\n");
     }
     if let Some(count)=n("cap_cpu_writes"){let _=writeln!(out,"本次运行 CPU 上限提交 {count} 次（不等于持有）");}
     let _=writeln!(out,"超大核离线 · 能力 {} · 状态 {}",tag("r4_offline"),tag("r4_offline_state"));
@@ -37,8 +66,9 @@ fn describe(raw:&str)->Option<String>{
         "offline"=>out.push_str("已离线的频域可能不出现在本帧。\n"), _=>{}
     }
     if (0..16).any(|i|f.get(&format!("cpu_gate_{i}"))=="cpu_external") {
-        out.push_str("外部上限变化，当前场景让步，不重复抢写。\n");
+        out.push_str("最低档或节点变化保护中，暂时让步，重新核实后再评估。\n");
     }
+    let _=writeln!(out,"GPU Boost 抑制 · {} · {} · {}",tag("gbo_src"),tag("gbo"),tag("gbo_detail"));
     let [h,c,w,t,a]=pending;
     let _=writeln!(out,"待处理：交权 {h} · 频率 {c} · WALT {w} · 线程 {t} · FAS {a}");
     out.push_str(if pending==[0;5]{"本帧五项均无待处理项。\n"}else{"存在待处理项，请保留账本并复查。\n"});Some(out)
@@ -54,7 +84,16 @@ mod tests {
         assert!(describe(&raw.replace("ta_pending=0\n","")).is_none());
         assert!(describe(&format!("{raw}tick=8\n")).is_none());
         assert!(describe(&raw.replace(crate::VERSION,"earlier")).is_none());
+        let raised=describe(&format!("{raw}cpu_hw_min_khz_6=300000\ncpu_min_khz_6=633600\neff_pace=42,2\n")).unwrap();
+        assert!(raised.contains("硬件最低 300000 / 系统下限 633600") && raised.contains("来源待核查") && raised.contains("延长等待 42 次"));
+        let waiting=describe(&format!("{}eff_restore=2,1,7,1\n",raw.replace("handoff_pending=0","handoff_pending=1"))).unwrap();
+        assert!(waiting.contains("只读复查 7 次") && waiting.contains("保留恢复记录"));
+        assert!(!describe(&format!("{raw}eff_restore=2,1,7,1,999\n")).unwrap().contains("只读复查"));
         let blocked=describe(&format!("{}r4_offline_state=blocked\n",raw.replace("fqm_expired","cpu_external"))).unwrap();
         assert!(blocked.contains("不强制关核") && blocked.contains("让步"));
+        for (kind,expected) in [("system_lower","跟随系统"),("system_equal","未接管"),("recap","向下回压"),("ramp","中间档")] {
+            let desc=describe(&raw.replace("fqm_expired",kind)).unwrap();
+            assert!(desc.contains(expected));assert!(!desc.contains("同一场景"));
+        }
     }
 }

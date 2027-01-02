@@ -469,3 +469,27 @@ fn p10_live_pid_without_start_cannot_confirm_a_clean_group() {
     let mut o=Observer::default();
     assert!(!o.sample(&f.0,100,false).confirmed);
 }
+
+#[test]
+fn pace_checkpoint_vetoes_unknowns_pid_reuse_and_game_or_full_switches(){
+    let f=Fixture::new();let mut o=Observer::default();
+    f.write(POWER,"mWakefulness=Awake");f.write(PANEL,"42");
+    f.write(WINDOW,"mCurrentFocus=Window{d u0 dev.daily/.App}");
+    f.write(GROUP,"10 11 12");
+    for (pid,name) in [(10,"dev.daily"),(11,"system_server"),(12,"dev.web:sandboxed_process2")] {
+        f.write(&format!("proc/{pid}/cmdline"),name);
+        f.write(&format!("proc/{pid}/stat"),&format!("{pid} (app) S {}100 0", "0 ".repeat(18)));
+    }
+    let check=|o:&Observer|o.checkpoint_lit(&f.0,"dev.daily",1400,|p|p=="dev.game");
+    assert_eq!(o.sample(&f.0,1000,false).source,"window");
+    assert!(check(&o));assert!(!o.checkpoint_lit(&f.0,"dev.daily",1400,|_|true));
+    assert!(!o.checkpoint_lit(&f.0,"dev.daily",24000,|_|false));
+    f.write("proc/10/stat",&format!("10 (app) S {}101 0", "0 ".repeat(18)));assert!(!check(&o));
+    f.write("proc/12/cmdline","dev.game:svc");o.sample(&f.0,1200,false);assert!(!check(&o));
+    f.write("proc/12/cmdline","dev.other");o.sample(&f.0,1250,false);assert!(!check(&o));
+    f.write(GROUP,"10 11 12 13");o.sample(&f.0,1300,false);assert!(!check(&o));
+    f.write(GROUP,"10 11");o.sample(&f.0,1310,false);assert!(check(&o));
+    f.write(PANEL,"0");assert!(!check(&o));
+    f.write(PANEL,"21");f.write(WINDOW,"mCurrentFocus=Window{d u0 dev.game/.Play}");
+    let y=o.patrol(&f.0,1580,false,false,|s|s=="dev.game");assert_eq!(y.package.as_deref(),Some("dev.game"));
+}

@@ -63,7 +63,8 @@ pub(super) fn plan(text: &str, cmd: &str, args: &[&str]) -> Result<(usize, Strin
             item.split_once('=').ok_or_else(|| error("BAD_KV"))?
         };
         if key.is_empty() { return Err(error("BAD_KV")); }
-        if import && retired(key, value) { continue; }
+        if import && (retired(key,value) || schema::legacy_min(key)) {continue;}
+        if schema::legacy_min(key) && value!="0" {return Err(error("BAD_KV"));}
         if import && key == "DEEP_SLEEP_FREQ" { continue; }
         if !public.contains(key) { return Err(error("BAD_KEY")); }
         if edits.contains_key(key) && (schema::opt_in(key) || key.starts_with("THREAD_") || key.starts_with("FAS_") ||
@@ -124,7 +125,8 @@ pub(super) fn plan(text: &str, cmd: &str, args: &[&str]) -> Result<(usize, Strin
     for line in text.split_terminator('\n') {
         if let Some((raw, _)) = line.split_once('=') {
             let key = raw.trim_ascii();
-            if (renew && key=="R4_OPT_KT_PRESETS") || edits.contains_key(key)
+            if (key=="R4_OPT_GPU_FLOORS" && edits.contains_key("GPU_BOOST_OFF"))
+                || (renew && key=="R4_OPT_KT_PRESETS") || edits.contains_key(key)
                 || key.strip_prefix("R4_OPT_").is_some_and(|k| schema::opt_in(k) && edits.contains_key(k))
                 || key.strip_prefix("AI_CAP_").is_some_and(|k| schema::cap(k) && edits.contains_key(k)) {
                 continue;
@@ -137,6 +139,7 @@ pub(super) fn plan(text: &str, cmd: &str, args: &[&str]) -> Result<(usize, Strin
         let _ = writeln!(body, "{key}={}", edits[key]);
         if schema::opt_in(key) { let _ = writeln!(body, "R4_OPT_{key}={}", u8::from(!import)); }
     }
+    if !import && edits.get("GPU_BOOST_OFF")==Some(&"1"){body.push_str("R4_OPT_GPU_FLOORS=1\n");}
     if retain || (!import && cpuset_edit==Some("1")) { body.push_str("R4_OPT_KT_PRESETS=1\n"); }
     let fields = crate::config::Fields::parse(&body);
     if ["BIG_MIN", "BIG_OFFLINE"].iter().all(|k| fields.get(k)==Some("1") && fields.get(&format!("R4_OPT_{k}"))==Some("1")) {

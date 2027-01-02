@@ -17,13 +17,25 @@
 Soc-Freqcap 可分别限制各 CPU 簇和 GPU 的最高频率。当名单内的游戏或标记为「满血」的应用进入前台时，模块撤回自己设置的上限，将调度交还系统。
 
 > [!IMPORTANT]
-> 当前源码为 **R1.0.1 Next**（模块 2601231、App 26019）。下方为上一个已发布版本；新源码不等于线上 OTA。设置方法见 [FAS 帧感调频](docs/reference/fas.md)和[深度睡眠与频率上限](docs/guide/deep-sleep.md)。
+> 当前源码为 **R1.0.2 Next**（模块 2601231、App 26019）。下方为上一个已发布版本；新源码不等于线上 OTA。设置方法见 [FAS 帧感调频](docs/reference/fas.md)和[深度睡眠与频率上限](docs/guide/deep-sleep.md)。
 
 **R1 Next 下载**：[夸克网盘](https://pan.quark.cn/s/6ac60896e81f) · [GitHub 发布页](https://github.com/Mess1on/Soc-Freqcap/releases/tag/r1-next)。完整 ZIP 已包含配套 App。
 
+## R1.0.2 Next 源码更新
+
+- 统计默认显示使用曲线、概览和场景汇总。应用列表与技术详情按需展开。
+- 减少无可用相邻档位时的无效采样，不修改日常限频档位。
+- 区分 CPU 硬件最低与实时系统下限，补充按需诊断。R1 不写 CPU 最低频率，旧下限选项不再作为有效设置。
+- 改善固定限频稳定窗口的巡检成本；跳过没有已安装目标的线程扫描，不改变亲和性授权或游戏交权规则。
+
+- 参考 [KTU 的 GPU 探测](https://github.com/kktwo2923-creator/powerd-freqcap/blob/2bdc45661179230b39b236acd7745e23dba27a71/ktu/src/gpu_cap.c) 增强设备名、温控档位和 GMU 回读核验。空闲仅表示采样瞬间，不等于手机休眠。
+- 禁止 GPU Boost 按平台处理频率下限。区分短时请求和稳定下限，切换前台时重新核验，不改最高频、热控、权限或调速器。旧开关需重新手动开启。
+- 补充天玑 gpufreqv2 的 PPM 综合上限与 STACK 实时档位读取。仅供展示，不向驱动写入；休眠、冲突或无法核对时不以目标频率补值。
+- 配套 App 在「我的 → 设备与维护」增加「导出适配包」，仅保存本机硬件诊断信息，不自动上传。
+
 ## CPU 限频与交权更新
 
-- 常态 CPU 上限参考 [KTU 的上下文让步策略](https://github.com/kktwo2923-creator/powerd-freqcap/tree/dd930ff/ktu) 独立实现。以实际 Max 为基线，常规档无需等待厂商历史请求刷新；外部改值即让步，同一前台、场景和配置内不抢写。最低档保护独立于场景切换。
+- 常态 CPU 上限参考 [KTU 的基线与上限取低原则](https://github.com/kktwo2923-creator/powerd-freqcap/tree/dd930ff/ktu)，但不沿用整个场景的让步锁。比较 `scaling_max_freq`，不是瞬时运行频率：系统上限较低就跟随，外部同值不写、不认领；同一应用内再次超过目标时，按当时合法上限重新记账、下压、核对读回。已启用的半差阶梯仍分步处理。
 - 仅降低可验证上限，不改 CPU Min、温控或调度器。只有账本、节点身份和回读一致才恢复原基线。有效上限不等于单个 QoS 请求，无法辨认外部同值覆写。非标准档、熄屏、游戏、离线和临时试降不扩大权限。
 - 离线要求唯一最高频域（最多两核）与完整容量证据；日志区分历史和当前状态。打包沿用原签名 App，稳定 OTA 独立维护。
 
@@ -109,9 +121,9 @@ sh gradlew --no-daemon \
 
 </details>
 
-## R1.0.1 Next 构建与验收
+## R1.0.2 Next 构建与验收
 
-[模块描述](module.prop)和[预览打包配置](rust/ci/bundle.py)对应 **R1.0.1 Next**。安装后用 `socfreqd version` 核对实际版本。预览构建使用 JDK 21、Android SDK 37、Gradle 9.6.1、AGP 9.3.1、Kotlin 2.4.10 和 Compose Multiplatform 1.11.1；控制端保留 COUI 17 与液态玻璃两种渲染器，共用同一套配置和 Kin 授权逻辑。
+[模块描述](module.prop)和[预览打包配置](rust/ci/bundle.py)对应 **R1.0.2 Next**。安装后用 `socfreqd version` 核对实际版本。预览构建使用 JDK 21、Android SDK 37、Gradle 9.6.1、AGP 9.3.1、Kotlin 2.4.10 和 Compose Multiplatform 1.11.1；控制端保留 COUI 17 与液态玻璃两种渲染器，共用同一套配置和 Kin 授权逻辑。
 
 - R4 守护从白名单 Rust 源码直接构建，不链接项目自有 C。冻结的 C 对照实现和迁移台架保存在 [`legacy/c-reference`](https://github.com/Mess1on/Soc-Freqcap/tree/legacy/c-reference)，用于历史复核，不属于 main 生产构建。
 - FAS 由同一个 Rust 守护采样和执行，不引入独立帧探针。高级选项只有目标帧率微调（‰）、实时修正、余量偏移（MHz）。

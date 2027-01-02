@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 //! Fallback telemetry only. No Node, write path, control ID or journal row is
 //! constructed here. Reopen each scalar on every sample, including cache hits.
-use super::{mtk_ceiling, mtk_table, Ceiling, Engine, LIMIT, MHZ, MTK, OLD, OPP};
+use super::{mtk_table, Engine, LIMIT, MHZ, MTK, OLD, OPP};
 use crate::fs::{decimal, invalid, Id, Reader};
 use std::io;
 
@@ -18,6 +18,8 @@ pub struct ObservedGpu {
     pub steps: Vec<i64>,
     pub limit_hz: Option<i64>,
     pub current_hz: Option<i64>,
+    pub asleep: bool,
+    pub inactive: bool,
 }
 
 fn gpu_name(s: &str) -> bool {
@@ -54,6 +56,8 @@ fn gpu_name(s: &str) -> bool {
             | "adreno"
             | "immortalis"
             | "mali-gpu"
+            | "panfrost" | "panthor" | "pvr" | "pvrsrvkm" | "vivante"
+            | "etnaviv" | "lima" | "g3d" | "mfg"
     )
 }
 
@@ -101,7 +105,20 @@ fn clock(d: &Reader, name: &str, scale: i64, peak: i64) -> Option<i64> {
         .filter(|v| (MIN_HZ..=peak).contains(v))
 }
 
+// Like KTU, also check the driver's exact name attribute for generic aliases.
+// Do not open arbitrary hint paths or accept interconnect/bus monitors.
+fn safe_leaf(name:&str)->bool {
+    let lower=name.to_ascii_lowercase();
+    !name.is_empty() && name.len()<=80 && name.as_bytes()[0].is_ascii_alphanumeric()
+        && !name.contains("..") && name.bytes().all(|b|b.is_ascii_alphanumeric()||b"-_.,".contains(&b))
+        && !["bus","ddr","memlat","bwmon","gpubw","gpu_bw","llcc","ufshci","interconnect","gpu-bw"].iter()
+            .any(|v|lower.contains(v))
+}
 fn devfreq(d: Reader, name: &str) -> Option<(Id, ObservedGpu)> {
+    let identity=d.text("name",127).ok();
+    if let Some(id)=identity.as_deref().map(str::trim) {
+        if !safe_leaf(id) || (!gpu_name(name) && !gpu_name(id)){return None;}
+    } else if !gpu_name(name) {return None;}
     let (steps, scale) = table(&d.text("available_frequencies", 8192).ok()?, false)?;
     let current_hz = clock(&d, "cur_freq", scale, steps[0]);
     let limit_hz = clock(&d, "max_freq", scale, steps[0]);
@@ -110,6 +127,7 @@ fn devfreq(d: Reader, name: &str) -> Option<(Id, ObservedGpu)> {
         id,
         ObservedGpu {
             hint: name.into(),
+            asleep:false,inactive:false,
             steps,
             current_hz,
             limit_hz,
@@ -120,14 +138,14 @@ fn devfreq(d: Reader, name: &str) -> Option<(Id, ObservedGpu)> {
 impl Engine {
     fn discover_devfreq(&self, hint: &str) -> io::Result<Option<ObservedGpu>> {
         let open = |name: &str| devfreq(self.root.reader(&format!("{DF}/{name}")).ok()?, name);
-        if gpu_name(hint) {
+        if safe_leaf(hint) && !matches!(hint,"none"|"opp"|"kgsl") {
             if let Some((_, v)) = open(hint) {
                 return Ok(Some(v));
             }
         }
         let mut unique: Option<(Id, ObservedGpu)> = None;
         for name in self.root.reader(DF)?.entry_names(128)? {
-            if !gpu_name(&name) {
+            if !safe_leaf(&name) {
                 continue;
             }
             let Some((id, v)) = open(&name) else {
@@ -145,7 +163,7 @@ impl Engine {
         Ok(unique.map(|(_, v)| v))
     }
 
-    fn indexed_display(&self) -> Option<ObservedGpu> {
+    fn indexed_display(&self,cached:&str) -> Option<ObservedGpu> {
         // STACK and GPU may be different domains. Never apply the stack limit
         // index to a GPU-domain table or to an unlabelled vendor dump.
         for path in [OPP, MTK_GPU, MTK_DUMP, OLD] {
@@ -159,23 +177,22 @@ impl Engine {
             if steps.len() < 2 || steps.last().is_none_or(|v| *v < MIN_HZ) {
                 continue;
             }
-            let limit_hz = if path == OPP {
-                self.root
-                    .text(MTK, 16384)
-                    .ok()
-                    .and_then(|s| match mtk_ceiling(&s) {
-                        Ceiling::Index(id) => ids.iter().position(|v| *v == id).map(|i| steps[i]),
-                        _ => None,
-                    })
-            } else {
-                None
-            };
-            return Some(ObservedGpu {
-                hint: "opp".into(),
-                steps,
-                limit_hz,
-                current_hz: None,
-            });
+            let mut live=if path==OPP || path==MTK_GPU {
+                let limits=if path==OPP {self.root.text(MTK,16384).unwrap_or_default()} else {String::new()};
+                self.mtk_readings(path,&steps,&ids,&limits)
+            } else {Default::default()};
+            let mut hint="opp".to_owned();
+            if cached!="opp" {
+                if let Some(peer)=self.gpu_peer(cached,&steps) {
+                    hint=peer.hint;
+                    if let Some(hz)=peer.current_hz.filter(|v|steps.contains(v)) {
+                        if !live.suppress_clock {live.current=Some(hz);}
+                        live.asleep=false;live.inactive=false;
+                    }
+                    if path!=OPP || live.no_summary {live.limit=live.limit.or(peer.limit_hz);}
+                }
+            }
+            return Some(ObservedGpu {hint,steps,limit_hz:live.limit,current_hz:live.current,asleep:live.asleep,inactive:live.inactive});
         }
         None
     }
@@ -194,12 +211,34 @@ impl Engine {
             let current_hz = self.adreno_live_hz(steps[0]);
             return Some(ObservedGpu {
                 hint: "kgsl".into(),
+                asleep:false,inactive:false,
                 steps,
                 limit_hz,
                 current_hz,
             });
         }
         None
+    }
+
+    // Read-only cross-check. A level index is meaningful only if the original
+    // KGSL frequency list is strictly descending with the advertised count.
+    pub(super) fn kgsl_visible(&self,g:&super::GpuSnapshot,limit:Option<i64>)->Option<i64>{
+        let Some(d)=self.root.reader(KG).ok() else {return limit;};
+        let Ok(count)=d.number("num_pwrlevels") else {return limit;};
+        let raw=d.text("gpu_available_frequencies",8192).ok()?;
+        let exact=count==g.frequencies.len() as i64 && count>=2 && raw.split_ascii_whitespace()
+            .map(|v|decimal(v).ok()).eq(g.frequencies.iter().copied().map(Some));
+        if !exact {return if g.axis==super::GpuAxis::PwrLevel {None} else {limit};}
+        let mut cap=limit?;
+        for k in ["thermal_pwrlevel","max_pwrlevel"] {
+            if let Some(id)=crate::fs::optional(d.number(k)).ok()? {
+                cap=cap.min(*g.frequencies.get(usize::try_from(id).ok()?)?);
+            }
+        }
+        if let Ok(hz)=self.root.number(&format!("{KG}/gmu/dcvs/aggregated_max_gpuclk")) {
+            if g.frequencies.contains(&hz) {cap=cap.min(hz);}
+        }
+        Some(cap)
     }
 
     pub(super) fn adreno_live_hz(&self, peak: i64) -> Option<i64> {
@@ -235,15 +274,9 @@ impl Engine {
         if hint == "none" || self.journal.rows.iter().any(|r| !r.cpu && !r.obsolete()) {
             return None;
         }
-        if let Some(mut v) = self.indexed_display() {
-            if hint != "opp" {
-                if let Some(peer) = self.gpu_peer(hint, &v.steps) {
-                    v.hint = peer.hint;
-                    v.current_hz = peer.current_hz;
-                    v.limit_hz = v.limit_hz.or(peer.limit_hz);
-                }
-            }
-            return Some(v);
+        if let Some(v) = self.indexed_display(hint) {return Some(v);}
+        if hint!="kgsl" {
+            if let Some(v)=self.discover_devfreq(hint).ok().flatten(){return Some(v);}
         }
         if let Some(mut v) = self.kgsl_table() {
             if (v.limit_hz.is_none() || v.current_hz.is_none()) && hint != "kgsl" {
@@ -258,7 +291,7 @@ impl Engine {
             }
             return Some(v);
         }
-        self.discover_devfreq(hint).ok().flatten()
+        None
     }
 }
 

@@ -47,6 +47,10 @@ impl Report {
         r
     }
 
+    pub(super) fn applied_value(&self)->Option<i64>{
+        (self.submitted && self.device==Some(Status::Applied)).then_some(self.plan)
+    }
+
     fn progress(&self, actual: i64, result: &str) -> &'static str {
         match self.device {
             Some(Status::Floor | Status::Locked | Status::Rejected | Status::Unsupported) => "blocked",

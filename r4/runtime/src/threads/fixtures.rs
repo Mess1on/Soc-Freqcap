@@ -671,3 +671,26 @@ fn new_unattributed_return_invalidates_the_frozen_game_receipt() {
     LOST.set(None);
     r.worker.release(&r.p).unwrap();
 }
+
+#[test]
+fn negative_registry_restores_and_unrelated_focus_keeps_the_scheduled_scan(){
+    let mut r=Rig::new();
+    r.rules("dev.example|all|0-2\n");r.tick(1000);assert!(!r.worker.owned.is_empty());
+    r.put("data/system/packages.list","dev.other 10049 0\n");r.tick(3000);
+    assert!(r.worker.owned.is_empty());assert_eq!(affinity_get(501).unwrap(),Some(255));
+    let deadline=r.worker.next_scan;assert!(deadline>=5000);
+    r.input.package=Some("dev.unrelated".into());r.tick(3400);assert_eq!(r.worker.next_scan,deadline);
+    r.put("data/system/packages.list","dev.example 10046 0\n");
+    r.input.package=Some("dev.example".into());r.tick(3750);
+    assert_eq!(affinity_get(501).unwrap(),Some(7));
+    r.worker.release(&r.p).unwrap();
+}
+#[test]
+fn nonmatching_command_scratch_does_not_leak_a_prior_match(){
+    let mut r=Rig::new();r.rules("dev.example|all|0-2\n");
+    for bad in ["dev.ex", "", "dev.example:unlisted", &format!("dev.example\0{}","x".repeat(4097))] {
+        r.put("proc/500/cmdline",bad);r.worker.next_scan=0;r.tick(1000);assert!(r.worker.owned.is_empty());
+    }
+    r.put("proc/500/cmdline","dev.example\0ok");r.worker.next_scan=0;r.tick(1500);
+    assert_eq!(affinity_get(501).unwrap(),Some(7));r.worker.release(&r.p).unwrap();
+}

@@ -111,9 +111,14 @@ pub(super) struct Efficiency {
     usage_at: i64,
     recording:super::power_log::Session,
     first_value:bool,
+    pub(super) audit:Option<Box<super::audit::Audit>>,
     pub(super) shadow:super::shadow::Shadow,
+    pub(super) only_wait:bool,
     pub(super) eligible: bool,
     pub(super) window_frame: bool,
+    pub(super) pace:super::pace::Pace,
+    pub(super) dark_checks:u64,
+    pub(super) restore:(u64,u64,bool),
     pub(super) deferred:u64,
     coalesced: u64,
     pub(super) idle_axes: u16,
@@ -173,8 +178,11 @@ impl Efficiency {
         self.eco.boundary();
         self.idle_axes=0;
         self.eligible = false;
+        self.only_wait=false;
         self.window_frame=false;
+        self.pace.reset();
         self.shadow.reset();
+        if let Some(a)=self.audit.as_mut(){a.boundary();}
         for axis in &mut self.axes {
             axis.at = 0;
             axis.veto_count = 0;
@@ -219,6 +227,12 @@ impl Efficiency {
         let [forced,game,hint,mixed,home]=self.paths;
         let _=writeln!(extra,"eff_routes={forced},{game},{hint},{mixed},{home},{},{}",self.peak_checks,self.peak_submits);
         self.eco.render(extra);
+        let (stores,repeats,armed)=self.restore;
+        if stores!=0 || repeats!=0 || self.dark_checks!=0 {
+            let _=writeln!(extra,"eff_restore={stores},{repeats},{},{}",self.dark_checks,u8::from(armed));
+        }
+        let (deferred,vetoed)=self.pace.counts();
+        if deferred!=0 || vetoed!=0 {let _=writeln!(extra,"eff_pace={deferred},{vetoed}");}
         if out.len() > 8191 {
             out.truncate(start);
         }
@@ -311,7 +325,7 @@ fn usage_ms(which: i32) -> Option<u64> {
     Some(us(u.ru_utime)?.checked_add(us(u.ru_stime)?)? / 1000)
 }
 impl Daemon {
-    pub(super) fn allow_coalescing(&self, input: &Input, restoring: bool) -> bool {
+    pub(super) fn basic_window(&self, input: &Input, restoring: bool) -> bool {
         self.scene == Scene::Normal
             && self.action == ControlAction::Apply
             && self.failures == 0
@@ -335,7 +349,6 @@ impl Daemon {
             && !self.sleeping()
             && !self.threads.has_pending()
             && self.controls.offline() == 0
-            && !self.cfg.enabled("LIMITER")
             && self.random.iter().all(Option::is_none)
             && self.temporary.iter().all(Option::is_none)
             && !self.submitted.iter().any(|x| *x)
@@ -437,6 +450,9 @@ impl Daemon {
             let _=writeln!(text,"usage_id={id}\nusage_idle={},{}",(s.off_ms-t).max(0),(s.off_uah-q).max(0));
         }
         self.eff.by_app.render(&mut text);
+        if self.eff.audit.is_some() && self.permitted(p) {
+            if let Some(a)=self.eff.audit.as_mut(){a.publish(p,ts);}
+        }
         if text.len()<=48_256 && self.owner.alive(){let _=crate::lifecycle::write_atomic(&p.runtime,"usage.frame",text.as_bytes());}
         if self.eff.recording.due(ts,input.screen==Some(true)){self.archive_usage(p);}
     }

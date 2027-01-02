@@ -19,6 +19,44 @@ fn dir(id: u32) -> String {
     format!("{BASE}/cpufreq/policy{id}")
 }
 
+/// Only a negative scheduling hint *after* a CPU handback was submitted.
+/// Require the identical aggregate from every member of one confirmed policy;
+/// partial and duplicate rows, off-table values and ambiguous aliases fail.
+pub(super) fn same_release_vote(root:&Root,id:u32,current:i64,before:i64)->Option<u32> {
+    let d=root.reader(&dir(id)).ok()?;
+    let p=read_policy(&d,id).ok()?;
+    if p.hw_min<=0 || current<=p.hw_min || current>=before || before>p.hw_max
+        || !p.frequencies.contains(&current) || !p.frequencies.contains(&before)
+        || p.boost.contains(&current) || p.boost.contains(&before)
+        || !(p.hw_min..=current).contains(&d.number("scaling_min_freq").ok()?) {return None;}
+    let mut members=0u32;
+    for word in d.text("related_cpus",256).ok()?.split_ascii_whitespace(){
+        let (lo,hi)=word.split_once('-').unwrap_or((word,word));
+        let (lo,hi)=(decimal(lo).ok()?,decimal(hi).ok()?);
+        if lo>hi || !(0..16).contains(&lo) || !(0..16).contains(&hi){return None;}
+        for cpu in lo..=hi {
+            if members&(1<<cpu)!=0{return None;}
+            members|=1<<cpu;
+        }
+    }
+    if members!=p.members || members&(1<<id)==0 {return None;}
+    let mut found=false;
+    for path in MSM {
+        let Some(text)=optional(root.text(path,1023)).ok()? else {continue;};
+        let mut seen=0u32;
+        for field in text.split_ascii_whitespace() {
+            let (cpu,value)=field.split_once(':')?;
+            let cpu=decimal(cpu).ok()?;let value=decimal(value).ok()?;
+            if !(0..16).contains(&cpu) || seen&(1<<cpu)!=0 || !(0..=i32::MAX as i64).contains(&value) {return None;}
+            seen|=1<<cpu;
+            if members&(1<<cpu)!=0 && value!=current {return None;}
+        }
+        if seen&members!=members{return None;}
+        found=true;
+    }
+    found.then_some(members)
+}
+
 fn max_path(id: u32) -> String {
     format!("{BASE}/cpufreq/policy{id}/scaling_max_freq")
 }
@@ -170,6 +208,13 @@ impl Engine {
                 else if above == 1 && ladder.len() >= 4 { 1 } else { 2 };
         }
         Ok(policies)
+    }
+
+    /// Veto-only checkpoint. Never supplies values or permission to the writer.
+    pub fn cpu_bounds_match(&self,id:u32,lo:i64,hi:i64)->bool {
+        if id>=16 || lo<=0 || hi<=lo || hi>MAX {return false;}
+        let Ok(d)=self.root.reader(&dir(id)) else{return false;};
+        d.number("scaling_min_freq").ok()==Some(lo) && d.number("scaling_max_freq").ok()==Some(hi)
     }
 
     /// Optional AI floor input only. Not a substitute for the writer's fresh floor check.
@@ -664,6 +709,7 @@ impl Engine {
         let node=match initial.as_ref().ok().and_then(|d|d.identified("scaling_max_freq").ok()) {
             Some((_,Some(n))) if (1..=MAX).contains(&n.raw) => n,
             _ => {
+                self.tracks[index].interrupt();
                 self.samples[index] = None;
                 return Ok(Outcome::new(Status::Unconfirmed, 0, None));
             }
@@ -671,14 +717,16 @@ impl Engine {
         // Max + OPP/mask are from one pinned directory in this probe. The
         // separate writer still reopens the path and rechecks node + policy.
         let root_dir=initial?;
-        let p=read_policy(&root_dir,id)?;
+        let p=read_policy(&root_dir,id).inspect_err(|_|self.tracks[index].interrupt())?;
         if expected.is_some_and(|(plan,_)|!p.same_domain(plan)) {
+            self.tracks[index].interrupt();
             self.cpu_gate[index]="topology";
             return Ok(Outcome::new(Status::Rejected,0,Some(node.raw)));
         }
         let same_table=candidate_policy.as_ref().is_some_and(|old|old.same_domain(&p));
         let base = p.snap(target_khz).unwrap_or(0);
         if !self.can_apply()? {
+            self.tracks[index].interrupt();
             self.samples[index] = None;
             self.cpu_gate[index]="handoff";
             return Ok(Outcome::new(Status::Pending, base, Some(node.raw)));
@@ -686,20 +734,31 @@ impl Engine {
         let foreground=self.context.is_some() && !self.screen_off;
         let old=self.journal.get(&path);
         let late=old.is_some_and(|r|r.awaiting_readback(node) && now_ms()>=r.until);
-        let baseline=old.map_or(0,|r|r.before);
         let foreign=old.is_some_and(|r|r.id!=node.id || (r.wanted!=node.raw && !r.awaiting_readback(node)));
         let owner = self.sync(&path, node)?;
-        let external=foreground && self.tracks[index].observe(node,&p,foreign,
-            matches!(owner,super::Ownership::Confirmed), matches!(owner,super::Ownership::Pending) && !foreign,baseline);
-        if external {
+        // A changed effective value invalidates the old ownership in sync().
+        // Re-evaluate that very sample against the ordinary cap. Unconfirmed
+        // submissions and replacement inodes never authorize a new request.
+        let owned=matches!(owner,super::Ownership::Confirmed);
+        let mut changed=foreign;
+        if foreground {
             self.observed_max[index]=Some(node.raw);
-            self.cpu_gate[index]="cpu_external";
-            let status=match node.raw.cmp(&base){
-                std::cmp::Ordering::Less=>Status::Lower,
-                std::cmp::Ordering::Equal=>Status::Matched,
-                std::cmp::Ordering::Greater=>Status::Pending,
-            };
-            return Ok(Outcome::new(status,base,Some(node.raw)));
+            if matches!(owner,super::Ownership::Pending) {
+                self.tracks[index].interrupt();
+                self.cpu_gate[index]=if late {"readback_late"} else {"ownership"};
+                return Ok(Outcome::new(Status::Pending,base,Some(node.raw)));
+            }
+            let (guard,edge)=self.tracks[index].observe(node,&p,owned);
+            changed |= edge;
+            if guard || (changed && (park || trial.is_some())) {
+                self.cpu_gate[index]="cpu_external";
+                let status=match node.raw.cmp(&base){
+                    std::cmp::Ordering::Less=>Status::Lower,
+                    std::cmp::Ordering::Equal=>Status::Matched,
+                    std::cmp::Ordering::Greater=>Status::Pending,
+                };
+                return Ok(Outcome::new(status,base,Some(node.raw)));
+            }
         }
         if base == 0 || target_khz > MAX {
             self.samples[index] = None;
@@ -710,7 +769,6 @@ impl Engine {
             self.samples[index] = None;
             return Ok(Outcome::new(Status::Unconfirmed, 0, Some(node.raw)));
         }
-        let owned = matches!(owner, super::Ownership::Confirmed);
         if let Some((normal,guard))=trial {
             if !owned || node.raw!=normal || !self.settled(&path,node) || base!=target_khz
                 || !p.frequencies.contains(&normal) || p.snap(normal-1)!=Some(base)
@@ -722,6 +780,10 @@ impl Engine {
         let goal = plan::select(&p, node.raw, base, half_step,
                                 extra.filter(|_| owned && base == target_khz));
         let result = |s| Ok(Outcome::new(s, goal, Some(node.raw)));
+        if foreground && !owned && node.raw<=goal {
+            // Equality supplied by another owner is not a license to restore.
+            self.cpu_gate[index]=if node.raw<goal {"system_lower"} else {"system_equal"};
+        }
         if node.raw <= goal || matches!(owner, super::Ownership::Pending) {
             self.samples[index] = None;
             return result(if node.raw < goal { Status::Lower }
@@ -806,9 +868,15 @@ impl Engine {
         })?;
         let out=self.outcome(&path, node, goal, submitted, Some)?;
         if foreground && submitted {
-            self.tracks[index].written(node,&p,goal,out.actual);
-            if self.tracks[index].yielded {self.cpu_gate[index]="cpu_external";}
-            else if direct {self.cpu_gate[index]="baseline";}
+            self.tracks[index].written(node,&p,out.actual);
+            self.cpu_gate[index]=match out.status {
+                Status::Applied if direct && changed=>"recap",
+                Status::Applied if direct=>"baseline",
+                Status::Lower=>"system_lower",
+                Status::Pending=>"ownership",
+                Status::Unconfirmed=>"readback_changed",
+                _=>self.cpu_gate[index],
+            };
         }
         Ok(out)
     }

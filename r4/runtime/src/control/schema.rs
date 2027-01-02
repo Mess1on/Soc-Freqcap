@@ -50,6 +50,12 @@ pub(super) fn keys(include_governor: bool) -> Vec<String> {
 
 pub(super) fn cap(k: &str) -> bool { k == "GPU_PCT" || crate::config::KEYS.contains(&k) }
 
+// Keep the old schema slots so backup ordering and CLI key validation remain stable.
+// In R1 these are compatibility data, never authority for CPU floor requests.
+pub(super) fn legacy_min(k:&str)->bool {
+    matches!(k,"CPU_MIN_LOCK"|"MIN_WINDOW_STEPS"|"CPU_FLOOR_M"|"CPU_MIN_PCT_BIG"|
+        "CPU_MIN_PCT_MID2"|"CPU_MIN_PCT_MID"|"CPU_MIN_PCT_LITTLE")
+}
 pub(super) fn opt_in(k: &str) -> bool {
     k.starts_with("SCENE_") || matches!(k, "GPU_BOOST_OFF" | "BIG_OFFLINE" | "BIG_MIN" | "KERNEL_TUNE" |
         "KT_CPUSET" | "LIMITER" | "THREAD_ALLOC" | "THREAD_ALLOC_GAME" | "FAS_OBSERVE")

@@ -420,7 +420,15 @@ impl Threads {
             return Ok(());
         }
         let ids = registry::Registry::read(p, &packages)?;
+        // A rule list may describe hundreds of packages that are not installed.
+        // No match is possible. Let the ordinary empty-pass path restore stale
+        // leases; do not turn absence into a successful binding.
+        if !ids.any_registered() {
+            self.starts.clear();self.pass=Pass::default();return Ok(());
+        }
         let mut sessions = Vec::new();
+        use std::io::Read;
+        let mut command=Vec::with_capacity(4097);
         for entry in fs::read_dir(p.root.join("proc"))?.flatten() {
             let Some(pid) = entry
                 .file_name()
@@ -430,13 +438,15 @@ impl Threads {
             else {
                 continue;
             };
-            let Some(package) = read_cmdline(p, pid).ok().flatten() else {
-                continue;
-            };
-            if !packages.contains(package.as_str()) {
-                continue;
-            }
-            let Some(uid) = ids.lookup(&package) else {
+            // Borrow argv0 for negative matches. Keep the same length, UTF-8,
+            // freshness and no-follow rules as read_cmdline. Never use a UID
+            // or command cache to grant affinity or a game exemption.
+            command.clear();
+            let path=p.root.join(format!("proc/{pid}/cmdline"));
+            if crate::open_read(&path).and_then(|f|f.take(4097).read_to_end(&mut command)).is_err() || command.len()>4096 {continue;}
+            let Ok(package)=std::str::from_utf8(command.split(|b|*b==0).next().unwrap_or_default()) else {continue;};
+            if package.is_empty() || !packages.contains(package) {continue;}
+            let Some(uid) = ids.lookup(package) else {
                 continue;
             };
             if read_uid(p, pid, pid).ok().flatten() != Some(uid) {
@@ -449,7 +459,7 @@ impl Threads {
                 pid,
                 uid,
                 start: st.start,
-                package,
+                package:package.to_owned(),
             });
         }
         sessions.sort_by_key(|s| (input.package.as_ref() != Some(&s.package), s.pid));
@@ -837,8 +847,15 @@ impl Threads {
             .as_ref()
             .filter(|name| input.confirmed && self.focus.as_ref() != Some(*name))
         {
+            // Foreground is a discovery hint, not a reason to walk every
+            // process on *each unrelated* switch. If we have any requests,
+            // keep the immediate sweep for cpuset clipping and restoration.
+            let urgent=!self.owned.is_empty() || self.dirty || self.plan.is_none_or(|plan| {
+                let matches=|target:&str|crate::config::package(target)==name;
+                self.rules.packages().any(matches) || self.profile.packages(plan).any(matches)
+            });
             self.focus = Some(name.clone());
-            self.next_scan = 0;
+            if urgent {self.next_scan = 0;}
         }
         if self.pass.queue.is_empty() {
             if now < self.next_scan {

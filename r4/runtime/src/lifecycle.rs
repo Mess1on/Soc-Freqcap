@@ -41,7 +41,7 @@ pub(crate) fn runtime_identity(dir:&Path)->io::Result<(u64,u64)> {
     Ok((info.dev(), info.ino()))
 }
 pub fn write_atomic(dir:&Path,name:&str,data:&[u8])->io::Result<()> {
-    if !matches!(name,"cpu.yield"|"usage.ack"|"usage.reset"|"usage.frame"|"heartbeat"|"status"|"topology.saved"|"state"|"pause"|"cores.state"|"fas.last"|"controls.saved"|"affinity.saved"|"sleep.log"
+    if !matches!(name,"eco.frame"|"usage.ack"|"usage.reset"|"usage.frame"|"heartbeat"|"status"|"topology.saved"|"state"|"pause"|"cores.state"|"fas.last"|"controls.saved"|"affinity.saved"|"sleep.log"
         |"dsleep.log"|"dsleep.pid"|"ds_idle"|"ds_state"|"ds_snap.conf"|"ds_stats.conf"|"ds_wakes.conf"|"ds_white_miss"|"owner"|"pid") {
         return Err(fail("unsupported output"));
     }
@@ -136,7 +136,7 @@ pub fn clean_shutdown(owner:&Owner,engine:&mut Engine)->io::Result<()> {
     threads?;
     if !remaining.is_empty() || old_state(&owner.paths){return Err(fail("unconfirmed old requests; retained for recovery"));}
     if !owner.alive(){return Err(fail("lost singleton identity"));}
-    for path in [owner.paths.data.join("state"),owner.paths.status(),owner.paths.runtime.join("heartbeat")] {
+    for path in [owner.paths.data.join("state"),owner.paths.status(),owner.paths.runtime.join("heartbeat"),owner.paths.runtime.join("eco.frame")] {
         if path.symlink_metadata().is_ok_and(|s|s.is_file()) {fs::remove_file(path)?;}
     }
     Ok(())

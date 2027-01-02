@@ -106,6 +106,11 @@ impl CpuPlan {
     }
     pub fn forget_denial(&mut self) {self.denied=None; self.quiet=None;}
     pub fn retry_peak(&self,p:&Policy)->bool { self.denied==Some((p.members,p.hw_max)) }
+    /// A deadline that could fall within a normal poll + extension is a veto.
+    /// No change to the timing, entropy or ownership of an extra drop.
+    pub(super) fn clear_for_wait(&self,now:i64)->bool {
+        self.dwell.until==0 || (now>0 && self.dwell.until.saturating_sub(now)>1100)
+    }
     pub fn clear_dwell(&mut self) { self.dwell = RandomDrop::default(); }
 
     pub fn propose(&mut self, c: &Config, p: &Policy, goal: i64, now: i64,
@@ -142,8 +147,21 @@ impl CpuPlan {
             Status::Pending => self.retry_at = now.saturating_add(250),
             _ => {
                 self.failures = 0;
-                self.retry_at = if outcome.submitted { now.saturating_add(150) } else { 0 };
+                // A completed ordinary cap does not lock out a later vendor
+                // edge. Keep spacing for a user-selected partial ramp only.
+                self.retry_at = if outcome.submitted && outcome.target>self.goal {
+                    now.saturating_add(150)
+                } else { 0 };
             }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn additional_wait_may_not_cross_a_random_drop_deadline(){
+    let mut p=CpuPlan::default();assert!(p.clear_for_wait(500));
+    p.dwell.until=2500;
+    assert!(p.clear_for_wait(1300));assert!(!p.clear_for_wait(1400));assert!(!p.clear_for_wait(2500));
+    assert!(!p.clear_for_wait(2600));assert!(!p.clear_for_wait(0));
 }

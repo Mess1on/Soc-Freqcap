@@ -518,7 +518,8 @@ fn incomplete_scene_transaction_never_loads() -> io::Result<()> {
 #[test]
 fn optional_controls_require_consent_and_release_on_game_or_crash() -> io::Result<()> {
     let m=Mirror::new()?;
-    let boost="sys/class/kgsl/kgsl-3d0/dcvs_boost";
+    let boost="sys/class/kgsl/kgsl-3d0/min_pwrlevel";
+        m.put("sys/class/kgsl/kgsl-3d0/num_pwrlevels","3")?;
     let up=format!("{C}/policy0/walt/up_rate_limit_us");
     let cpu=|i|format!("sys/devices/system/cpu/cpu{i}/online");
     m.put("sys/devices/system/cpu/present","0-7")?;
@@ -526,7 +527,7 @@ fn optional_controls_require_consent_and_release_on_game_or_crash() -> io::Resul
     m.put(boost,"1")?;m.put(&up,"200")?;
     for i in [0,6,7]{m.put(&cpu(i),"1")?;}
     let legacy=format!("{CONF}KERNEL_TUNE=2\nGPU_BOOST_OFF=1\nBIG_OFFLINE=1\n");
-    let opt=format!("{legacy}R4_OPT_KERNEL_TUNE=1\nR4_OPT_GPU_BOOST_OFF=1\nR4_OPT_BIG_OFFLINE=1\n");
+    let opt=format!("{legacy}R4_OPT_KERNEL_TUNE=1\nR4_OPT_GPU_BOOST_OFF=1\nR4_OPT_GPU_FLOORS=1\nR4_OPT_BIG_OFFLINE=1\n");
     fs::write(m.0.config(),&legacy)?;
     let state=||[boost.to_owned(),up.clone(),cpu(0),cpu(6),cpu(7)].map(|f|fs::read_to_string(m.0.root.join(f)).unwrap().trim().to_string());
     let mut d=Daemon::claim(&m.0)?;
@@ -534,9 +535,11 @@ fn optional_controls_require_consent_and_release_on_game_or_crash() -> io::Resul
     contains_all(&s,&["r4_boost=1","r4_kernel=1","r4_offline=1"]);
     assert_eq!(state(),["1","200","1","1","1"]);
     fs::write(m.0.config(),&opt)?;
-    let s=m.tick(&mut d,"dev.daily",40)?;
+    let checking=m.tick(&mut d,"dev.daily",40)?;
+    contains_all(&checking,&["gbo=checking","gbo_detail=settling"]);
+    let s=m.tick(&mut d,"dev.daily",440)?;
     contains_all(&s,&["gbo=active","kt_active=1","r4_offline_state=offline"]);
-    assert_eq!(state(),["0","750","1","0","0"]);
+    assert_eq!(state(),["2","750","1","0","0"]);
     assert!(m.0.runtime.join("controls.saved").exists());
     drop(d);
     let mut d=Daemon::claim(&m.0)?;
@@ -675,19 +678,22 @@ fn limiter_rejects_next_opp_at_live_floor_without_ai() -> io::Result<()> {
 fn opt_in_offline_and_boost_hand_back_on_screen_off_full_and_stop() -> io::Result<()> {
     for exit in ["screen", "full", "stop", "camera", "disable"] {
         let m=Mirror::new()?;
-        let boost="sys/class/kgsl/kgsl-3d0/dcvs_boost";
+        let boost="sys/class/kgsl/kgsl-3d0/min_pwrlevel";
+        m.put("sys/class/kgsl/kgsl-3d0/num_pwrlevels","3")?;
         let online=|id|format!("sys/devices/system/cpu/cpu{id}/online");
         m.put("sys/devices/system/cpu/present","0-7")?;
         m.put("sys/devices/system/cpu/online","0-7")?;
         m.put(boost,"1")?;
         for id in [0,6,7] {m.put(&online(id),"1")?;}
-        let opt=format!("{CONF}GPU_BOOST_OFF=1\nR4_OPT_GPU_BOOST_OFF=1\nBIG_OFFLINE=1\nR4_OPT_BIG_OFFLINE=1\n");
+        let opt=format!("{CONF}GPU_BOOST_OFF=1\nR4_OPT_GPU_BOOST_OFF=1\nR4_OPT_GPU_FLOORS=1\nBIG_OFFLINE=1\nR4_OPT_BIG_OFFLINE=1\n");
         fs::write(m.0.config(),&opt)?;
         let mut d=Daemon::claim(&m.0)?;
-        let s=m.tick(&mut d,"dev.daily",10)?;
+        let first=m.tick(&mut d,"dev.daily",10)?;
+        contains_all(&first,&["gbo=checking","r4_offline_state=offline"]);
+        let s=m.tick(&mut d,"dev.daily",410)?;
         contains_all(&s,&["gbo=active","r4_offline_state=offline"]);
         let values=|| [boost.to_owned(),online(6),online(7)].map(|path|fs::read_to_string(m.0.root.join(path)).unwrap().trim().to_string());
-        assert_eq!(values(),["0","0","0"]);
+        assert_eq!(values(),["2","0","0"]);
         if exit!="stop" {
             if exit=="disable" {fs::write(m.0.config(),CONF)?;}
             let input=Input{now:mono_ms()+900,screen:Some(exit!="screen"),camera:exit=="camera",
@@ -716,15 +722,16 @@ fn random_external_cpumax_drop_waits_then_only_writes_max() -> io::Result<()> {
     let first=m.observe(&mut d,&mut s)?;
     contains_all(&first,&["state=normal","cpu_result_0=matched","cpu_result_6=matched"]);
     m.check("1900800","2112000","600000000");
-    // A platform raise cancels ownership. The same context may not fight it.
+    // A platform raise ends dwell; a fresh ordinary pass starts a new baseline.
     m.put(&format!("{C}/policy0/scaling_max_freq"),"3628800")?;
     m.put(&format!("{C}/policy6/scaling_max_freq"),"4608000")?;
     let raised=m.observe(&mut d,&mut s)?;
-    contains_all(&raised,&["cpu_goal_0=1900800","cpu_goal_6=2112000"]);
+    contains_all(&raised,&["cpu_goal_0=1900800","cpu_goal_6=2112000","cpu_submitted_0=1",
+        "cpu_submitted_6=1","cap_cpu_writes=4"]);
     std::thread::sleep(std::time::Duration::from_millis(220));
     let restored=m.observe(&mut d,&mut s)?;
-    contains_all(&restored,&["cpu_goal_0=1900800","cpu_goal_6=2112000","cpu_gate_0=cpu_external","cpu_gate_6=cpu_external","cap_cpu_writes=2"]);
-    m.check("3628800","4608000","600000000");
+    contains_all(&restored,&["cpu_goal_0=1900800","cpu_goal_6=2112000","cpu_result_0=matched","cpu_result_6=matched","cap_cpu_writes=4"]);
+    m.check("1900800","2112000","600000000");
     let switched=m.tick(&mut d,"dev.other",900)?;
     contains_all(&switched,&["cap_cpu_writes=4"]);
     m.check("1900800","2112000","600000000");
@@ -772,11 +779,14 @@ fn screen_off_does_not_create_new_half_step_or_random_write() -> io::Result<()> 
     }
     d.idle_once(&m.0,210)?; // GPU post-write guard uses the real monotonic clock.
     let wake=m.tick(&mut d,"dev.daily",120_350)?;
-    contains_all(&wake,&["cpu_result_0=pending","cpu_gate_0=cpu_external","cap_cpu_writes=2"]);
-    m.check("3628800","4608000","600000000");
-    let other=m.tick(&mut d,"dev.other",121_000)?;
-    contains_all(&other,&["cpu_result_0=pending","cap_cpu_writes=4"]);
+    contains_all(&wake,&["cpu_result_0=pending","cpu_gate_0=ramp","cpu_gate_6=ramp","cap_cpu_writes=4"]);
     m.check("2112000","2438400","600000000");
+    let other=m.tick(&mut d,"dev.other",121_000)?;
+    contains_all(&other,&["cpu_result_0=pending","cpu_plan_0=1996800","cpu_gate_0=ramp","cpu_result_6=matched","cap_cpu_writes=6"]);
+    m.check("1996800","2112000","600000000");
+    let stable=m.tick(&mut d,"dev.other",121_500)?;
+    contains_all(&stable,&["cpu_result_0=matched","cpu_result_6=matched","cap_cpu_writes=7"]);
+    m.check("1900800","2112000","600000000");
     assert!(d.finish()?.is_empty());
     m.check("3628800","4608000","900000000");
     Ok(())
@@ -963,10 +973,10 @@ fn evidence_never_blocks_hard_caps_or_reports_a_stale_success() -> io::Result<()
         }
         m.put(&format!("{C}/policy0/scaling_max_freq"), "3628800")?;
         let recap = daily_at(&m, &mut d, t+13_000)?;
-        contains_all(&recap, &["cpu_submitted_0=0", "cpu_gate_0=cpu_external", "cap_cpu_writes=2"]);
-        m.check("3628800", "2112000", "600000000");
+        contains_all(&recap, &["cpu_submitted_0=1", "cpu_gate_0=recap", "cap_cpu_writes=3"]);
+        m.check("1900800", "2112000", "600000000");
         let changed=m.tick_at(&mut d,"dev.other",t+14_000)?;
-        contains_all(&changed, &["cpu_submitted_0=1", "cpu_submitted_6=0", "cap_cpu_writes=3"]);
+        contains_all(&changed, &["cpu_submitted_0=0", "cpu_submitted_6=0", "cap_cpu_writes=3"]);
         m.check("1900800", "2112000", "600000000");
         assert!(d.finish()?.is_empty());
     }
@@ -1173,11 +1183,11 @@ fn strict_retraction_never_raises_an_external_lower_cap() -> io::Result<()> {
     m.check("1785600", "1977600", "600000000");
     m.put(&format!("{C}/policy6/scaling_max_freq"), "1632000")?;
     let s = load_at(&m, &mut d, t, 12, "dev.daily", 1 << 6)?;
-    contains_all(&s, &["rnd_policy_6=readback_pending"]);
+    contains_all(&s, &["rnd_policy_6=external_lower","cpu_gate_6=system_lower","cpu_submitted_6=0"]);
     m.check("1785600", "1632000", "600000000");
     m.put(&format!("{C}/policy6/scaling_max_freq"), "1977600")?;
     let s=load_at(&m, &mut d, t, 13, "dev.daily", 0)?;
-    contains_all(&s,&["cpu_gate_6=cpu_external"]);
+    contains_all(&s,&["cpu_gate_6=system_lower","cpu_submitted_6=0"]);
     m.check("1785600", "1977600", "600000000");
     assert!(d.finish()?.is_empty());
     // An external value equal to an abandoned trial cannot revive the old lease.
@@ -1711,20 +1721,186 @@ fn p9_released_game_dark_wait_does_not_need_a_second_service_query() -> io::Resu
 }
 
 #[test]
-fn external_yield_survives_restart_but_not_config_generation()->io::Result<()> {
+fn old_yield_file_never_locks_out_a_new_vendor_ceiling()->io::Result<()> {
     let m=Mirror::new()?;let at=mono_ms();
     let mut d=Daemon::claim(&m.0)?;
     daily_at(&m,&mut d,at)?;
     m.put(&format!("{C}/policy0/scaling_max_freq"),"2112000")?;
     let y=daily_at(&m,&mut d,at+500)?;
-    contains_all(&y,&["cpu_gate_0=cpu_external","cpu_submitted_0=0"]);
-    assert!(d.finish()?.is_empty());
+    contains_all(&y,&["cpu_gate_0=recap","cpu_submitted_0=1"]);
+    assert!(!m.0.runtime.join("cpu.yield").exists());
+    assert!(d.finish()?.is_empty());m.check("2112000","4608000","900000000");
+    m.put("dev/soc_freqcap/cpu.yield","1:65535\n")?;
     let mut d=Daemon::claim(&m.0)?;
     let y=daily_at(&m,&mut d,at+1100)?;
-    contains_all(&y,&["cpu_gate_0=cpu_external","cpu_submitted_0=0"]);
-    m.check("2112000","2112000","600000000");
+    contains_all(&y,&["cpu_gate_0=baseline","cpu_submitted_0=1"]);
+    m.check("1900800","2112000","600000000");
     fs::write(m.0.config(),format!("{CONF}# changed\n"))?;
     let y=daily_at(&m,&mut d,at+1700)?;
-    contains_all(&y,&["cpu_submitted_0=1"]);
+    contains_all(&y,&["cpu_submitted_0=0"]);
     assert!(d.finish()?.is_empty());m.check("2112000","4608000","900000000");Ok(())
+}
+
+// Synthetic 63-entry table with the PMX110 report's endpoints. The two live
+// numbers below are test inputs, NOT observations from the reporter's device.
+#[test]
+fn mtk_ppm_63_steps_and_unset_debug_are_independent_of_control()->io::Result<()> {
+    let m=Mirror::new()?;
+    let table:String=(0..63).map(|i|format!("[{i:02}] freq: {:7}, volt: 87500, vsram: 100000\n",1_820_000-26_000*i)).collect();
+    let limits="0 SEGMENT 100 0 62 1 1\n1 DEBUG 20 -1 -1 1 1\n";
+    m.put("proc/gpufreqv2/stack_working_opp_table",&table)?;
+    m.put("proc/gpufreqv2/limit_table",limits)?;
+    let path="proc/gpufreqv2/gpufreq_status";
+    let status="[GPU   OPP]      Index:  4, Freq: 1274000, Volt: 85800, Vsram: 90000\n[STACK OPP]      Index: 58, Freq:  312000, Volt: 75000, Vsram: 90000\n[STACK REALOPP]  FmeterFreq: 0, OutFreq: 987654\n[STACK Segment]  SegmentID: 0, WorkingOPPNum: 63, SignedOPPNum: 64\n[PPM Ceiling]    LimitIndex: 49, Limiter: 8, Priority: 2\n[PPM Floor]      LimitIndex: 62, Limiter: 0, Priority: 0\n[Power State]    PowerCount: 1, Active: 1, CG: 1\n";
+    let report=||crate::api_status::report_at(&m.0,&m.0.module,||100000);
+    let before=report()?;contains_all(&before,&["gpu_max=1820000000","gpu_limit_hz=0"]);assert!(!before.contains("gpu_cur_hz="));
+    m.put(path,status)?;
+    let sample=report()?;
+    contains_all(&sample,&["gpu_kind=MTK","gpu_limit_hz=546000000","gpu_cur_hz=312000000","gpu_max=1820000000"]);
+    assert_eq!(sample.lines().find_map(|l|l.strip_prefix("gpufreq=")).unwrap().split_ascii_whitespace().count(),63);
+    m.put(path,&status.replace("PowerCount: 1, Active: 1, CG: 1","PowerCount: 0, Active: 0, CG: 0"))?;
+    let asleep=report()?;assert!(!asleep.contains("gpu_cur_hz="));contains_all(&asleep,&["gpu_limit_hz=546000000"]);assert!(!asleep.contains("gpu_power_state="));
+    m.put(path,&status.replace("312000","338000"))?;assert!(!report()?.contains("gpu_cur_hz="));
+    m.put(path,&status.replace("WorkingOPPNum: 63","WorkingOPPNum: 61"))?;
+    let stale=report()?;assert!(!stale.contains("gpu_cur_hz="));contains_all(&stale,&["gpu_limit_hz=0"]);
+    m.put(path,status)?;
+    fs::remove_file(m.0.root.join("proc/gpufreqv2/limit_table"))?;
+    fs::remove_dir_all(m.0.root.join("sys/class/kgsl"))?;
+    contains_all(&report()?,&["gpu_observed_hz=1820000000","gpu_observed_limit_hz=546000000","gpu_cur_hz=312000000","gpu_ok=0"]);
+    Ok(())
+}
+
+#[test]
+fn dual_rail_sleep_uses_stack_ceiling_not_reference_clock_or_ged()->io::Result<()> {
+    let m=Mirror::new()?;
+    let table:String=(0..63).map(|i|format!("[{i:02}] freq: {:7}\n",1_820_000-26_000*i)).collect();
+    m.put("proc/gpufreqv2/stack_working_opp_table",&table)?;
+    m.put("proc/gpufreqv2/limit_table","0 SEGMENT 9 0 62 1 1\n1 DEBUG 8 -1 -1 1 1\n12 POWERHAL 2 0 62 1 1\n")?;
+    m.put("sys/kernel/ged/hal/current_freqency","65 69333\n")?;
+    let path="proc/gpufreqv2/gpufreq_status";
+    let status="[GPU   OPP] Index: 62, Freq: 26000\n[STACK OPP] Index: 62, Freq: 26000\n[STACK Segment] SegmentID: 3, WorkingOPPNum: 63, SignedOPPNum: 67\n[PPM Ceiling] LimitIndex: 0, Limiter: 0, Priority: 9\n[Power State] PowerCount: 0, Active: 0, CG: 0, MTCMOS: 0, BUCK: 0\n[Power State] Timestamp: 31200\n";
+    let report=||crate::api_status::report_at(&m.0,&m.0.module,||100000);
+    m.put(path,status)?;
+    let frame=report()?;
+    contains_all(&frame,&["gpu_limit_hz=1820000000","gpu_power_state=sample_idle","gpu_max=1820000000"]);
+    assert!(!frame.contains("gpu_cur_hz="));
+    for broken in [status.replacen("Freq: 26000","Freq: 338000",1),status.replace(", BUCK: 0",""),status.replace("Freq: 26000","Freq: 208000"),
+        format!("{status}[STACK REALOPP] FmeterFreq: 312000, OutFreq: 312000\n"),status.replace("Active: 0","Active: 1"),status.replace("PowerCount: 0","PowerCount: -1"),format!("{status}[Power State] PowerCount: 1\n")] {
+        m.put(path,&broken)?;
+        let out=report()?;assert!(!out.contains("gpu_power_state=") && !out.contains("gpu_cur_hz="));
+    }
+    m.put(path,&status.replace("PowerCount: 0","PowerCount: 1").replace("Freq: 26000","Freq: 208000").replace("LimitIndex: 0","LimitIndex: 53"))?;
+    let awake=report()?;
+    contains_all(&awake,&["gpu_cur_hz=208000000","gpu_limit_hz=442000000"]);
+    assert!(!awake.contains("gpu_power_state="));
+    Ok(())
+}
+
+#[test]
+fn smart_boost_keeps_normal_lease_and_never_reuses_old_boolean_grants()->io::Result<()> {
+    let m=Mirror::new()?;
+    let path="sys/class/kgsl/kgsl-3d0/min_pwrlevel";
+    m.put(path,"1")?;m.put("sys/class/kgsl/kgsl-3d0/num_pwrlevels","3")?;
+    let old=CONF.replace("STRATEGY=cap","STRATEGY=smart")+"GPU_BOOST_OFF=1\nR4_OPT_GPU_BOOST_OFF=1\n";
+    fs::write(m.0.config(),&old)?;
+    let mut d=Daemon::claim(&m.0)?;
+    let before=m.tick(&mut d,"dev.daily",0)?;
+    contains_all(&before,&["gbo=off","r4_boost_scene=1","gbo_src=kgsl"]);
+    assert_eq!(fs::read_to_string(m.0.root.join(path))?,"1");
+    fs::write(m.0.config(),format!("{old}R4_OPT_GPU_FLOORS=1\n"))?;
+    let checking=m.tick(&mut d,"dev.daily",400)?;
+    contains_all(&checking,&["gbo=checking"]);
+    for dt in [800,1200]{
+        let active=m.tick(&mut d,"dev.daily",dt)?;
+        contains_all(&active,&["gbo=active","gbo_detail=held"]);
+        assert_eq!(fs::read_to_string(m.0.root.join(path))?.trim(),"2");
+    }
+    let game=m.tick(&mut d,"dev.game",1400)?;contains_all(&game,&["gbo=off"]);
+    assert_eq!(fs::read_to_string(m.0.root.join(path))?.trim(),"1");
+    assert!(d.finish()?.is_empty());Ok(())
+}
+
+#[test]
+fn mtk_short_inactive_is_not_off_or_a_cached_clock()->io::Result<()> {
+    let m=Mirror::new()?;
+    m.put("proc/gpufreqv2/stack_working_opp_table","[00] freq: 1820000\n[48] freq: 572000\n[62] freq: 208000\n")?;
+    m.put("proc/gpufreqv2/limit_table","1 DEBUG 8 -1 -1 1 1\n")?;
+    let path="proc/gpufreqv2/gpufreq_status";
+    let frame="[GPU   OPP] Index: 48, Freq: 26000\n[STACK OPP] Index: 48, Freq: 26000\n[STACK REALOPP] FmeterFreq: 676000, OutFreq: 26000\n[PPM Ceiling] LimitIndex: 0, Limiter: 0\n[Power State] PowerCount: 1, Active: 0, CG: 1, MTCMOS: 0, BUCK: 0\n";
+    let report=||crate::api_status::report_at(&m.0,&m.0.module,||100000);
+    m.put(path,frame)?;
+    let state=report()?;contains_all(&state,&["gpu_power_state=sample_inactive","gpu_limit_hz=1820000000"]);
+    assert!(!state.contains("gpu_cur_hz="));
+    for bad in [frame.replace("OutFreq: 26000","OutFreq: 572000"),frame.replace("Freq: 26000","Freq: 572000"),frame.replace("CG: 1, ","")] {
+        m.put(path,&bad)?;let s=report()?;assert!(!s.contains("gpu_power_state=") && !s.contains("gpu_cur_hz="));
+    }
+    m.put(path,&frame.replace("Active: 0, CG: 1, MTCMOS: 0, BUCK: 0","Active: 1, CG: 2, MTCMOS: 1, BUCK: 1").replace("[STACK OPP] Index: 48, Freq: 26000","[STACK OPP] Index: 48, Freq: 572000"))?;
+    let active=report()?;assert!(!active.contains("gpu_power_state="));contains_all(&active,&["gpu_cur_hz=572000000"]);Ok(())
+}
+
+#[test]
+fn system_floor_changes_never_become_minimum_writes_or_restore_data()->io::Result<()>{
+    use std::os::unix::fs::MetadataExt;
+    let m=Mirror::kin()?;let dir=format!("{C}/policy0");
+    let floor=format!("{dir}/scaling_min_freq");
+    m.put(&format!("{dir}/cpuinfo_min_freq"),"300000")?;
+    m.put(&format!("{dir}/scaling_available_frequencies"),"300000 633600 787200 1900800 3628800")?;
+    m.put(&floor,"300000")?;
+    fs::write(m.0.config(),format!("{CONF}CPU_MIN_LOCK=1\nCPU_MIN_PCT_LITTLE=40\nMIN_WINDOW_STEPS=3\nCAP_MIN_FOLLOW=1\n"))?;
+    let mut d=Daemon::claim(&m.0)?;
+    for (i,v) in ["300000","633600","300000","633600","633600","300000"].into_iter().enumerate() {
+        let path=m.0.root.join(&floor);
+        fs::write(&path,v)?;
+        let stamp=||fs::metadata(&path).map(|m|(m.ino(),m.mtime(),m.mtime_nsec()));let before=stamp()?;
+        let s=m.tick(&mut d,if i==4 {"dev.full"} else {"dev.daily"},500*i as i64)?;
+        contains_all(&s,&["cpu_hw_min_khz_0=300000",&format!("cpu_min_khz_0={v}")]);
+        assert_eq!(fs::read_to_string(&path)?,v);assert_eq!(stamp()?,before);
+        assert!(!fs::read_to_string(m.0.runtime.join("caps.saved")).unwrap_or_default().contains("scaling_min_freq"));
+    }
+    assert!(d.finish()?.is_empty());assert_eq!(fs::read_to_string(m.0.root.join(floor))?,"300000");Ok(())
+}
+
+#[test]
+fn same_app_cpumax_follows_lower_never_claims_equal_and_recaps_each_raise()->io::Result<()> {
+    for smart in [false,true] {
+        let m=Mirror::new()?;let p=&m.0;
+        if smart {fs::write(p.config(),CONF.replace("STRATEGY=cap","STRATEGY=smart"))?;}
+        let path=format!("{C}/policy0/scaling_max_freq");
+        m.put(&path,"1536000")?;
+        // A high instantaneous Cur is not permission to submit a cap.
+        m.put(&format!("{C}/policy0/cpuinfo_cur_freq"),"3628800")?;
+        let mut d=Daemon::claim(p)?;let t=mono_ms();let mut submitted=0;
+        for (k,value) in [1536000,1900800,1996800,2112000,1536000,1900800,3628800,2112000].into_iter().enumerate() {
+            m.put(&path,&value.to_string())?;
+            let s=daily_at(&m,&mut d,t+50*k as i64)?;
+            let (gate,send)=match value.cmp(&1900800){
+                std::cmp::Ordering::Less=>("system_lower",0),std::cmp::Ordering::Equal=>("system_equal",0),
+                std::cmp::Ordering::Greater=>("recap",1),
+            };
+            contains_all(&s,&[&format!("cpu_gate_0={gate}"),&format!("cpu_submitted_0={send}"),"cpu_goal_0=1900800"]);
+            submitted+=send;
+            assert_eq!(fs::read_to_string(p.root.join(&path))?.trim(),value.min(1900800).to_string());
+            let s=daily_at(&m,&mut d,t+50*k as i64+5)?;
+            contains_all(&s,&["cpu_submitted_0=0",&format!("cap_cpu_writes={}",submitted+1)]);
+            assert_eq!(d.device().has_cpu_record(0),send!=0);
+        }
+        assert_eq!(submitted,4);assert!(d.finish()?.is_empty());
+        m.check("2112000","4608000","900000000");
+    }
+    Ok(())
+}
+
+#[test]
+fn external_raise_during_strict_trial_cancels_the_old_retraction()->io::Result<()> {
+    let m=random_mirror(true)?;
+    fs::write(m.0.config(),fs::read_to_string(m.0.config())?+"CPUMAX_RANDOM_EVIDENCE=1\n")?;
+    let mut d=Daemon::claim(&m.0)?;let t=mono_ms();
+    for i in 0..=11 {load_at(&m,&mut d,t,i,"dev.daily",0)?;}
+    m.check("1785600","1977600","600000000");
+    m.put(&format!("{C}/policy6/scaling_max_freq"),"2438400")?;
+    let s=load_at(&m,&mut d,t,12,"dev.daily",0)?;
+    contains_all(&s,&["cpu_submitted_6=1","cpu_gate_6=recap","cpu_max_khz_6=2112000"]);
+    let s=load_at(&m,&mut d,t,13,"dev.daily",1<<6)?;
+    contains_all(&s,&["cpu_submitted_6=0","cpu_result_6=matched"]);
+    assert!(d.finish()?.is_empty());m.check("3628800","2438400","900000000");Ok(())
 }

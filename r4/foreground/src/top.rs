@@ -161,6 +161,24 @@ impl Top {
             && !self.contains_game(game) && self.entries.iter().all(|(_,p)|
                 p.as_ref().is_some_and(|id|id.start.is_some_and(|v|v>0)))
     }
+    pub fn checkpoint(&self,app:&str,protected:&impl Fn(&str)->bool)->bool {
+        if self.source==Some(TASKS) || self.source.is_none() || self.mixed || package::home(app)
+            || package::auxiliary(app) || protected(app) {return false;}
+        let mut main=false;
+        for (_,entry) in &self.entries {
+            let Some(id)=entry else{return false;};
+            if id.start.is_none_or(|s|s==0){return false;}
+            if id.native || id.argv0.is_empty(){continue;}
+            let Some(pkg)=package::base(&id.argv0) else {return false;};
+            if package::home(pkg)||package::auxiliary(pkg)||protected(pkg)
+                || matches!(pkg,"com.tencent.mm"|"com.eg.android.AlipayGphone") || pkg.contains("camera") {return false;}
+            if id.argv0==pkg {
+                if main || pkg!=app {return false;}
+                main=true;
+            }
+        }
+        main
+    }
     fn classified(&self)->bool {
         self.entries.iter().all(|(_,p)|p.as_ref().is_some_and(|id| !id.native))
     }

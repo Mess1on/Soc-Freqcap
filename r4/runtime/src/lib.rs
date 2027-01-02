@@ -38,7 +38,7 @@ mod overrides;
 #[cfg(test)]
 mod integration;
 #[cfg(feature = "preview")]
-pub const VERSION: &str = "R1.0.1 Next";
+pub const VERSION: &str = "R1.0.2 Next";
 #[cfg(not(feature = "preview"))]
 pub const VERSION: &str = "2.6 R3 Down Only";
 
@@ -175,7 +175,11 @@ pub fn dispatch(p:&Paths,args:&[OsString])->Option<i32> {
     if cmd==b"reset-tx" {return Some(reset_tx::run(p,&args[1..]));}
     if cmd==b"ai-probe" {return Some(transaction::ai_probe(p,&args[1..]));}
     if matches!(cmd,b"label"|b"labels"|b"icon"|b"iconpath"|b"score") {return sf_resources::dispatch(args);}
-    if matches!(cmd,b"gpu_boost_info"|b"ktune_info") {
+    if cmd==b"gpu_boost_info" {
+        if args.len()!=1 {return Some(2);}
+        return Some(if io::stdout().lock().write_all(controls::Controls::boost_info(p).as_bytes()).is_ok(){0}else{3});
+    }
+    if cmd==b"ktune_info" {
         let argv=args.iter().map(|v|String::from_utf8_lossy(v.as_bytes()).into_owned()).collect::<Vec<_>>();
         return sf_diagnostics::dispatch(&argv,&p.root,&export::soc_name());
     }

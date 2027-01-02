@@ -158,3 +158,31 @@ fn independent_cpuset_is_local_and_preserves_the_selected_preset() {
     assert!(switched.contains("R4_OPT_KT_PRESETS=1\n"));
     assert!(execute(&["conf_set_many","R4_OPT_KT_PRESETS=1"],old.as_bytes()).is_err());
 }
+
+#[test]
+fn boost_floors_need_new_local_consent_and_never_survive_import(){
+    let raw="STRATEGY=smart\nGPU_BOOST_OFF=1\nR4_OPT_GPU_BOOST_OFF=1\n";
+    let enabled=|s:&str|crate::config::Config::parse(crate::config::Fields::parse(s)).enabled("GPU_BOOST_OFF");
+    assert!(!enabled(raw));assert!(call(&["conf_get"],raw).contains("GPU_BOOST_OFF=0\n"));
+    let s=call(&["conf_set_many","GPU_BOOST_OFF=1"],raw);
+    let cfg=s.strip_prefix("OK 1\n").unwrap();assert!(enabled(cfg));
+    assert!(call(&["conf_get"],cfg).contains("GPU_BOOST_OFF=1\n"));
+    assert!(!call(&["conf_export"],cfg).contains("R4_OPT_"));
+    for cmd in ["conf_set_many","conf_import_many"] {
+        let s=call(&[cmd,if cmd=="conf_set_many"{"GPU_BOOST_OFF=0"}else{"GPU_BOOST_OFF=1"}],cfg);
+        assert!(!enabled(&s));assert!(!s.contains("R4_OPT_GPU_FLOORS=1"));
+    }
+}
+
+#[test]
+fn retired_floor_knobs_are_not_write_permissions(){
+    let raw="STRATEGY=cap\nCPU_MIN_LOCK=1\nCPU_MIN_PCT_LITTLE=35\nMIN_WINDOW_STEPS=3\n";
+    let view=call(&["conf_get"],raw);
+    for name in ["CPU_MIN_LOCK","CPU_MIN_PCT_LITTLE","MIN_WINDOW_STEPS","CPU_FLOOR_M"] {
+        assert!(view.lines().any(|v|v==format!("{name}=0")));
+        assert!(execute(&["conf_set",name,"1"],raw.as_bytes()).is_err());
+        assert!(!call(&["conf_export"],raw).contains(name));
+    }
+    let out=call(&["conf_import_many","CPU_MIN_LOCK=1","CPU_MIN_PCT_LITTLE=60","GPU_PCT=45"],"STRATEGY=cap\n");
+    assert!(out.starts_with("OK 1\n") && !out.contains("CPU_MIN") && out.contains("GPU_PCT=45"));
+}

@@ -13,6 +13,7 @@ const LIMIT: usize = 8191;
 
 pub(super) struct Cpu {
     unchanged:bool,
+    hw_min:i64,
     id: u32,
     pub state: CpuSnapshot,
     pub goal: i64,
@@ -20,6 +21,13 @@ pub(super) struct Cpu {
     gate: &'static str,
     reason: Option<&'static str>,
     report: Report,
+}
+#[cfg(test)]
+impl Cpu {
+    pub(super) fn audit_test(id:u32,goal:i64)->Self {
+        Self{id,goal,hw_min:300000,unchanged:true,state:CpuSnapshot{id,min_khz:Some(384000),max_khz:Some(goal),cur_khz:Some(goal)},
+            result:"matched",gate:"matched",reason:None,report:Report::default()}
+    }
 }
 struct Gpu {
     goal: i64,
@@ -116,7 +124,6 @@ impl Daemon {
                 self.eff.missing(id);
             }
         }
-        let refused=self.e.refused_axes();
         for (p, state) in policies.iter().zip(states) {
             let id = p.id as usize;
             let active = active && self.controls.offline() & p.members == 0;
@@ -128,12 +135,18 @@ impl Daemon {
                 (true, "lower") if max <= 0 || max >= goal => "unconfirmed",
                 (_, result) => result,
             };
-            let gate = if active && refused & (1<<id)!=0 {"cpu_external"}
-                else {self.e.cpu_gate(id as u32)};
+            let gate = self.e.cpu_gate(id as u32);
             // Always export a diagnostic reason. A missing gate means this policy
             // was not reached by the device write path in this frame, not success.
-            let gate = if gate == "-" {
+            let gate = if !active {"inactive"}
+            else if result=="unconfirmed" && matches!(gate,"system_equal"|"system_lower"|"recap"|"baseline") {
+                "readback_changed"
+            } else if self.submitted[id] && result=="pending" && max>goal
+                && self.cfg.cpumax_half_step && self.cpu[id].applied_value()==Some(max) {
+                "ramp"
+            } else if gate == "-" {
                 match result {
+                    "pending" if self.submitted[id] => "ownership",
                     "pending" => "not_attempted",
                     "matched" => "matched",
                     "inactive" => "inactive",
@@ -185,6 +198,7 @@ impl Daemon {
             });
             rows.push(Cpu {
                 unchanged:before==Some(max),
+                hw_min:p.hw_min,
                 id: p.id,
                 state,
                 goal,
@@ -253,18 +267,51 @@ impl Daemon {
         let kin = self.sample_kin(paths, input, &policies, &rows, gpu.as_ref(), blocked);
         self.eff.deferred=self.e.fqm_deferred();
         self.eff.queries=sf_foreground::query_costs();
+        self.eff.restore=self.e.restore_cost();
         let journal=self.e.owns_gpu_request();
         self.eff.observe(observed,daily_metrics && active && self.action==ControlAction::Apply,16,super::efficiency::Evidence{
             goal,effective:measured,result,gate:"-",members:gpu_backend,journal,
             confirmed:journal && measured==goal && gpu_held,
         });
-        self.eff.eligible=daily_metrics && self.allow_coalescing(input,restoring) && journal_ok;
-        self.eff.window_frame=self.eff.eligible && input.source=="window" && input.overlay_valid
-            && !self.cfg.cpumax_half_step && self.cfg.cpumax_random_drop_pct==0
+        use super::audit::Block;
+        let basic=daily_metrics && journal_ok && self.basic_window(input,restoring);
+        let limiter=self.cfg.enabled("LIMITER");
+        self.eff.eligible=basic && !limiter;
+        // Never merge a notification because of this exception. Only the
+        // ordinary deadline can be extended, and only after fresh checks.
+        self.eff.only_wait=basic && limiter && self.cfg.cpumax_random_drop_pct==0 && self.cfg.fields.on("LIMITER_APPS",true)
+            && !self.cfg.cpumax_half_step && !rows.is_empty() && policies.len()==rows.len()
+            && policies.iter().zip(&rows).all(|(p,r)|p.id==r.state.id && super::pace::wide_only(p,r.goal));
+        let plain_window=self.eff.eligible && input.source=="window" && input.overlay_valid
+            && !self.cfg.cpumax_half_step
             && !self.submitted[16] && matches!(result,"matched"|"lower"|"inactive")
             && !matches!(input.frame.category, Some(0|5));
+        self.eff.window_frame=plain_window && self.cfg.cpumax_random_drop_pct==0;
         let age=observed.saturating_sub(input.now);
         #[cfg(test)] let age=paths.replay_age_ms.unwrap_or(age);
+        // Eligibility only for a timer extension. Use the bounds we already
+        // read, never turn this data into an actuator or a cached focus.
+        let idle_only=self.eff.only_wait && input.source=="window" && input.overlay_valid
+            && !self.submitted[16] && matches!(result,"matched"|"lower"|"inactive") && !matches!(input.frame.category,Some(0|5));
+        let mut why=if !daily_metrics || !active || input.source!="window" || !input.overlay_valid {Block::Protected}
+            else if !journal_ok {Block::Recovery}
+            else if self.submitted.iter().any(|x|*x) {Block::Submitted}
+            else if self.cfg.fields.get("PROBE_CADENCE")!=Some("1") {Block::Disabled}
+            else if limiter && !idle_only {Block::Trial}
+            else if !(plain_window || idle_only) {Block::Conflict}
+            else if rows.is_empty() || rows.len()>4 {Block::Table}
+            else {self.pace_reason(input,age)};
+        if why==Block::Ready {
+            let mut bounds=[(0,0);16];
+            let ok=rows.iter().all(|r| {
+                let (Some(lo),Some(hi))=(r.state.min_khz,r.state.max_khz) else{return false};
+                bounds[r.id as usize]=(lo,hi);
+                r.hw_min>0 && lo>=r.hw_min && lo<hi && r.goal>0 && hi<=r.goal && matches!(r.result,"matched"|"lower")
+            });
+            self.eff.pace.record(observed,bounds,measured,ok);
+            if !ok {why=Block::Floor;} else if !self.can_checkpoint(){why=Block::First;}
+        } else {self.eff.pace.reset();}
+        if let Some(a)=self.eff.audit.as_mut(){a.pace(why);}
         if self.scene==Scene::Normal && self.action==ControlAction::Apply {
             let mut alerts=self.events.armed;
             let safe=self.eff.eligible && input.overlay_valid && !self.cfg.cpumax_half_step
@@ -319,6 +366,25 @@ impl Daemon {
             && sample.measured_ms.is_some_and(|t| t>0 && (0..=6000).contains(&now_boot.saturating_sub(t)));
         self.eff.eco.pairing.observe(input,&policies,&rows,measured,natural && !self.cfg.cpumax_half_step && self.cfg.cpumax_random_drop_pct==0);
         self.eff.shadow.observe(paths,input,&policies,&rows,settled,gate);
+        if let Some(a)=self.eff.audit.as_mut(){
+            // An observation cannot publish any information to the control path.
+            let block=if !daily_metrics || self.cfg.fields.get("STRATEGY")!=Some("cap") || self.cfg.smart || !input.overlay_valid || input.frame.ai!=[0;3]
+                || !matches!(input.frame.category,Some(2..=4)) || input.frame.screen_off || input.frame.dynamic_delta!=0
+                || input.package.as_deref().is_none_or(|app| self.cfg.has_app_mode(app)
+                    || self.cfg.members.get(crate::config::package(app)).copied()!=input.frame.category) || !matches!(input.source.as_str(),"top"|"window")
+                || !matches!(input.frame.mode,Mode::Global) || sample.stat_power!="on" {Some(Block::Protected)}
+            else if !active || !journal_ok || self.retry_handoff || !matches!(self.action,ControlAction::Apply) {Some(Block::Recovery)}
+            else if self.submitted.iter().any(|x|*x) {Some(Block::Submitted)}
+            else if self.cfg.cpumax_random_drop_pct>0 {Some(Block::Random)}
+            else if self.cfg.cpumax_half_step || self.cfg.enabled("BIG_OFFLINE") || self.cfg.enabled("BIG_MIN") {Some(Block::Conflict)}
+            else if self.cfg.fields.on("LIMITER",false) && !limiter {Some(Block::Unauthorized)}
+            else if limiter || self.temporary.iter().any(Option::is_some) {Some(Block::Trial)}
+            else if self.cfg.enabled("GPU_BOOST_OFF") || self.cfg.enabled("THREAD_ALLOC")
+                || self.cfg.enabled("THREAD_ALLOC_GAME") || self.cfg.scene_limits(input).is_some()
+                || matches!(result,"pending"|"unconfirmed"|"invalid") {Some(Block::Conflict)}
+            else {gate.map(|x|match x {"missing"=>Block::Stale,"conflict"=>Block::Conflict,_=>Block::Protected})};
+            a.observe(paths,input,&policies,&rows,settled,block,&self.eff.eco.map);
+        }
         let gpu = Gpu {
             goal,
             request,
@@ -547,7 +613,13 @@ impl Receipt<'_> {
         if out.len() > LIMIT {
             out.truncate(legacy_len);
         } else {
+            let start=out.len();
             self.eff.render(&mut out);
+            if out.len()==start {return out;}
+            for row in &self.rows {
+                if row.hw_min>0 {let _=writeln!(out,"cpu_hw_min_khz_{}={}",row.id,row.hw_min);}
+            }
+            if out.len()>LIMIT {out.truncate(start);}
         }
         out
     }

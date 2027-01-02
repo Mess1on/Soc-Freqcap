@@ -157,7 +157,7 @@ pub(super) struct EnergyMap {
 /// Fingerprint of everything a cached curve was derived from. A changed
 /// topology, member set, OPP list, boost list or hardware range invalidates
 /// the old verification instead of reusing it.
-fn shape(p: &Policy) -> u64 {
+pub(super) fn shape(p: &Policy) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     let mut mix = |v: u64| {
         h ^= v;
@@ -264,6 +264,17 @@ impl EnergyMap {
         }
         let pick = suggest(&slot.curve, base_khz, 0);
         Some(pick != base_khz && pick == next_khz)
+    }
+
+    // Observed decrease in basis points, not joules or permission to lower a cap.
+    pub(super) fn comparison(&self,id:u32,base:i64,next:i64)->Option<(i64,i64)>{
+        let c=&self.slots.iter().find(|x|x.id==id)?.curve;
+        if c.status!=Status::Ready {return None;}
+        let pair=c.points.windows(2).find(|w|w[1].khz==base && w[0].khz==next)?;
+        let (hi,lo)=(pair[1],pair[0]);
+        if hi.skip || lo.skip || hi.perf<=0 || hi.cost==0 {return None;}
+        let loss=|a:i128,b:i128|i64::try_from((a-b)*10000/a).ok();
+        Some((loss(hi.perf.into(),lo.perf.into())?,loss(hi.cost.into(),lo.cost.into())?))
     }
 
     /// Bit `id` is set for each policy whose curve passed every check.
@@ -420,7 +431,7 @@ fn check_dir(path: &Path) -> bool {
 /// middle of a path is rejected just like a symlinked final component, so a
 /// rewritten tree can never redirect a node read. Relative paths, `.` and
 /// `..` are refused outright.
-fn strict_dir(path: &Path) -> bool {
+pub(super) fn strict_dir(path: &Path) -> bool {
     use std::path::Component;
     if !path.is_absolute() || path == Path::new("/") {
         return false;
@@ -1857,5 +1868,38 @@ mod tests {
             .em_root
             .as_deref()
             .is_some_and(|p| p.starts_with(&tree.root)));
+    }
+
+    #[test]
+    fn audit_separates_wide_and_ordinary_intervals_without_a_device_writer() {
+        use crate::daemon::{audit::{Audit,Block}, Input,receipt::Cpu};
+        let (tree,pols)=sm8750("passive");
+        let paths=crate::Paths::at(&tree.root);
+        let mut map=EnergyMap::default();map.refresh(&tree.root,&pols,T0);
+        assert_eq!(map.ready_mask(),65);
+        let mut x=Input::default();x.sample.temperature_milli=35000;x.sample.psi_total_us=Some(0);
+        x.sample.psi_pct=0;x.sample.power_mw=900;
+        for (base,why) in [(1996800,"wide"),(2400000,"ready")] {
+            let mut a=Audit::default();
+            let rows=[Cpu::audit_test(0,base),Cpu::audit_test(6,1689600)];
+            for i in 0..=12 {
+                x.now=1000+500*i;
+                tree.put("proc/stat",&(0..8).map(|n|format!("cpu{n} {} 0 0 {}\n",4*i,46*i)).collect::<String>());
+                let tis=pols[0].frequencies.iter().map(|k|format!("{k} {}\n",if *k==base {50*i} else {0})).collect::<String>();
+                tree.put("sys/devices/system/cpu/cpufreq/policy0/stats/time_in_state",&tis);
+                a.observe(&paths,&x,&pols,&rows,1,None,&map);
+            }
+            let r=a.test_record();
+            println!("{base}: {r}");
+            assert!(r.contains(&format!("audit_reason={why}\n")),"{r}");
+            assert!(r.contains(if why=="wide"{"audit_axis_0=3,0,2000,0"}else{"audit_axis_0=3,2000,0,0"}));
+            assert!(r.contains("audit_model_bp="));
+            x.now+=500;a.observe(&paths,&x,&pols,&rows,1,Some(Block::Pressure),&map);
+            let r=a.test_record();assert!(r.contains("audit_reason=pressure") && !r.contains("audit_current="));
+            assert!(r.lines().any(|s|s.starts_with("audit_axis_0=") && s.ends_with(",1")));
+            x.now+=500;a.observe(&paths,&x,&pols,&rows,0,None,&map);
+            assert!(a.test_record().contains("audit_reason=unowned"));
+            assert!(!paths.runtime.exists() && !paths.cpus().join("cpufreq/policy0/scaling_max_freq").exists());
+        }
     }
 }

@@ -129,6 +129,9 @@ fn gauge_mj(previous: &Observation, current: &Observation, dt: i64) -> Option<u6
 
 pub(crate) struct Meter {
     anchor: Option<Observation>,
+    // Last timestamp, even during a coarse counter plateau. A clock reset
+    // must never look like a valid interval from the older energy anchor.
+    seen_at: Option<i64>,
     on_ms: u64,
     off_ms: u64,
     on_mj: u64,
@@ -139,7 +142,7 @@ pub(crate) struct Meter {
 
 impl Default for Meter {
     fn default() -> Self {
-        Self { anchor: None, on_ms: 0, off_ms: 0, on_mj: 0, off_mj: 0, gaps: 0, state: "warmup" }
+        Self { anchor: None, seen_at: None, on_ms: 0, off_ms: 0, on_mj: 0, off_mj: 0, gaps: 0, state: "warmup" }
     }
 }
 
@@ -161,7 +164,7 @@ impl Meter {
         self.state=previous.state;self.gaps=previous.gaps;self.gap();
     }
     pub(crate) fn gap(&mut self) {
-        self.anchor = None;
+        self.anchor = None;self.seen_at=None;
         if self.state != "gap" { self.gaps = self.gaps.saturating_add(1); }
         self.state = "gap";
     }
@@ -193,6 +196,8 @@ impl Meter {
         let observation = Observation {
             now, phase, unit, power_mw, voltage_uv, charge_uah,
         };
+        if now<=0 {self.gap();return;}
+        let last=self.seen_at.replace(now);
         let Some(previous) = self.anchor.replace(observation) else {
             self.state = match phase {
                 Phase::On | Phase::Off if observation.measurable() => "warmup",
@@ -231,7 +236,7 @@ impl Meter {
             return;
         }
         let dt = observation.now.saturating_sub(previous.now);
-        if dt <= 0 {
+        if dt <= 0 || last.is_some_and(|t|now<=t) {
             self.gaps = self.gaps.saturating_add(1);
             self.state = "gap";
             return;
@@ -248,6 +253,18 @@ impl Meter {
             self.state = "gap";
             return;
         }
+        if phase==Phase::Off && gauge_ok && previous.charge_uah==observation.charge_uah {
+            // No gauge tick yet: neither a zero-energy interval nor a gap.
+            // Keep the original start until a *positive* delta closes it.
+            // Reject stale counters instead of stitching across a long gap.
+            if dt>600_000 {
+                self.gaps=self.gaps.saturating_add(1);self.state="gap";
+            } else {
+                self.anchor=Some(previous);
+                self.state="warmup";
+            }
+            return;
+        }
         let energy = match phase {
             Phase::On => {
                 if power_ok {
@@ -260,7 +277,9 @@ impl Meter {
             }
             Phase::Off => {
                 if gauge_ok {
-                    gauge_mj(&previous, &observation, dt)
+                    let since_last=now.saturating_sub(last.unwrap_or(previous.now));
+                    if dt>600_000 && previous.now!=last.unwrap_or(previous.now) {None}
+                    else {gauge_mj(&previous,&observation,since_last)}
                 } else if power_ok && dt <= MAX_TRAPEZOID_MS {
                     trapezoid_mj(&previous, &observation, dt)
                 } else {
@@ -579,6 +598,43 @@ mod tests {
                    ("off", 5000, 10000, 5000, 10000, 3));
     }
 
+    #[test]
+    fn coarse_standby_meter_waits_for_a_tick_and_counts_the_whole_window() {
+        let mut m=Meter::default();
+        for sec in [1,7,13,19,25,31,37,43] {
+            m.observe(sec*1000,Phase::Off,MeterUnit::Milliamps,Some(-60),Some(4_366_000),Some(4_270_000));
+            assert_eq!((m.off_ms,m.off_mj,m.gaps,m.state),(0,0,0,"warmup"));
+        }
+        m.observe(51000,Phase::Off,MeterUnit::Milliamps,Some(-60),Some(4_366_000),Some(4_268_000));
+        assert_eq!((m.off_ms,m.off_mj,m.gaps,m.state),(50000,31435,0,"off"));
+        m.observe(57000,Phase::Off,MeterUnit::Milliamps,Some(-60),Some(4_366_000),Some(4_268_000));
+        assert_eq!((m.off_ms,m.off_mj,m.gaps),(50000,31435,0));
+        m.observe(59000,Phase::Charging,MeterUnit::Milliamps,None,None,None);
+        m.observe(63000,Phase::Off,MeterUnit::Milliamps,Some(-60),Some(4_366_000),Some(4_266_000));
+        assert_eq!((m.off_ms,m.off_mj,m.gaps),(50000,31435,2));
+    }
+    #[test]
+    fn a_stale_or_broken_plateau_does_not_turn_into_cheap_energy(){
+        for reason in ["rewind","clock-zero","jump","increase","unit","missing","expired","break","old"] {
+            let mut m=Meter::default();
+            let mut sample=|t,unit,voltage,q|m.observe(t,Phase::Off,unit,Some(-200),voltage,q);
+            let unit=MeterUnit::Milliamps;
+            let v=Some(4_000_000);let q=Some(4_500_000);
+            sample(1000,unit,v,q);sample(100000,unit,v,q);
+            match reason {
+                "rewind"=>sample(99000,unit,v,Some(4_499_000)),
+                "clock-zero"=>sample(0,unit,v,Some(4_499_000)),
+                "jump"=>sample(105000,unit,v,Some(4_470_000)),
+                "increase"=>sample(105000,unit,v,Some(4_501_000)),
+                "unit"=>sample(105000,MeterUnit::Microamps,v,Some(4_499_000)),
+                "missing"=>sample(105000,unit,None,None),
+                "expired"=>sample(602000,unit,v,q),
+                "old"=>sample(602000,unit,v,Some(4_499_000)),
+                _=>{m.gap();m.observe(105000,Phase::Off,unit,Some(-200),v,Some(4_499_000));}
+            }
+            assert_eq!((m.off_ms,m.off_mj,m.gaps),(0,0,1),"{reason}");
+        }
+    }
     #[test]
     fn meter_gauge_differential_covers_standby_and_rejects_jumps() {
         let mut m = Meter::default();

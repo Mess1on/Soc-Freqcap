@@ -73,7 +73,7 @@ impl Sampler {
         let off=focus.screen_on==Some(false);
         let ts=elapsed_ms();
         let boot=boot_window(p,c,ts);
-        // Corroborated fullscreen content behind a floating Scene panel can
+        // Corroborated fullscreen content behind a floating monitor panel can
         // run its own policy, never end a game hold or authorize user edits.
         let underlay=focus.source=="underlay" && !gaming;
         let game=c.is_game(name);
@@ -151,6 +151,7 @@ impl Sampler {
         d.watch_panel(panel);
         d.watch_hint(p,valid && input.screen==Some(true) && self.foreground.has_hint());
         d.sampled(p,&input,valid)?;
+        if changed || !valid || new_generation || verify_idle {d.cancel_pace();}
         if valid {d.publish_usage(p,ts,&input);}
         if d.current_scene()==Scene::Recovery {return Ok(500);}
         // Budget from start to start, not a full sleep after several window queries.
@@ -195,13 +196,16 @@ pub(crate) fn run(p:&Paths)->io::Result<()> {
             let deadline=elapsed_ms().saturating_add(i64::from(delay));
             let mut left=delay;
             let mut merged=false;
+            let mut extended=false;
             while !daemon.stopping() {
                 let part=left.min(if daemon.active_trial(){280}else{1600});
                 let sleeping=daemon.sleeping();
                 let wakes=daemon.wake_count();
+                let lost=daemon.event_loss();
                 let mask=daemon.idle_mask(p,part)?;
                 let edge=daemon.foreground_edge();
-                if edge==Some(true){sampler.foreground.invalidate();sampler.strict_edge=true;break;}
+                if edge==Some(true){daemon.cancel_pace();sampler.foreground.invalidate();sampler.strict_edge=true;break;}
+                if wakes!=daemon.wake_count() || lost!=daemon.event_loss() || mask!=0 {daemon.cancel_pace();}
                 if daemon.active_trial() {break;}
                 // A single-domain early signal can only be merged up to the
                 // *original* 350 ms deadline. A second event always goes full.
@@ -217,12 +221,34 @@ pub(crate) fn run(p:&Paths)->io::Result<()> {
                     sampler.sleep_events.observe(p,None,false);
                     break;
                 }
+                // Recheck at the original 350 ms mark. On a quiet frame, only
+                // extend the poll; no query, sensor integration or actuator may
+                // run using old focus. Any event ends this second slice early.
+                if delay==350 && !extended && !merged && !sleeping && mask==0 && edge.is_none()
+                    && wakes==daemon.wake_count() && lost==daemon.event_loss() && !daemon.stopping()
+                    && daemon.can_checkpoint() && elapsed_ms()>=deadline
+                    && daemon.defer_window(p,&sampler.foreground,mono_ms()) {
+                    extended=true;merged=true;
+                    left=deadline.saturating_add(i64::from(crate::daemon::pace::EXTRA))
+                        .saturating_sub(elapsed_ms()).clamp(0,i64::from(crate::daemon::pace::EXTRA)) as i32;
+                    if left>0 {continue;}
+                }
                 if delay<=1600 || daemon.stopping() {break;}
                 // Deep sleep must exit on power even with CHG_UNCAP disabled.
                 // Reuse this sample for the cap patrol rather than probing twice.
                 let plugged=sf_sensors::charging_now(&p.root);
                 if plugged!=Some(false) {sampler.sensors.interrupt_meter();}
                 if plugged==Some(true) {sampler.sleep_events.observe(p,Some(false),true);}
+                // Do not postpone a first restore. Only the one confirmed,
+                // previously submitted and still externally tied CPU row can
+                // take this shortcut. No previous screen value grants work.
+                if !sleeping && !daemon.stopping() && mask==0 && edge.is_none()
+                    && wakes==daemon.wake_count() && lost==daemon.event_loss()
+                    && daemon.repeat_checkpoint(p,plugged,&sampler.foreground) {
+                    left=(deadline-elapsed_ms()).clamp(0,i64::from(left-part)) as i32;
+                    if left==0 {break;}
+                    continue;
+                }
                 if daemon.patrol_due(p,plugged) || daemon.idle_changed(p) {break;}
                 // Sleep prevention is never weakened. Only an already released
                 // machine can avoid the full RPC on *intermediate* wait slices.

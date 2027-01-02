@@ -4,6 +4,7 @@ use crate::{Engine, Outcome, Ownership, Row, Status};
 use std::io;
 
 mod discovery;
+mod telemetry;
 pub use discovery::ObservedGpu;
 
 const LIMIT: i64 = 10_000_000_000;
@@ -96,6 +97,15 @@ pub struct GpuSnapshot {
     pub min_hz: Option<i64>,
     /// Selected limit axis, not an instantaneous clock or combined QoS vote.
     pub max_hz: Option<i64>,
+}
+
+pub struct GpuUi {
+    pub gpu:GpuSnapshot,
+    pub limit_hz:Option<i64>,
+    pub current_hz:Option<i64>,
+    pub hint:Option<String>,
+    pub asleep:bool,
+    pub inactive:bool,
 }
 
 impl GpuSnapshot {
@@ -419,28 +429,38 @@ impl Engine {
     /// optional for display, not for probing control capability. No table or
     /// index guess, and no competing fallback when a combined line is invalid.
     pub fn gpu_display(&self) -> io::Result<Option<(GpuSnapshot, Option<i64>)>> {
+        Ok(self.gpu_ui("none")?.map(|v|(v.gpu,v.limit_hz)))
+    }
+
+    /// Foreground display only. Never expose PPM or a peer as an actuator.
+    pub fn gpu_ui(&self,hint:&str)->io::Result<Option<GpuUi>> {
         if !self.journal.rows.iter().any(|r| !r.cpu && !r.obsolete())
             && self.root.exists(MTK)? && self.root.exists(OPP)? {
             let (freq, idx) = mtk_table(&self.root.text(OPP, 16383)?, false)?;
             let text = self.root.text(MTK, 16383)?;
-            let summary = mtk_ceiling(&text);
+            let live=self.mtk_readings(OPP,&freq,&idx,&text);
             let (raw, floor) = match mtk_row(&text) {
                 Ok(row) => row,
-                Err(_) if matches!(summary, Ceiling::Index(_)) => (-1, -1),
+                Err(_) if live.limit.is_some() => (-1, -1),
                 Err(e) => return Err(e),
             };
-            let mut g = snapshot(MTK, freq, idx, raw, None)?;
-            g.min_hz = g.decode(floor);
-            let limit = match summary {
-                Ceiling::Index(index) => g.decode(index),
-                Ceiling::Unusable => None,
-                Ceiling::Absent => g.max_hz,
-            };
-            return Ok(Some((g, limit)));
+            let mut gpu = snapshot(MTK, freq, idx, raw, None)?;
+            gpu.min_hz = gpu.decode(floor);
+            let peer=self.gpu_peer(hint,&gpu.frequencies);
+            let clock=peer.as_ref().and_then(|v|v.current_hz).filter(|v|gpu.frequencies.contains(v));
+            let asleep=live.asleep && clock.is_none();
+            let current_hz=if live.suppress_clock {None} else {clock.or(live.current)};
+            let limit_hz=if live.no_summary {peer.as_ref().and_then(|v|v.limit_hz).or(gpu.max_hz)} else {live.limit};
+            return Ok(Some(GpuUi{gpu,limit_hz,current_hz,hint:peer.map(|v|v.hint),asleep,inactive:live.inactive && clock.is_none()}));
         }
-        Ok(self.gpu()?.map(|g| {
-            let limit = g.max_hz.filter(|hz| (1..=g.hw_max).contains(hz));
-            (g, limit)
+        Ok(self.gpu()?.map(|gpu| {
+            let mut limit_hz = gpu.max_hz.filter(|hz| (1..=gpu.hw_max).contains(hz));
+            if gpu.path.contains("kgsl") || (gpu.path==CLOCK && self.root.exists(PWR).unwrap_or(false)) {
+                limit_hz=self.kgsl_visible(&gpu,limit_hz);
+            }
+            let peer=if gpu.axis==GpuAxis::Ged {self.gpu_peer(hint,&gpu.frequencies)} else {None};
+            let current_hz=if gpu.axis==GpuAxis::Ged {peer.as_ref().and_then(|v|v.current_hz)} else {self.gpu_cur_hz(&gpu)};
+            GpuUi{gpu,limit_hz,current_hz,hint:peer.map(|v|v.hint),asleep:false,inactive:false}
         }))
     }
 

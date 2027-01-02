@@ -1067,7 +1067,7 @@ fn changed_table_must_revoke_both_negative_paths() -> io::Result<()> {
 #[test]
 fn foreground_baseline_is_the_live_max_not_peak_or_history()->io::Result<()> {
     let f=Fixture::cpu()?; let mut e=f.engine()?;
-    e.foreground_context(1,0);
+    e.foreground_context(1);
     f.put(MSM,"6:4396800 7:4396800")?;
     f.put("proc/oplus_freqreq_monitor/fqm_enable","enabled=1")?;
     let p=e.topology()?.remove(1);
@@ -1082,7 +1082,7 @@ fn foreground_baseline_is_the_live_max_not_peak_or_history()->io::Result<()> {
 #[test]
 fn foreground_rechecks_identity_and_consent_after_intent()->io::Result<()> {
     let f=Fixture::cpu()?; let mut e=f.engine()?;
-    e.foreground_context(1,0);
+    e.foreground_context(1);
     let mut p=e.topology()?.remove(1);
     let permit=||!f.0.join(JOURNAL).exists();
     assert_eq!(e.foreground_patrol(&p,2438400,false,None,&permit)?.status,Status::Rejected);
@@ -1095,9 +1095,9 @@ fn foreground_rechecks_identity_and_consent_after_intent()->io::Result<()> {
 #[test]
 fn bottom_guard_needs_two_more_equal_full_samples_even_across_contexts()->io::Result<()> {
     let f=Fixture::cpu()?;let mut e=f.engine()?;
-    f.put(MAX0,"384000")?;e.foreground_context(101,0);
+    f.put(MAX0,"384000")?;e.foreground_context(101);
     assert!(!e.apply_cpu(0,1900800)?.submitted);
-    e.foreground_context(102,0);f.put(MAX0,"3628800")?;
+    e.foreground_context(102);f.put(MAX0,"3628800")?;
     assert!(!e.apply_cpu(0,1900800)?.submitted);
     assert!(!e.apply_cpu(0,1900800)?.submitted);
     assert!(e.apply_cpu(0,1900800)?.submitted);
@@ -1105,16 +1105,135 @@ fn bottom_guard_needs_two_more_equal_full_samples_even_across_contexts()->io::Re
 }
 
 #[test]
-fn changed_baseline_or_replaced_node_never_renews_in_same_context()->io::Result<()> {
+fn changed_max_recaps_but_replacement_needs_a_fresh_sample()->io::Result<()> {
     for replaced in [false,true] {
-        let f=Fixture::cpu()?;let mut e=f.engine()?;e.foreground_context(1,0);
+        let f=Fixture::cpu()?;let mut e=f.engine()?;e.foreground_context(1);
         assert!(e.apply_cpu(6,2112000)?.submitted);
         if replaced {fs::rename(f.0.join(MAX6),f.0.join("prior"))?;}
         f.put(MAX6,"3398400")?;
-        for goal in [2112000,2438400,2112000]{assert!(!e.apply_cpu(6,goal)?.submitted);}
-        assert_eq!(e.cpu_gate(6),"cpu_external");assert!(!e.has_cpu_record(6));
-        e.foreground_context(2,0);assert!(e.apply_cpu(6,2112000)?.submitted);
+        if replaced {
+            assert!(!e.apply_cpu(6,2112000)?.submitted);
+            assert!(!e.has_cpu_record(6));assert_eq!(f.read(MAX6)?,"3398400");
+        }
+        assert!(e.apply_cpu(6,2112000)?.submitted);
+        assert_eq!(f.read(MAX6)?.trim(),"2112000");
+        assert!(!e.apply_cpu(6,2112000)?.submitted);
         assert!(e.handoff()?.is_empty());assert_eq!(f.read(MAX6)?.trim(),"3398400");
     }
     Ok(())
+}
+
+#[test]
+fn repeated_same_context_obeys_fresh_vendor_max_and_does_not_restore_abandoned_caps()->io::Result<()>{
+    let f=Fixture::cpu()?;let mut e=f.engine()?;e.foreground_context(1);
+    let p=e.topology()?.remove(0);let min=MAX0.replace("max_freq","min_freq");
+    for value in [1536000,1900800,2227200,1996800,1900800,1536000,1900800,2112000,1536000] {
+        f.put(MAX0,&value.to_string())?;
+        let o=e.foreground_patrol(&p,1900800,false,None,&||true)?;
+        assert_eq!(o.submitted,value>1900800);
+        assert_eq!(o.actual,Some(value.min(1900800)));
+        assert_eq!(f.read(MAX0)?.trim(),value.min(1900800).to_string());
+        if value<1900800 {assert_eq!(e.cpu_gate(0),"system_lower");assert!(!e.has_cpu_record(0));}
+        if value>1900800 {assert!(e.frame_receipt(0,value,1900800));}
+        for _ in 0..3 {assert!(!e.foreground_patrol(&p,1900800,false,None,&||true)?.submitted);}
+    }
+    assert_eq!(f.read(&min)?.trim(),"787200");
+    assert!(e.handoff()?.is_empty());assert_eq!(f.read(MAX0)?,"1536000");
+    Ok(())
+}
+
+#[test]
+fn live_floor_recovery_below_previous_peak_can_recap_a_legal_opp()->io::Result<()> {
+    let f=Fixture::cpu()?;let mut e=f.engine()?;e.foreground_context(1);
+    let min=MAX0.replace("max_freq","min_freq");
+    f.put(&min,"384000")?;f.put(MAX0,"384000")?;
+    assert!(!e.apply_cpu(0,1900800)?.submitted);
+    for v in [2227200,2227200,2112000,2112000]{
+        f.put(MAX0,&v.to_string())?;assert!(!e.apply_cpu(0,1900800)?.submitted);
+    }
+    assert!(e.apply_cpu(0,1900800)?.submitted);
+    assert!(e.handoff()?.is_empty());assert_eq!(f.read(MAX0)?.trim(),"2112000");
+    assert_eq!(f.read(&min)?,"384000");Ok(())
+}
+
+#[test]
+fn lower_racing_a_new_vendor_baseline_cancels_the_prepared_recap()->io::Result<()> {
+    let f=Fixture::cpu()?;let mut e=f.engine()?;e.foreground_context(1);
+    let p=e.topology()?.remove(0);
+    assert!(e.foreground_patrol(&p,1900800,false,None,&||true)?.submitted);
+    f.put(MAX0,"2227200")?;
+    let calls=std::cell::Cell::new(0);
+    let permit=||{calls.set(calls.get()+1);if calls.get()==2 {f.put(MAX0,"1536000").unwrap();}true};
+    let out=e.foreground_patrol(&p,1900800,false,None,&permit)?;
+    assert_eq!(calls.get(),2);assert!(!out.submitted);assert!(!e.has_cpu_record(0));
+    assert!(e.handoff()?.is_empty());assert_eq!(f.read(MAX0)?,"1536000");Ok(())
+}
+
+#[test]
+fn target_change_does_not_mistake_clock_or_boost_for_regular_max()->io::Result<()> {
+    let f=Fixture::cpu()?;let mut e=f.engine()?;e.foreground_context(9);
+    let p=e.topology()?.remove(1);
+    f.put(MAX6,"2112000")?;
+    f.put(&MAX6.replace("scaling_max","cpuinfo_cur"),"4608000")?;
+    let o=e.foreground_patrol(&p,2112000,false,None,&||true)?;
+    assert_eq!(o.status,Status::Matched);assert!(!o.submitted);assert_eq!(e.cpu_gate(6),"system_equal");
+    assert!(!e.has_cpu_record(6));
+    f.put(MAX6,"3398400")?;f.put(MIN6,"2112000")?;
+    assert_eq!(e.foreground_patrol(&p,2112000,false,None,&||true)?.status,Status::Floor);
+    f.put(MIN6,"883200")?;assert!(e.foreground_patrol(&p,2112000,false,None,&||true)?.submitted);
+    assert!(e.handoff()?.is_empty());assert_eq!(f.read(MAX6)?.trim(),"3398400");Ok(())
+}
+
+#[test]
+fn mtk_read_only_stack_power_and_conflicts()->io::Result<()> {
+    let f=Fixture::new()?;
+    let table="proc/gpufreqv2/stack_working_opp_table";
+    let status="proc/gpufreqv2/gpufreq_status";
+    let limit="proc/gpufreqv2/limit_table";
+    let row="1 DEBUG 20 -1 -1 0 0\n";
+    let text="[GPU   OPP] Index: 7, Freq: 999000, Volt: 3\n[STACK OPP] Index: 7, Freq: 546000, Volt: 3\n[PPM Ceiling] LimitIndex: 2, Limiter: 7, Priority: 5\n";
+    f.put(table,"[00] freq: 1820000, volt: 5\n[02] freq: 1380000, volt: 4\n[07] freq: 546000, volt: 3\n")?;
+    f.put(limit,row)?;f.put(status,text)?;
+    let mut e=f.engine()?;
+    let ui=e.gpu_ui("none")?.unwrap();
+    assert_eq!((ui.limit_hz,ui.current_hz),(Some(1380000000),Some(546000000)));
+    assert_eq!(ui.gpu.max_hz,None);assert_eq!(e.gpu()?.unwrap().max_hz,None);
+    assert_eq!(e.apply_gpu(442000000)?.status,Status::Unsupported);
+    assert_eq!(f.read(limit)?,row);assert!(!f.0.join(JOURNAL).exists());
+    for bad in [text.replace("LimitIndex: 2","LimitIndex: 1"),text.replace("LimitIndex: 2","LimitIndex: -1"),
+        text.replace("STACK OPP","GPU OPP"),format!("{text}[PPM Ceiling] LimitIndex: 0, Limiter: 0\n")] {
+        f.put(status,&bad)?;assert_eq!(e.gpu_display()?.unwrap().1,None);
+    }
+    f.put(status,text)?;f.put(limit,&format!("{row}current_ceiling: 0\n"))?;
+    assert_eq!(e.gpu_display()?.unwrap().1,None);
+    f.put(limit,row)?;f.put(status,&text.replace("Freq: 546000","Freq: 546000000"))?;
+    assert_eq!(e.gpu_ui("")?.unwrap().current_hz,Some(546000000));
+    Ok(())
+}
+
+#[test]
+fn generic_devfreq_name_is_verified_without_accepting_a_bus_or_stale_hint()->io::Result<()> {
+    let f=Fixture::new()?;let e=f.engine()?;
+    for name in ["gpu-ddr","gpu_bw","abc.memlat","gpu-busmon","devfreq2"] {
+        let d=format!("sys/class/devfreq/{name}");
+        for (k,v) in [("name","10000000.panthor"),("available_frequencies","200000000 500000000 800000000"),("max_freq","500000000"),("cur_freq","200000000")] {
+            f.put(&format!("{d}/{k}"),v)?;
+        }
+        if name!="devfreq2" {assert!(e.gpu_observe(name).is_none());}
+    }
+    let v=e.gpu_observe("").unwrap();assert_eq!(v.hint,"devfreq2");assert_eq!(v.current_hz,Some(200000000));
+    f.put("sys/class/devfreq/devfreq2/name","mfg-bus")?;assert!(e.gpu_observe("devfreq2").is_none());
+    Ok(())
+}
+#[test]
+fn kgsl_thermal_and_gmu_readbacks_do_not_change_the_control_axis()->io::Result<()> {
+    let f=Fixture::new()?;
+    for (k,v) in [("num_pwrlevels","4"),("gpu_available_frequencies","900000000 600000000 400000000 200000000"),("gpuclk","200000000"),("max_gpuclk","900000000"),("max_pwrlevel","0"),("thermal_pwrlevel","1"),("gmu/dcvs/aggregated_max_gpuclk","400000000")] {
+        f.put(&format!("{KGSL}/{k}"),v)?;
+    }
+    let e=f.engine()?;let v=e.gpu_ui("")?.unwrap();assert_eq!(v.limit_hz,Some(400000000));assert_eq!(v.current_hz,Some(200000000));
+    assert_eq!(v.gpu.max_hz,Some(900000000));
+    f.put(&format!("{KGSL}/gmu/dcvs/aggregated_max_gpuclk"),"999")?;
+    assert_eq!(e.gpu_ui("")?.unwrap().limit_hz,Some(600000000));
+    assert!(!f.0.join(JOURNAL).exists());Ok(())
 }

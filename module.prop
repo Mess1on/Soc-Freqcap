@@ -1,6 +1,6 @@
 id=soc_freqcap
 name=Soc智能限频
-version=R1.0.1 Next
+version=R1.0.2 Next
 versionCode=2601231
 author=梦笙Mess1on & Ktwo
 description=按应用和使用场景调节各 CPU 簇与 GPU 的频率上限，支持固定限频、智能调度、游戏帧感调频、线程分配和自动深度睡眠。

@@ -1,61 +1,60 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-//! Normal foreground only. This memory can veto a write but never authorizes
-//! restoration. The baseline and all authority stay in caps.saved.
-use super::{Engine,Id,Node,Policy};
+//! Foreground comparisons use the current Max, not a cached vendor baseline.
+//! This memory can veto a sample or label a change. It cannot authorize a
+//! write, supply a restoration value, or suspend a policy for an entire app.
+use super::{Engine, Id, Node, Policy};
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Track {
-    last: Option<(Id,i64,u32)>,
-    pub(crate) yielded: bool,
-    bottom: i64,
+    last: Option<(Id, i64, u32)>,
+    bottom: bool,
     recovery: u8,
 }
+
 impl Track {
-    pub(super) fn observe(&mut self, node:Node, p:&Policy, external:bool, owned:bool, waiting:bool, baseline:i64)->bool {
-        let key=(node.id,node.raw,p.members);
-        if waiting {return false;}
-        let changed=external || (!owned && self.last.is_some_and(|v|v!=key));
-        self.last=Some(key);
-        if changed {self.yielded=true;self.recovery=0;}
-        if !owned && node.raw<=p.hw_min {
-            if self.bottom==0 {
-                self.bottom=if baseline>p.hw_min {baseline} else {p.frequencies.last().copied().unwrap_or(p.hw_max)};
-            }
-            self.yielded=true;
-            self.recovery=0;
-        } else if self.bottom>0 {
-            if changed || owned || node.raw<self.bottom {self.recovery=0;}
-            else {
-                self.recovery+=1;
-                if self.recovery>=2 {*self=Self{last:Some(key),..Self::default()};}
-            }
-        }
-        self.yielded || self.bottom>0
+    pub(crate) fn interrupt(&mut self) {
+        self.last = None;
+        self.recovery = 0;
     }
-    pub(super) fn written(&mut self,node:Node,p:&Policy,target:i64,actual:Option<i64>){
-        if let Some(value)=actual {
-            if value!=node.raw && value!=target {self.yielded=true;}
-            self.last=Some((node.id,value,p.members));
+
+    /// Return (veto, observed value change). A transient hardware-floor clamp
+    /// must really have ended, but a legal, stable sub-peak is also a recovery.
+    pub(super) fn observe(&mut self, node: Node, p: &Policy, owned: bool) -> (bool, bool) {
+        let key = (node.id, node.raw, p.members);
+        let previous = self.last.replace(key);
+        let changed = previous.is_some_and(|old| old != key);
+        let replaced = previous.is_some_and(|(id, _, mask)| id != node.id || mask != p.members);
+        if !owned && node.raw <= p.hw_min {
+            self.bottom = true;
+            self.recovery = 0;
+        } else if self.bottom {
+            if previous != Some(key) || owned || !p.frequencies.contains(&node.raw)
+                || p.boost.contains(&node.raw) || node.raw > p.hw_max {
+                self.recovery = 0;
+            } else {
+                self.recovery += 1;
+                if self.recovery >= 2 {
+                    self.bottom = false;
+                    self.recovery = 0;
+                }
+            }
         }
+        (self.bottom || replaced, changed && !owned)
+    }
+    pub(super) fn written(&mut self, node: Node, p: &Policy, actual: Option<i64>) {
+        self.last = actual.map(|v| (node.id, v, p.members));
+        self.recovery = 0;
     }
 }
 impl Engine {
-    /// Changes to demand, temperature and retry clocks are NOT new contexts.
-    /// Flag persisted by the caller is refusal-only. No saved value is used as
-    /// a goal or attributed to an owner by this code.
-    pub fn foreground_context(&mut self,key:u64,refused:u16)->bool {
-        if self.context==Some(key) {return false;}
-        self.context=Some(key);
-        for (i,t) in self.tracks.iter_mut().enumerate(){
-            t.yielded=refused & (1<<i)!=0 || t.bottom>0;
-        }
+    /// Context changes reset dwell/observations, not the hardware floor guard.
+    pub fn foreground_context(&mut self, key: u64) -> bool {
+        if self.context == Some(key) { return false; }
+        self.context = Some(key);
         self.reset_cpu_observations();
         true
     }
-    pub fn refused_axes(&self)->u16 {
-        self.tracks.iter().enumerate().fold(0,|v,(i,t)| v | (u16::from(t.yielded)<<i))
-    }
-    pub(crate) fn forget_positions(&mut self){
-        for t in &mut self.tracks {t.last=None;t.recovery=0;}
+    pub(crate) fn forget_positions(&mut self) {
+        for t in &mut self.tracks { t.interrupt(); }
     }
 }

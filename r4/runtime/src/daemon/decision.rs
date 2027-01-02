@@ -182,9 +182,13 @@ impl Selector {
             GameIntent::Enter
         };
         let daily = scene == Scene::Normal && !old.retry && foreground && !cfg.smart;
-        let apply = Apply::new(cfg, input, daily);
+        let mut apply = Apply::new(cfg, input, daily);
+        let boost = foreground && !old.retry && !input.frame.screen_off && scene==Scene::Normal
+            && cfg.enabled("GPU_BOOST_OFF") && input.package.as_deref().is_some_and(|n|!cfg.is_game(n));
+        apply.boost=boost;
+        apply.controls_run |= boost;
         // Keep a smart scene override between frames (no core offline pulse).
-        let keep = loaded && scene == Scene::Normal && cfg.smart && apply.scene_core != 0;
+        let keep = loaded && scene == Scene::Normal && cfg.smart && (apply.scene_core != 0 || boost);
         let gated_switch =
             cfg.cpumax_random_evidence == RandomEvidence::Required && !old.same_session;
         let reset_dwell = scene != Scene::Normal
@@ -221,6 +225,7 @@ impl Decision {
 pub(super) struct Apply {
     pub scene_core: u8,
     pub controls_run: bool,
+    pub boost:bool,
     pub smart_override: bool,
     pub limiter: bool,
     pub eligible: bool,
@@ -244,6 +249,7 @@ impl Apply {
             gpu_pct: limit.map_or(0, |r| i32::from(r.pct[4])),
             eligible: !input.frame.camera && !input.frame.screen_off,
             limiter: daily && cfg.enabled("LIMITER") && cfg.fields.on("LIMITER_APPS", true),
+            boost:false,
             controls_run: daily
                 || matches!(input.frame.mode, Mode::Target { .. })
                 || (cfg.smart && scene_core != 0),

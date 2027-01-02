@@ -60,7 +60,7 @@ pub(super) fn allowed(key: &str) -> bool {
         | "learn_gen" | "learn_note" | "learn_observations" | "learn_origin" | "learn_progress"
         | "learn_rate" | "learn_sessions" | "learning_weight" | "lim" | "liml0" | "liml1"
         | "liml2" | "limt0" | "limt1" | "limt2" | "lmsrc" | "lmwant" | "lmwhy" | "lrn" | "min_control"
-        | "ntier" | "pid" | "prime" | "psi" | "psib" | "psifrz" | "psiv" | "pw" | "r4_boost"
+        | "ntier" | "pid" | "prime" | "psi" | "psib" | "psifrz" | "psiv" | "pw" | "r4_boost" | "r4_boost_scene"
         | "r4_cpuset" | "r4_fas" | "r4_kernel" | "r4_limiter" | "r4_min" | "r4_min_state"
         | "r4_offline" | "r4_offline_state" | "r4_scene" | "r4_threads" | "reason" | "relief"
         | "rnd_ev" | "rnd_why" | "scene_category" | "scene_core" | "scene_stage" | "screen"
@@ -78,7 +78,7 @@ pub(super) fn allowed(key: &str) -> bool {
         | "temp" | "th" | "tick" | "walt_cap_active" | "walt_cap_pending"
     ) || ["cpu_plan_", "cpu_device_", "cpu_submitted_", "cpu_convergence_", "cpu_goal_", "cpu_result_", "cpu_cap"]
         .iter().any(|p| numbered(key, p))
-        || matches!(key, "eff_pair"|"eff_eco"|"eff_watch"|"eff_daily"|"eff_routes"|"eff_observer"|"eff_shadow"|"eff_energy"|"eff_cost"|"eff_events"|"eff_axis_16"|"eff_query_0"|"eff_query_1"|"eff_query_2"|"eff_query_3")
+        || matches!(key, "eff_pair"|"eff_restore"|"eff_pace"|"eff_eco"|"eff_watch"|"eff_daily"|"eff_routes"|"eff_observer"|"eff_shadow"|"eff_energy"|"eff_cost"|"eff_events"|"eff_axis_16"|"eff_query_0"|"eff_query_1"|"eff_query_2"|"eff_query_3")
         || ["eff_axis_", "cpu_gate_", "drift_cpu_", "rnd_policy_"].iter().any(|p| {
             key.strip_prefix(p).is_some_and(|n| matches!(n.as_bytes(), [b'0'..=b'9'] | [b'1', b'0'..=b'5']))
         })

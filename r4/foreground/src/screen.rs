@@ -124,6 +124,10 @@ impl Screen {
         self.on==Some(true) && self.last_raw==Some(true) && self.selected.is_some() && self.mismatch==0
     }
 
+    pub fn pace_lit(&self,now:i64)->bool {
+        self.stable_lit() && self.confirmed_awake && self.ticks<59
+            && self.checked.is_some_and(|t|(0..21_000).contains(&now.saturating_sub(t)))
+    }
     pub fn recent_awake(&self,now:i64)->bool {
         self.stable_lit() && self.confirmed_awake
             && self.checked.is_some_and(|t|(0..1000).contains(&now.saturating_sub(t)))
@@ -155,7 +159,7 @@ impl Screen {
     fn update(&mut self, root: &Root, now: i64, force: bool, raw: Option<bool>) -> Option<bool> {
         self.ticks = self.ticks.saturating_add(1);
         let (period, max_ticks) = match (raw, self.on) {
-            (Some(true), Some(true)) => (60_000, 60),
+            (Some(true), Some(true)) => (23_000, 60),
             (Some(false), Some(false)) => (10_000, 6),
             (None, _) => (1_000, 6),
             _ => (1_000, 1),

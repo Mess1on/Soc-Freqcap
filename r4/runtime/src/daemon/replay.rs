@@ -427,7 +427,7 @@ fn shadow_observer_never_submits_and_focus_edges_clear_the_candidate() -> io::Re
 }
 
 #[test]
-fn external_peak_yields_until_foreground_changes() ->io::Result<()> {
+fn external_peak_recaps_without_switching_apps() ->io::Result<()> {
     let m=Mirror::new()?;let p=&m.0;
     let msm=p.root.join("sys/kernel/msm_performance/parameters/cpu_max_freq");
     let max=p.root.join(CPU).join("scaling_max_freq");
@@ -444,16 +444,16 @@ fn external_peak_yields_until_foreground_changes() ->io::Result<()> {
     d.sampled(p,&input,true)?; assert!(!d.submitted[0]);
     fs::write(&msm,"0:3000000")?;fs::write(&max,"3000000")?;
     input.now+=70;let b=d.sampled(p,&input,true)?;
-    assert!(b.contains("cpu_gate_0=cpu_external\n") && !d.submitted[0]);
-    assert_eq!(fs::read_to_string(&max)?.trim(),"3000000");
+    assert!(b.contains("cpu_gate_0=recap\n") && d.submitted[0]);
+    assert_eq!(fs::read_to_string(&max)?.trim(),"1800000");
     input.package=Some("dev.other".into());input.now+=400;
-    assert!(d.sampled(p,&input,true)?.contains("cpu_submitted_0=1\n"));
+    assert!(d.sampled(p,&input,true)?.contains("cpu_submitted_0=0\n"));
     assert_eq!(fs::read_to_string(&max)?.trim(),"1800000");
     assert!(d.finish()?.is_empty());assert_eq!(fs::read_to_string(max)?.trim(),"3000000");Ok(())
 }
 
 #[test]
-fn ordinary_plateau_ignores_msm_and_stale_fqm_but_yields_on_change() -> io::Result<()> {
+fn ordinary_plateau_recaps_after_a_vendor_raise_and_releases_latest_baseline() -> io::Result<()> {
     let mut m=Mirror::new()?;m.0.replay_age_ms=Some(0);let p=&m.0; let max=p.root.join(CPU).join("scaling_max_freq");
     fs::write(p.root.join(CPU).join("scaling_available_frequencies"),"500000 1200000 1800000 2100000 2400000 3000000")?;
     let msm=p.root.join("sys/kernel/msm_performance/parameters/cpu_max_freq");
@@ -480,9 +480,9 @@ fn ordinary_plateau_ignores_msm_and_stale_fqm_but_yields_on_change() -> io::Resu
     // A new maximum between the normal 250 ms retries must still pass the
     // full scene + node checks. Event subscription is *not* the writer.
     fs::write(&msm,"0:3000000")?;fs::write(&max,"3000000")?;x.now+=170;
-    let external=d.sampled(p,&x,true)?;assert!(!d.submitted[0]);
-    assert!(external.contains("cpu_gate_0=cpu_external") && !d.e.has_cpu_record(0));
-    assert_eq!(fs::read_to_string(&max)?.trim(),"3000000");
+    let external=d.sampled(p,&x,true)?;assert!(d.submitted[0]);
+    assert!(external.contains("cpu_gate_0=recap") && d.e.has_cpu_record(0));
+    assert_eq!(fs::read_to_string(&max)?.trim(),"1800000");
     x.package=Some("dev.game".into());x.now+=100;
     let released=d.sampled(p,&x,true)?;assert!(released.contains("eff_watch=0,"));
     assert_eq!(d.events.armed,[0;16]);assert_eq!(fs::read_to_string(&max)?.trim(),"3000000");
@@ -501,4 +501,157 @@ fn daily_counts_camera_and_handoff_but_not_listed_game() -> io::Result<()> {
     let mut s=String::new();d.eff.render(&mut s);
     assert!(s.contains("eff_daily=3000,1500,3500,0,1000,1500,0,0,0,0\n"),"{s}");
     assert!(!d.e.has_records());assert!(d.finish()?.is_empty());Ok(())
+}
+
+#[test]
+fn extension_is_one_shot_and_floor_or_power_changes_veto_it()->io::Result<()> {
+    let mut m=Mirror::new()?;m.0.replay_age_ms=Some(0);let p=&m.0;
+    let low=p.root.join(CPU).join("scaling_min_freq");
+    let max=p.root.join(CPU).join("scaling_max_freq");
+    let power=p.root.join("sys/class/power_supply/battery/status");
+    let panel=p.root.join("sys/class/backlight/panel0-backlight/brightness");
+    let member=p.root.join("dev/cpuset/top-app/cgroup.procs");
+    for (path,content) in [(&power,"Discharging"),(&panel,"64"),(&member,"33 34"),(&max,"1800000")] {
+        fs::create_dir_all(path.parent().unwrap())?;fs::write(path,content)?;
+    }
+    for (id,name) in [(33,"dev.daily"),(34,"system_server")] {
+        let dir=p.root.join(format!("proc/{id}"));fs::create_dir_all(&dir)?;
+        fs::write(dir.join("cmdline"),name)?;
+        fs::write(dir.join("stat"),format!("{id} (a) S {}100 0","0 ".repeat(18)))?;
+    }
+    fs::write(p.root.join(GPU).join("max_gpuclk"),"600000000")?;
+    fs::write(p.config(),format!("{CONF}PROBE_CADENCE=1\nCPUMAX_RANDOM_DROP_PCT=10\n"))?;
+    let mut d=Daemon::claim(p)?;let mut focus=sf_foreground::Observer::default();
+    fs::write(p.runtime.join("dumpsys_power"),"mWakefulness=Awake\n")?;
+    fs::write(p.runtime.join("dumpsys_window"),"mCurrentFocus=Window{1 u0 dev.daily/.App}\n")?;
+    let mut input=Input{screen:Some(true),package:Some("dev.daily".into()),confirmed:true,source:"window".into(),overlay_valid:true,..Input::default()};
+    input.sample.stat_power="on";input.sample.temperature_milli=42500;input.sample.psi_pct=1;
+    input.sample.avg10x100=130;input.sample.power_mw=850;input.sample.psi_steps=0;
+    let mut warm=|d:&mut Daemon,observer:&mut sf_foreground::Observer|->io::Result<()> {
+        assert!(d.prepare(p).is_some());let now=mono_ms();
+        assert_eq!(observer.sample(&p.root,now,false).source,"window");
+        input.sample.measured_ms=Some(crate::service::elapsed_ms());input.now=now;
+        d.sampled(p,&input,true)?;
+        // The real sampler has already validated the current frame. Only the
+        // spacing between prior receipts is modeled (avoid timing-dependent CI).
+        assert!(d.eff.eligible && d.pace_allowed(&input,0));
+        let mut b=[(0,0);16];b[0]=(500000,1800000);
+        d.cancel_pace();for i in 0..4{d.eff.pace.record(now-1050+350*i,b,600000000,true);}
+        assert!(d.can_checkpoint());Ok(())
+    };
+    warm(&mut d,&mut focus)?;
+    let old=fs::read(p.status())?;
+    assert!(d.defer_window(p,&focus,mono_ms()+350));assert!(!d.can_checkpoint());
+    assert_eq!(old,fs::read(p.status())?);
+    for (path,change,base) in [(&low,"633600","500000"),(&max,"1200000","1800000"),(&member,"34","33 34"),(&power,"Charging","Discharging"),(&panel,"0","64")] {
+        warm(&mut d,&mut focus)?;fs::write(path,change)?;
+        assert!(!d.defer_window(p,&focus,mono_ms()+350));assert!(!d.can_checkpoint());
+        assert_eq!(fs::read_to_string(path)?,change);fs::write(path,base)?;
+    }
+    warm(&mut d,&mut focus)?;fs::write(p.config(),format!("{CONF}PROBE_CADENCE=0\n"))?;
+    assert!(!d.defer_window(p,&focus,mono_ms()+350));assert!(d.prepare(p).is_some());
+    assert!(!d.pace_allowed(&input,0));assert!(d.finish()?.is_empty());Ok(())
+}
+
+#[test]
+fn dark_scope_does_not_transfer_to_interactive_or_untrusted_frames()->io::Result<()> {
+    let m=Mirror::new()?;let p=&m.0;let mut d=Daemon::claim(p)?;
+    assert!(d.prepare(p).is_some());
+    let mut x=Input{now:mono_ms(),screen:Some(false),..Input::default()};
+    x.sample.stat_power="off";d.sampled(p,&x,true)?;
+    assert!(d.dark_retry_scope(p));
+    d.game_pending=true;assert!(!d.dark_retry_scope(p));d.game_pending=false;
+    d.failures=1;assert!(!d.dark_retry_scope(p));d.failures=0;
+    for scene in [Scene::Full,Scene::Game,Scene::Charging,Scene::Recovery,Scene::Camera,Scene::Normal,Scene::ScreenCap] {
+        d.scene=scene;assert!(!d.dark_retry_scope(p));
+    }
+    d.scene=Scene::Off;
+    fs::write(p.data.join(".scene.pending"),"waiting")?;assert!(!d.dark_retry_scope(p));
+    fs::remove_file(p.data.join(".scene.pending"))?;
+    x.screen=None;d.sampled(p,&x,true)?;assert!(!d.dark_retry_scope(p));
+    assert!(d.finish()?.is_empty());Ok(())
+}
+
+#[test]
+fn private_audit_has_no_authority_or_export_and_invalidates()->io::Result<()>{
+    use std::os::unix::fs::PermissionsExt;
+    let mut m=Mirror::new()?;m.0.replay_age_ms=Some(0);let p=&m.0;
+    let mut d=Daemon::claim(p)?;assert!(d.prepare(p).is_some());
+    let mut x=Input{now:10000,screen:Some(true),confirmed:true,package:Some("dev.daily".into()),source:"window".into(),overlay_valid:true,..Input::default()};
+    x.frame.category=Some(3);x.sample.stat_power="on";x.sample.power_mw=900;x.sample.psi_pct=0;
+    x.sample.psi_total_us=Some(100);x.sample.temperature_milli=38000;
+    let report=p.runtime.join("eco.frame");let max=p.root.join(CPU).join("scaling_max_freq");
+    fs::write(p.root.join(CPU).join("cpuinfo_cur_freq"),"1800000")?;
+    let step=|d:&mut Daemon,x:&mut Input|->io::Result<()>{
+        assert!(d.prepare(p).is_some());x.now+=500;x.sample.measured_ms=Some(crate::service::elapsed_ms());
+        let s=d.sampled(p,x,true)?;assert!(!s.contains("audit_")&&!s.contains("pace_ready="));
+        assert_eq!(fs::read_to_string(&max)?.trim(),"1800000","at {} {}",x.now,d.action.label());assert!(!d.active_trial());Ok(())
+    };
+    step(&mut d,&mut x)?;assert!(d.eff.audit.is_none());
+    let held=fs::read(p.runtime.join("caps.saved"))?;
+    for conf in ["ECO_AUDIT=0\n","ECO_AUDIT=1\nECO_AUDIT=1\n","ECO_AUDIT=on\n","ECO_AUDIT =1\n"]{
+        fs::write(p.config(),format!("{CONF}{conf}"))?;step(&mut d,&mut x)?;assert!(d.eff.audit.is_none());
+    }
+    assert!(!report.exists());
+    fs::write(p.config(),format!("{CONF}CHG_UNCAP=0\nECO_AUDIT=1\n"))?;step(&mut d,&mut x)?;
+    let emit=|d:&mut Daemon,time|->io::Result<String>{d.eff.audit.as_mut().unwrap().publish(p,time);fs::read_to_string(&report)};
+    let protected=emit(&mut d,1000)?;assert!(protected.contains("audit_reason=protected"));
+    assert_eq!(fs::metadata(&report)?.permissions().mode()&0o777,0o600);
+    fs::write(p.data.join("app_categories.conf"),"tool=dev.daily\n")?;
+    for i in 0..=10 {
+        fs::write(p.root.join("proc/stat"),format!("cpu0 {} 0 0 {}\n",5*i,45*i))?;
+        let stats=p.root.join(CPU).join("stats");fs::create_dir_all(&stats)?;
+        fs::write(stats.join("time_in_state"),format!("500000 0\n1200000 0\n1800000 {}\n3000000 0\n",50*i))?;
+        step(&mut d,&mut x)?;
+    }
+    let fresh=emit(&mut d,20000)?;
+    assert!(fresh.contains("audit_reason=no_model")&&!fresh.contains("dev.daily"),"{fresh}");
+    assert!(fresh.len()<4096);
+    x.sample.charging=true;step(&mut d,&mut x)?;
+    assert_eq!(emit(&mut d,20999)?,fresh);
+    assert!(emit(&mut d,36000)?.contains("audit_reason=protected"));
+    assert_eq!(held,fs::read(p.runtime.join("caps.saved"))?);
+    fs::write(p.config(),CONF)?;assert!(d.prepare(p).is_some());assert!(!report.exists());assert!(d.eff.audit.is_none());
+    assert!(d.finish()?.is_empty());Ok(())
+}
+
+#[test]
+fn impossible_step_saves_work_but_never_grants_event_coalescing()->io::Result<()>{
+    let mut m=Mirror::new()?;m.0.replay_age_ms=Some(0);let p=&m.0;
+    fs::write(p.config(),format!("{CONF}PROBE_CADENCE=1\nECO_AUDIT=1\nR4_OPT_LIMITER=1\nLIMITER=1\n"))?;
+    let mut x=Input{now:10000,screen:Some(true),confirmed:true,package:Some("dev.daily".into()),source:"window".into(),overlay_valid:true,..Input::default()};
+    x.sample.stat_power="on";x.sample.power_mw=900;x.sample.psi_pct=0;x.sample.temperature_milli=39000;
+    let mut d=Daemon::claim(p)?;assert!(d.prepare(p).is_some());
+    for _ in 0..6 {x.now+=400;x.sample.measured_ms=Some(crate::service::elapsed_ms());d.sampled(p,&x,true)?;}
+    assert!(d.eff.only_wait && !d.eff.eligible && !d.eff.window_frame && !d.active_trial());
+    let f=p.root.join(CPU).join("scaling_available_frequencies");
+    fs::write(f,"500000 1200000 1700000 1800000 3000000")?;
+    x.now+=400;d.sampled(p,&x,true)?;assert!(!d.eff.only_wait && !d.can_checkpoint());
+    assert!(d.finish()?.is_empty());Ok(())
+}
+
+#[test]
+fn private_audit_ignores_aliases_and_never_authorizes_control(){
+    use crate::config::{Fields, Config};
+    for flag in ["1","01","true","1\nECO_AUDIT=1","1 #foo","1 "] {
+        let cfg=Config::parse(Fields::parse(&format!("STRATEGY=cap\nECO_AUDIT={flag}\nLIMITER=1\n")));
+        assert!(!cfg.enabled("LIMITER"));
+        assert_eq!(cfg.fields.get("ECO_AUDIT")==Some("1"),flag=="1");
+    }
+}
+#[test]
+fn passive_window_still_recaps_vendor_max_and_respects_external_floor()->io::Result<()> {
+    let mut m=Mirror::new()?;m.0.replay_age_ms=Some(0);let p=&m.0;
+    fs::write(p.config(),format!("{CONF}PROBE_CADENCE=1\nR4_OPT_LIMITER=1\nLIMITER=1\n"))?;
+    let mut d=Daemon::claim(p)?;
+    let mut x=Input{screen:Some(true),confirmed:true,package:Some("dev.ordinary".into()),source:"window".into(),overlay_valid:true,..Input::default()};
+    x.sample.stat_power="on";x.sample.power_mw=900;x.sample.psi_pct=0;x.sample.temperature_milli=39000;
+    let node=p.root.join(CPU).join("scaling_max_freq");
+    for (j,incoming) in [3000000,1800000,1200000,1800000,3000000,1800000].iter().enumerate(){
+        fs::write(&node,incoming.to_string())?; x.now=1000+j as i64*400;
+        assert!(d.prepare(p).is_some());x.sample.measured_ms=Some(crate::service::elapsed_ms());d.sampled(p,&x,true)?;
+        assert_eq!(fs::read_to_string(&node)?.trim(),(*incoming).min(1800000).to_string());
+        assert!(!d.active_trial() && !d.eff.eligible && d.eff.audit.is_none());
+    }
+    assert!(d.finish()?.is_empty());Ok(())
 }

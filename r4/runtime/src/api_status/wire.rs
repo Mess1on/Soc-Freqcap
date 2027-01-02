@@ -77,6 +77,8 @@ impl<'a> Rows<'a> {
                 && !matches!(k, "cap_pending" | "ver" | "config_failures")
                 && !numbered(k, "cpucur_")
                 && !numbered(k, "cpu_max_khz_")
+                && !numbered(k, "cpu_min_khz_")
+                && !numbered(k, "cpu_hw_min_khz_")
             {
                 continue;
             }
