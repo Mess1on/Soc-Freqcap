@@ -365,6 +365,10 @@ impl Daemon {
             && !self.submitted.iter().any(|x|*x) && self.random.iter().all(Option::is_none)
             && sample.measured_ms.is_some_and(|t| t>0 && (0..=6000).contains(&now_boot.saturating_sub(t)));
         self.eff.eco.pairing.observe(input,&policies,&rows,measured,natural && !self.cfg.cpumax_half_step && self.cfg.cpumax_random_drop_pct==0);
+        self.eff.study.observe(input,&self.eff.eco.map,&policies,&rows,measured,
+            gate.is_none() && !gpu_clamp && result=="matched" && !self.active_trial() && !self.cfg.has_app_mode(input.package.as_deref().unwrap_or(""))
+            && input.frame.ai==[0;3] && input.frame.dynamic_delta==0 && !self.cfg.enabled("GPU_BOOST_OFF")
+            && !self.cfg.enabled("THREAD_ALLOC") && !self.cfg.enabled("THREAD_ALLOC_GAME"));
         self.eff.shadow.observe(paths,input,&policies,&rows,settled,gate);
         if let Some(a)=self.eff.audit.as_mut(){
             // An observation cannot publish any information to the control path.
@@ -619,7 +623,7 @@ impl Receipt<'_> {
             for row in &self.rows {
                 if row.hw_min>0 {let _=writeln!(out,"cpu_hw_min_khz_{}={}",row.id,row.hw_min);}
             }
-            if out.len()>LIMIT {out.truncate(start);}
+            if out.len()>LIMIT {out.truncate(start);} else {self.eff.study.render(&mut out);}
         }
         out
     }

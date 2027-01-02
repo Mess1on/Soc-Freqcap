@@ -23,6 +23,7 @@ mod daily;
 mod energy_map;
 mod economy;
 mod pairing;
+mod study;
 mod contact;
 mod edge;
 pub(crate) mod pace;

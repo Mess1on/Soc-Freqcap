@@ -493,3 +493,59 @@ fn pace_checkpoint_vetoes_unknowns_pid_reuse_and_game_or_full_switches(){
     f.write(PANEL,"21");f.write(WINDOW,"mCurrentFocus=Window{d u0 dev.game/.Play}");
     let y=o.patrol(&f.0,1580,false,false,|s|s=="dev.game");assert_eq!(y.package.as_deref(),Some("dev.game"));
 }
+
+const SAME: &str="Display: mDisplayId=0\nmIsImeShowing=false\nmImeShowing=false mLastDrawn=false\nmCurrentFocus=Window{1 u0 dev.daily/.Main}\nmFocusedApp=ActivityRecord{x u0 dev.daily/.Main t32}\n* Task{x A=10352:dev.daily visible=true visibleRequested=true mode=fullscreen}\nmTopFullscreenOpaqueWindowState=Window{1 u0 dev.daily/.Main}\n";
+fn mixed_fixture()->Fixture {
+    let f=Fixture::new();f.write(PANEL,"75");f.write(POWER,"mWakefulness=Awake");f.write(WINDOW,SAME);
+    f.write(GROUP,"31 32 33 34 35 36 37");
+    for (i,name) in ["dev.daily","dev.daily","system_server","dev.web:sandboxed_process1","dev.worker:push","dev.web:sandboxed_process2","dev.accessibility:service"].iter().enumerate(){
+        let pid=31+i;f.write(&format!("proc/{pid}/stat"),&format!("{pid} (task) S {}300 0", "0 ".repeat(18)));
+        f.write(&format!("proc/{pid}/cmdline"),name);f.write(&format!("proc/{pid}/status"),"Uid:\t10352 10352 10352 10352\n");
+    }f
+}
+#[test]
+fn same_owner_auxiliary_is_wait_only_never_a_cached_pick(){
+    let f=mixed_fixture();let mut o=Observer::default();let check=|o:&Observer|o.checkpoint_lit(&f.0,"dev.daily",1350,|_|false);
+    o.sample(&f.0,600,false);assert!(!check(&o));let y=o.sample(&f.0,1000,false);assert_eq!(y.source,"window");assert!(y.confirmed && check(&o));
+    assert!(!o.stable_package(&f.0,"dev.daily"));assert!(!o.unchanged_window_group(&f.0,"dev.daily",|_|false));
+    assert!(!o.checkpoint_lit(&f.0,"dev.daily",1600,|_|false));
+    assert!(!o.checkpoint_lit(&f.0,"dev.daily",1350,|p|p=="dev.worker"));
+    f.write("proc/32/status","Uid: 10352 10352 10352 41011\n");assert!(!check(&o));
+    f.write("proc/32/status","Uid: 10352 10352 10352 10352\n");f.write("proc/32/stat",&format!("32 (task) S {}303 0", "0 ".repeat(18)));assert!(!check(&o));
+    f.write(WINDOW,"mCurrentFocus=Window{0 u0 dev.game/.App}");let y=o.patrol(&f.0,1500,false,false,|p|p=="dev.game");assert_eq!(y.package.as_deref(),Some("dev.game"));assert!(!o.checkpoint_lit(&f.0,"dev.daily",1850,|_|false));
+    f.remove(WINDOW);let y=o.sample(&f.0,2200,false);assert!(!y.confirmed && y.package.is_none());
+}
+#[test]
+fn protected_or_nonexclusive_evidence_cannot_extend_ambiguous_group(){
+    let f=mixed_fixture();let mut o=Observer::default();
+    for text in [SAME.replace("mImeShowing=false","mImeShowing=true"), SAME.replace("mIsImeShowing=","missing="), SAME.replace("A=10352:","A=10112:"),SAME.replace("u0 ","u10 "),SAME.replace("mode=fullscreen","mode=pinned"),
+        SAME.replace("mode=fullscreen","mode=split-screen-primary"),SAME.replace("mFocusedApp=","oldApp="),SAME.replace("mTopFullscreenOpaqueWindowState=","gone="),
+        format!("{SAME}Display #1:\n"),format!("{SAME}* Task{{x A=42:dev.other visible=true visibleRequested=true mode=fullscreen}}"),
+        format!("{SAME}* Task{{x visible=true mode=unknown}}"),format!("{SAME}mCurrentFocus=Window{{2 u0 dev.other/.Main}}"),
+        format!("{SAME}topResumedActivity=ActivityRecord{{u0 dev.other/.Main}}")]{
+        f.write(WINDOW,&text);o.sample(&f.0,600,false);o.sample(&f.0,1000,false);assert!(!o.checkpoint_lit(&f.0,"dev.daily",1350,|_|false),"{text}");
+    }
+    f.write(WINDOW,SAME);
+    for name in ["dev.other","dev.accessibility","dev.inputmethod","dev.camera:worker","dev.launcher","dev.game:worker","dev.incallui","dev.bad:invalid/worker",""]{
+        f.write("proc/37/cmdline",name);o.invalidate();o.patrol(&f.0,600,false,false,|s|s=="dev.game");o.patrol(&f.0,1000,false,false,|s|s=="dev.game");assert!(!o.checkpoint_lit(&f.0,"dev.daily",1350,|s|s=="dev.game"),"{name}");
+    }
+    f.write("proc/37/cmdline","dev.accessibility:service");o.sample(&f.0,1000,true);assert!(!o.checkpoint_lit(&f.0,"dev.daily",1350,|_|false));
+}
+
+#[test]
+fn idle_ime_child_needs_two_negative_flags_and_no_other_focus(){
+    let f=mixed_fixture(); let mut o=Observer::default();
+    f.write("proc/35/cmdline","dev.inputmethod:worker");
+    for (s,want) in [(SAME.to_string(),true),
+        (SAME.replace("mImeShowing=false","mImeShowing=unknown"),false),
+        (SAME.replace("mIsImeShowing=false","mIsImeShowing=true"),false),
+        (SAME.replace("mImeShowing=","untrusted="),false),
+        (format!("{SAME}mImeShowing=false\n"),false),
+        (format!("{SAME}* Task{{a A=10352:dev.daily visible=true visibleRequested=true mode=fullscreen}}"),false)]{
+        f.write(WINDOW,&s);o.invalidate();o.sample(&f.0,1000,false);o.sample(&f.0,1400,false);
+        assert_eq!(o.checkpoint_lit(&f.0,"dev.daily",1750,|_|false),want);
+        assert!(!o.checkpoint_lit(&f.0,"dev.other",1750,|_|false));
+    }
+    f.write(WINDOW,SAME);f.write("proc/37/cmdline","dev.accessibility:overlay");
+    o.sample(&f.0,2000,false);o.sample(&f.0,2400,false);assert!(!o.checkpoint_lit(&f.0,"dev.daily",2750,|_|false));
+}

@@ -44,6 +44,12 @@ pub(crate) fn auxiliary(s: &str) -> bool {
             .iter().any(|&key| s.contains(key)))
 }
 
+pub(crate) fn passive_worker(s:&str)->bool {
+    !assistant(s) && !["systemui","incallui","phone","launcher","camera","game","permissioncontroller","installer","overlay","float","voiceassistant"].iter().any(|x|s.contains(x))
+        && (["inputmethod",".ime","sogou","baidu.input","iflytek","accessibility"].iter().any(|x|s.contains(x))
+            || matches!(s,"com.oplus.keyboard"|"com.tencent.wetype"|"com.tencent.qqpinyin"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

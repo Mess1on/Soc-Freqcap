@@ -77,6 +77,9 @@ impl Registry {
 
     /// Negative filter only. Unknown registrations can never authorize a task.
     pub(super) fn any_registered(&self)->bool {self.ids.values().any(Option::is_some)}
+    pub(super) fn target_uids(&self)->BTreeSet<u32>{
+        self.ids.values().filter_map(|v|*v).collect()
+    }
     pub(super) fn confirm(&self, p: &Paths) -> bool {
         let packages = self.ids.keys().map(String::as_str).collect();
         Self::read(p, &packages).is_ok_and(|v| self.version == v.version && self.ids == v.ids)

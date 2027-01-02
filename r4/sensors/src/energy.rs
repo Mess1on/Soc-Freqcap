@@ -15,6 +15,8 @@ const MAX_CURRENT_MA: i64 = 20_000;
 pub struct MeterSummary {
     pub on_ms: u64,
     pub off_ms: u64,
+    pub on_charge_mj: u64,
+    pub off_charge_mj: u64,
     pub on_mj: u64,
     pub off_mj: u64,
     pub gaps: u64,
@@ -23,7 +25,7 @@ pub struct MeterSummary {
 
 impl Default for MeterSummary {
     fn default() -> Self {
-        Self { on_ms: 0, off_ms: 0, on_mj: 0, off_mj: 0, gaps: 0, state: "warmup" }
+        Self { on_charge_mj: 0, off_charge_mj: 0, on_ms: 0, off_ms: 0, on_mj: 0, off_mj: 0, gaps: 0, state: "warmup" }
     }
 }
 
@@ -134,6 +136,8 @@ pub(crate) struct Meter {
     seen_at: Option<i64>,
     on_ms: u64,
     off_ms: u64,
+    on_charge_mj: u64,
+    off_charge_mj: u64,
     on_mj: u64,
     off_mj: u64,
     gaps: u64,
@@ -142,7 +146,7 @@ pub(crate) struct Meter {
 
 impl Default for Meter {
     fn default() -> Self {
-        Self { anchor: None, seen_at: None, on_ms: 0, off_ms: 0, on_mj: 0, off_mj: 0, gaps: 0, state: "warmup" }
+        Self { anchor: None, seen_at: None, on_charge_mj: 0, off_charge_mj: 0, on_ms: 0, off_ms: 0, on_mj: 0, off_mj: 0, gaps: 0, state: "warmup" }
     }
 }
 
@@ -151,6 +155,7 @@ impl Meter {
         MeterSummary {
             on_ms: self.on_ms, off_ms: self.off_ms,
             on_mj: self.on_mj, off_mj: self.off_mj,
+            on_charge_mj:self.on_charge_mj, off_charge_mj:self.off_charge_mj,
             gaps: self.gaps, state: self.state,
         }
     }
@@ -161,6 +166,7 @@ impl Meter {
     pub(crate) fn reject(&mut self, previous:MeterSummary){
         self.on_ms=previous.on_ms;self.off_ms=previous.off_ms;
         self.on_mj=previous.on_mj;self.off_mj=previous.off_mj;
+        self.on_charge_mj=previous.on_charge_mj;self.off_charge_mj=previous.off_charge_mj;
         self.state=previous.state;self.gaps=previous.gaps;self.gap();
     }
     pub(crate) fn gap(&mut self) {
@@ -297,10 +303,14 @@ impl Meter {
         if phase == Phase::On {
             self.on_ms = self.on_ms.saturating_add(elapsed);
             self.on_mj = self.on_mj.saturating_add(energy);
+            // Keep the independently integrated charge-counter share separate.
+            // A per-branch current correction must never scale this estimate.
+            if !power_ok && gauge_ok {self.on_charge_mj=self.on_charge_mj.saturating_add(energy);}
             self.state = "on";
         } else {
             self.off_ms = self.off_ms.saturating_add(elapsed);
             self.off_mj = self.off_mj.saturating_add(energy);
+            if gauge_ok {self.off_charge_mj=self.off_charge_mj.saturating_add(energy);}
             self.state = "off";
         }
     }
@@ -470,6 +480,26 @@ mod tests {
         for v in [3955,3955000]{assert_eq!(pack_voltage(Some(v)),Some(3_955_000));}
         for v in [-1,0,2400,10001,1500000,10000001]{assert_eq!(pack_voltage(Some(v)),None);}
         assert_eq!(power(500,3955),-1);
+    }
+    #[test]
+    fn charge_share_is_per_interval_and_rejected_with_the_frame(){
+        let mut m=Meter::default();
+        let unit=MeterUnit::Milliamps;let uv=Some(4_000_000);
+        for (t,q) in [(1000,5100000),(6000,5099000)] {
+            m.observe(t,Phase::Off,unit,Some(250),uv,Some(q));
+        }
+        let a=m.summary();assert_eq!((a.off_mj,a.off_charge_mj),(14400,14400));
+        m.observe(11000,Phase::Off,unit,Some(250),uv,None);
+        m.observe(16000,Phase::Off,unit,Some(250),uv,None);
+        let b=m.summary();assert_eq!((b.off_mj,b.off_charge_mj),(19400,14400));
+        for (t,q) in [(21000,5098000),(26000,5097000)] {
+            m.observe(t,Phase::On,unit,None,uv,Some(q));
+        }
+        assert_eq!(m.summary().on_charge_mj,14400);
+        m.reject(a);let now=m.summary();assert_eq!((now.on_mj,now.on_charge_mj,now.off_mj,now.off_charge_mj),(0,0,14400,14400));
+        m.observe(31000,Phase::On,unit,Some(250),uv,Some(5096000));
+        m.observe(36000,Phase::On,unit,Some(250),uv,Some(5095000));
+        assert_eq!((m.summary().on_mj,m.summary().on_charge_mj),(5000,0));
     }
     #[test]
     fn units_and_invalid_gaps() {

@@ -396,6 +396,11 @@ impl LeaderHint {
     }
 }
 
+// A procfs owner may be root even for an app. Only skip a positively
+// identified *different* regular app. No metadata match authorizes a write.
+fn unrelated_uid(uid:u32, targets:&BTreeSet<u32>)->bool {
+    app_uid(uid) && !targets.contains(&uid)
+}
 impl Threads {
     fn discover(&mut self, p: &Paths, cfg: &Config, plan: Plan, input: &Input) -> io::Result<()> {
         let delay = i64::from(config_num(cfg, "THREAD_DELAY_SEC", 0, 0, 10)) * 1000;
@@ -429,6 +434,7 @@ impl Threads {
         let mut sessions = Vec::new();
         use std::io::Read;
         let mut command=Vec::with_capacity(4097);
+        let registered=ids.target_uids();
         for entry in fs::read_dir(p.root.join("proc"))?.flatten() {
             let Some(pid) = entry
                 .file_name()
@@ -442,7 +448,12 @@ impl Threads {
             // freshness and no-follow rules as read_cmdline. Never use a UID
             // or command cache to grant affinity or a game exemption.
             command.clear();
-            let path=p.root.join(format!("proc/{pid}/cmdline"));
+            let path=entry.path();
+            if p.root==Path::new("/") {
+                use std::os::unix::fs::MetadataExt;
+                if entry.metadata().is_ok_and(|m|m.is_dir() && unrelated_uid(m.uid(),&registered)) {continue;}
+            }
+            let path=path.join("cmdline");
             if crate::open_read(&path).and_then(|f|f.take(4097).read_to_end(&mut command)).is_err() || command.len()>4096 {continue;}
             let Ok(package)=std::str::from_utf8(command.split(|b|*b==0).next().unwrap_or_default()) else {continue;};
             if package.is_empty() || !packages.contains(package) {continue;}
@@ -485,11 +496,15 @@ impl Threads {
         last_group: &mut Option<(String, Mask)>,
     ) -> Option<Request> {
         let st = read_stat(p, app.pid, tid).ok()??;
-        if (tid == app.pid && st.start != app.start)
-            || !rules::safe_custom(&st) || read_uid(p, app.pid, tid).ok()?? != app.uid
-        {
-            return None;
-        }
+        if (tid == app.pid && st.start != app.start) || !rules::safe_custom(&st) {return None;}
+        // Do not read affinity, per-thread UIDs or cpusets for selectors
+        // that cannot bind anything. Stale leases are still drained below.
+        let requested=if let Some(t)=self.rules.lookup(&app.package,st.name()) {
+            plan.resolve(t).filter(|m|*m!=0)?
+        } else {
+            self.profile.app_target(&app.package,plan,st.name(),plan.online,plan.online)?
+        };
+        if read_uid(p,app.pid,tid).ok()?? != app.uid {return None;}
         let mask = affinity_get(tid).ok()??;
         // Proposal only. The batch checks online again and verified() rereads
         // both cpuset and online around every individual write.
@@ -505,16 +520,8 @@ impl Threads {
         if live == 0 {
             return None;
         }
-        let target = if let Some(t) = self.rules.lookup(&app.package, st.name()) {
-            let result = plan.resolve(t)? & live;
-            if result == 0 {
-                return None;
-            }
-            result
-        } else {
-            self.profile
-                .app_target(&app.package, plan, st.name(), mask, live)?
-        };
+        let target=requested & live;
+        if target==0 {return None;}
         let previous = self
             .owned
             .get(&tid)

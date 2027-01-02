@@ -144,6 +144,7 @@ struct Slot {
     shape: u64,
     at_ms: Option<i64>,
     curve: Curve,
+    knee: Option<i64>,
 }
 
 /// Per-policy cache of verified curves. Contains no load, package or history.
@@ -227,6 +228,7 @@ impl EnergyMap {
                         shape: 0,
                         at_ms: None,
                         curve: Curve::default(),
+                        knee: None,
                     });
                     self.slots.len() - 1
                 }
@@ -244,6 +246,7 @@ impl EnergyMap {
                 slot.shape = now;
                 slot.at_ms = Some(now_ms);
                 slot.curve = load(root, em_root, p);
+                slot.knee = bend(&slot.curve);
             }
         }
     }
@@ -277,6 +280,14 @@ impl EnergyMap {
         Some((loss(hi.perf.into(),lo.perf.into())?,loss(hi.cost.into(),lo.cost.into())?))
     }
 
+    /// For passive accounting only. Not a target or a substitute for assess().
+    pub(super) fn study_point(&self,id:u32)->Option<(i64,u64,i64)>{
+        let s=self.slots.iter().find(|s|s.id==id && s.curve.status==Status::Ready)?;
+        Some((s.knee?,s.shape,s.at_ms?))
+    }
+    #[cfg(test)]
+    fn knee(&self,id:u32)->Option<i64>{self.study_point(id).map(|q|q.0)}
+
     /// Bit `id` is set for each policy whose curve passed every check.
     pub(super) fn ready_mask(&self) -> u16 {
         let mut mask = 0u16;
@@ -287,6 +298,26 @@ impl EnergyMap {
         }
         mask
     }
+}
+
+// Largest positive gap between normalized performance and power. Compare
+// only validated regular efficient points from this domain. Flat, nearly
+// linear and non-unique maxima do not justify a reference. Use i128 to
+// avoid rounding a tie into a winner on legacy or large-power tables.
+fn bend(c:&Curve)->Option<i64>{
+    if c.status!=Status::Ready || c.usable<TIERS{return None;}
+    let a=c.points.iter().find(|p|!p.skip)?;
+    let b=c.points.iter().rfind(|p|!p.skip)?;
+    let perf=i128::from(b.perf)-i128::from(a.perf);
+    let power=i128::from(b.uw)-i128::from(a.uw);
+    if perf<=0 || power<=0{return None;}
+    let mut best=0i128;let mut knee=None;
+    for x in c.points.iter().filter(|p| !p.skip && p.khz>a.khz && p.khz<b.khz) {
+        let d=(i128::from(x.perf)-i128::from(a.perf))*power
+            - (i128::from(x.uw)-i128::from(a.uw))*perf;
+        if d>best {best=d;knee=Some(x.khz);} else if d==best {knee=None;}
+    }
+    if best*100<perf*power*5 {None}else{knee}
 }
 
 fn due(last: Option<i64>, now: i64, ttl: i64) -> bool {
@@ -1902,4 +1933,24 @@ mod tests {
             assert!(!paths.runtime.exists() && !paths.cpus().join("cpufreq/policy0/scaling_max_freq").exists());
         }
     }
+    #[test]
+    fn native_bends_are_per_domain_and_never_survive_a_bad_table(){
+        let (tree,ps)=sm8750("bend");let mut map=EnergyMap::default();
+        map.refresh(&tree.root,&ps,T0);
+        assert_eq!(map.knee(0),Some(2400000));assert_eq!(map.knee(6),Some(3072000));
+        assert_eq!(map.knee(1),None);
+        tree.put(&format!("{}/ps:384000/cost",tree.em(0)),"0\n");
+        map.refresh(&tree.root,&ps,T0+KEEP_MS+1);
+        assert_eq!(map.knee(0),None);assert_eq!(map.knee(6),Some(3072000));
+        map.refresh(&tree.root,&[],T0+KEEP_MS+2);assert_eq!(map.knee(6),None);
+    }
+    #[test]
+    fn weak_or_ambiguous_bends_are_not_estimates(){
+        let make=|w:[i64;5]| Curve{status:Status::Ready,usable:5,points:w.iter().enumerate().map(|(i,&uw)|Point{khz:i as i64+1,perf:i as i64+1,uw,..Default::default()}).collect(),..Default::default()};
+        assert_eq!(bend(&make([1,2,3,4,5])),None);
+        assert_eq!(bend(&make([1,2,4,6,9])),None);
+        let mut c=make([1,2,3,6,9]);assert_eq!(bend(&c),Some(3));
+        c.points[2].skip=true;assert_ne!(bend(&c),Some(3));
+    }
+
 }

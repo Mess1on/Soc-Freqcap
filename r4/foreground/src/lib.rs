@@ -53,6 +53,8 @@ pub struct Observer {
     mixed_failure: Option<i64>,
     ignore_acc: bool,
     paths: [u64; 5],
+    passive:Option<(u32,String)>,
+    repeat:bool,
     // Set only by `idle_dark_hint`; consumed by the next full observe so its
     // power evidence is always re-verified strictly even before the old due
     // period. Never grants anything and never survives invalidation.
@@ -64,7 +66,7 @@ impl Observer {
     pub fn window_causes(&self)->[u64;5]{self.paths}
     pub fn invalidate(&mut self) {
         self.screen.invalidate(); self.previous = None; self.last_ms = None; self.failed_at = None; self.mixed_failure=None;
-        self.revalidate_power.set(false);
+        self.revalidate_power.set(false); self.passive=None;
     }
     pub fn set_acc(&mut self, enabled: bool) {
         if self.ignore_acc == enabled { self.ignore_acc = !enabled; self.invalidate(); }
@@ -83,8 +85,15 @@ impl Observer {
     /// PID substitution or ambiguous identity restores the normal deadline.
     /// Never returns a package and never authorizes an action.
     pub fn checkpoint_lit(&self,root:&Path,app:&str,now:i64,protected:impl Fn(&str)->bool)->bool {
-        self.screen.pace_lit(now) && self.previous.as_ref().is_some_and(|s|
-            s.hint.is_none() && s.top.checkpoint(app,&protected)) && !self.changed(root)
+        if !self.screen.pace_lit(now){return false;}
+        let Some(s)=self.previous.as_ref().filter(|s|s.hint.is_none()) else{return false;};
+        if s.top.checkpoint(app,&protected){return !self.changed(root);}
+        let Some((uid,name))=self.passive.as_ref().filter(|_|self.repeat) else{return false;};
+        if name!=app{return false;}
+        if !self.last_ms.is_some_and(|t|(0..=580).contains(&now.saturating_sub(t))){return false;}
+        let Ok(dir)=Root::new(root) else{return false;};
+        self.root==Some(dir.id) && s.top.passive_only(&dir,app,*uid,&protected)
+            && !self.screen.changed(&dir) && s.unchanged(&dir,!self.ignore_acc)
     }
     /// The clean group must refer to the *same* package as the last decision.
     pub fn stable_package(&self, root:&Path, app:&str)->bool {
@@ -167,6 +176,9 @@ impl Observer {
         f
     }
     fn observe(&mut self,root:&Path,now_ms:i64,force:bool,force_power:bool,game:impl Fn(&str)->bool,strict:impl Fn(&str)->bool)->Focus {
+        let prior=self.passive.take();
+        let previous_at=self.last_ms;
+        self.repeat=false;
         let Ok(root) = Root::new(root) else { self.invalidate(); return Focus::missing(None, false); };
         if self.root != Some(root.id) { self.screen = Screen::default(); self.root = Some(root.id); self.invalidate(); }
         if self.last_ms.is_some_and(|at| now_ms < at) { self.invalidate(); }
@@ -179,7 +191,8 @@ impl Observer {
             return Focus::missing(lit,false);
         }
         let before = Snapshot::read(&root, !self.ignore_acc);
-        if self.previous.as_ref() != Some(&before) { self.failed_at = None; }
+        let same=self.previous.as_ref()==Some(&before);
+        if !same {self.failed_at=None;}
         let clean = before.top.clean();
         let direct = before.agreed();
         let game_seen = before.top.contains_game(&game);
@@ -204,7 +217,8 @@ impl Observer {
                 else if clean.is_none(){3} else {4};
             self.paths[index]=self.paths[index].saturating_add(1);
         }
-        let (window, overlay) = if slow { window::probe(&root, &game, needs_direct) } else { (None, false) };
+        let mut verified=None;
+        let (window, overlay) = if slow { window::probe(&root, &game, needs_direct,&mut verified) } else { (None, false) };
         let unchanged = before.unchanged(&root, !self.ignore_acc);
         if self.screen.changed(&root) { self.invalidate(); return Focus::missing(None,false); }
         if !unchanged {
@@ -217,7 +231,14 @@ impl Observer {
         if needs_direct && window.as_ref().is_none_or(|p| p.source!="window" || p.overlay || clean!=Some(&p.package)) {
             self.previous=None;return Focus::missing(lit,true);
         }
-        if let Some(pick) = window { return Focus::found(pick, lit, true); }
+        if let Some(pick) = window {
+            if !force && !needs_direct && lit==Some(true) && !game_seen && !strict(&pick.package) {
+                self.repeat=verified.is_some_and(|uid|prior.as_ref().is_some_and(|(old,name)|*old==uid && name==&pick.package)) && same
+                    && previous_at.is_some_and(|at|(1..=1200).contains(&now_ms.saturating_sub(at)));
+                self.passive=verified.map(|uid|(uid,pick.package.clone()));
+            }
+            return Focus::found(pick, lit, true);
+        }
         if overlay { return Focus::missing(lit, true); }
         if let Some(p) = direct.filter(|_| !force) { return Focus::found(Pick::new(p, "acc", false), lit, true); }
         if let Some(p) = clean {

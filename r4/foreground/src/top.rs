@@ -179,6 +179,41 @@ impl Top {
         }
         main
     }
+    /// Strong WM evidence may resolve a repeated same-app process and an
+    /// auxiliary *child*, never a competing main process, hint, or missing row.
+    /// Read UID only for this optional checkpoint, not for every observed task.
+    pub fn passive_only(&self, root:&Root, app:&str, uid:u32, protected:&impl Fn(&str)->bool)->bool {
+        if !matches!(self.source,Some(PROCS|UNIFIED)) || self.entries.len()>16 || package::home(app)
+            || package::auxiliary(app) || protected(app) {return false;}
+        let Ok(proc)=root.proc_dir() else{return false;};
+        let mut main=0;
+        for (pid,v) in &self.entries {
+            let Some(id)=v else{return false;};
+            if id.start.is_none_or(|s|s==0){return false;}
+            if id.native || id.argv0.is_empty(){continue;}
+            let Some(pkg)=package::base(&id.argv0) else{return false;};
+            if protected(pkg) || package::home(pkg) || package::assistant(pkg) || pkg.contains("camera")
+                || matches!(pkg,"com.tencent.mm"|"com.eg.android.AlipayGphone") {return false;}
+            if id.argv0!=pkg {
+                if id.argv0.contains("camera") || id.argv0.contains("overlay") || id.argv0.contains("float") || id.argv0.contains("incall") || id.argv0.contains("game") {return false;}
+                // An idle input or accessibility helper is not a second
+                // foreground. Both WM keyboard flags must already be false.
+                if package::auxiliary(pkg) && !package::passive_worker(pkg){return false;}
+                continue;
+            }
+            if pkg!=app || main>=2{return false;}
+            let Ok(dir)=Root::process(&proc,*pid) else{return false;};
+            let Ok(file)=Root::process_file(&dir,"status") else{return false;};
+            let mut text=String::with_capacity(1024);
+            if file.take(8193).read_to_string(&mut text).is_err() || text.len()>8192 || text.contains('\0'){return false;}
+            let mut ids=text.lines().filter_map(|l|l.strip_prefix("Uid:"));
+            let Some(line)=ids.next() else{return false;};
+            let mut values=line.split_ascii_whitespace();
+            if ids.next().is_some() || !(0..4).all(|_|values.next().and_then(|w|w.parse::<u32>().ok())==Some(uid)) || values.next().is_some(){return false;}
+            main+=1;
+        }
+        main>0
+    }
     fn classified(&self)->bool {
         self.entries.iter().all(|(_,p)|p.as_ref().is_some_and(|id| !id.native))
     }

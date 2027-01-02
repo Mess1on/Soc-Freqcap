@@ -54,10 +54,10 @@ fn relevant_window(bytes: &[u8]) -> bool {
     let Some(&first) = s.first() else { return false };
     if first >= 0x80 { return true; }
     if !matches!(first,b'D'|b'*'|b'm'|b't'|b'P'){return false;}
-    const PREFIXES: [&[u8]; 10] = [
+    const PREFIXES: [&[u8]; 12] = [
         b"Display: mDisplayId=", b"Display #", b"* Task{", b"mCurrentFocus=",
         b"mFocusedApp=", b"mResumedActivity:", b"mResumedActivity=",
-        b"topResumedActivity=", b"topResumedActivity:", b"mTopFullscreenOpaqueWindowState=",
+        b"topResumedActivity=", b"topResumedActivity:", b"mTopFullscreenOpaqueWindowState=", b"mIsImeShowing=", b"mImeShowing=",
     ];
     PREFIXES.iter().any(|p| s.starts_with(p))
         // Failure markers must still reach the shared line checker.

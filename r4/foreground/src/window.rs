@@ -63,12 +63,15 @@ struct Windows {
     conflict: bool,
     seen_focus: bool,
     torn_focus: bool,
+    panels:u8, eligible_display:bool, visible:u8, task_uid:Option<u32>, no_delay:bool, ime_hidden:u8,
     shade: bool,
 }
 
 impl Windows {
     fn line(&mut self, s: &str) {
         if let Some(id) = s.strip_prefix("Display: mDisplayId=").or_else(|| s.strip_prefix("Display #")) {
+            self.panels=self.panels.saturating_add(1);
+            self.eligible_display=id.split([' ',':',',']).next()==Some("0");
             self.secondary = id.split([' ', ':', ',']).next() != Some("0");
             return;
         }
@@ -77,6 +80,24 @@ impl Windows {
                 self.other = component(s).map(str::to_owned);
             }
             return;
+        }
+        for (key,bit) in [("mIsImeShowing=",1),("mImeShowing=",2)] {
+            if let Some(raw)=s.strip_prefix(key) {
+                self.no_delay |= self.ime_hidden&bit!=0 || raw.split_ascii_whitespace().next()!=Some("false");
+                self.ime_hidden |= bit;
+                return;
+            }
+        }
+        if s.starts_with("* Task{") && !(s.contains(" visible=false ") && s.contains(" visibleRequested=false ")
+            && !s.contains("visible=true") && !s.contains("visibleRequested=true")) {
+            self.visible=self.visible.saturating_add(1);
+            for key in ["visible=","visibleRequested=","mode="] {
+                if s.split_ascii_whitespace().filter(|part|part.starts_with(key)).count()!=1 {self.no_delay=true;}
+            }
+            self.no_delay |= !matches!(task(s),Some((_,false)));
+            let mut ids=s.trim_end_matches('}').split_ascii_whitespace().filter_map(|v|v.strip_prefix("A="));
+            self.task_uid=ids.next().and_then(|t|t.split_once(':')).and_then(|(u,_)|u.parse().ok());
+            self.no_delay |= ids.next().is_some();
         }
         if let Some((name, floating)) = task(s) {
             if floating {
@@ -106,6 +127,7 @@ impl Windows {
             return;
         };
         let candidate = component(s);
+        self.no_delay |= candidate.is_none() || !s.contains(" u0 ") || slot.is_some();
         if let Some(first) = slot.as_deref() {
             self.conflict |= candidate != Some(first);
         } else {
@@ -113,6 +135,14 @@ impl Windows {
         }
     }
 
+    // Never a pick. Only delays an optional second probe on unanimous output.
+    fn passive_uid(&self,name:&str)->Option<u32>{
+        if self.ime_hidden!=3 || self.panels!=1 || !self.eligible_display || self.visible!=1 || self.no_delay
+            || self.torn_focus || self.conflict || self.shade || self.unknown_float
+            || !self.floats.is_empty() || self.other.is_some() || self.resumed.as_deref().is_some_and(|p|p!=name)
+            || [self.focus.as_deref(),self.app.as_deref(),self.top.as_deref(),self.full.as_deref()].iter().any(|v|*v!=Some(name)){return None;}
+        self.task_uid.filter(|u|(10000..20000).contains(u))
+    }
     fn floating(&self, p: &str) -> bool {
         self.unknown_float || self.floats.iter().any(|f| f == p)
     }
@@ -121,7 +151,7 @@ impl Windows {
         self.shade || self.focus.as_deref().is_some_and(|p| auxiliary(p) || self.floating(p))
     }
 
-    // Scene is an auxiliary process in the cpuset. Only a complete WM snapshot
+    // A monitor may be auxiliary in the cpuset. Only a complete WM snapshot
     // can prove that it owns a fullscreen task rather than a monitor overlay.
     fn monitor_window(&self, game: &impl Fn(&str) -> bool) -> Option<Pick> {
         const SCENE: &str = "com.omarea.vtools";
@@ -222,10 +252,14 @@ impl Input {
     }
 }
 
-pub(crate) fn probe(root: &Root, game: &impl Fn(&str) -> bool, direct_only: bool) -> (Option<Pick>, bool) {
+pub(crate) fn probe(root: &Root, game: &impl Fn(&str) -> bool, direct_only: bool, passive:&mut Option<u32>) -> (Option<Pick>, bool) {
+    *passive=None;
     let mut windows = Windows::default();
     if Query::Window.run(root, |line| windows.line(line)) {
         if let Some(pick) = windows.pick(game) {
+            if !direct_only && !pick.overlay && pick.source=="window" && !game(&pick.package) {
+                *passive=windows.passive_uid(&pick.package);
+            }
             let overlay = pick.overlay;
             return (Some(pick), overlay);
         }

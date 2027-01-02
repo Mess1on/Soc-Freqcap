@@ -694,3 +694,20 @@ fn nonmatching_command_scratch_does_not_leak_a_prior_match(){
     r.put("proc/500/cmdline","dev.example\0ok");r.worker.next_scan=0;r.tick(1500);
     assert_eq!(affinity_get(501).unwrap(),Some(7));r.worker.release(&r.p).unwrap();
 }
+
+#[test]
+fn negative_uid_hints_never_select_root_or_a_shared_target(){
+    let ids=BTreeSet::from([10046,10123]);
+    for uid in [0,1000,10046,10123,110046]{assert!(!unrelated_uid(uid,&ids));}
+    assert!(unrelated_uid(10047,&ids));
+}
+#[test]
+fn unmatched_workers_skip_affinity_but_still_restore(){
+    let mut r=Rig::new();r.rules("dev.example|all|0-3\n");r.tick(1000);
+    assert_eq!(r.worker.owned.len(),3);
+    r.rules("dev.example|all|system\ndev.example|e:52656e646572546872656164|low\n");
+    r.tick(3500);assert_eq!(r.worker.owned.len(),1);assert!(r.worker.owned.contains_key(&502));
+    assert_eq!(affinity_get(501).unwrap(),Some(255));
+    r.put("proc/500/task/502/status","Tgid: 500\nUid: 10048 10048 10048 10048\n");
+    let n=writes().len();r.tick(6000);assert_eq!(writes().len(),n);
+}

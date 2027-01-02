@@ -105,6 +105,7 @@ impl Axis {
 #[derive(Default)]
 pub(super) struct Efficiency {
     pub(super) eco: super::economy::Economy,
+    pub(super) study: super::study::Study,
     axes: [Axis; 17],
     daily: super::daily::Daily,
     by_app: super::usage::Usage,
@@ -176,6 +177,7 @@ impl Efficiency {
     }
     pub(super) fn invalidate(&mut self) {
         self.eco.boundary();
+        self.study.boundary();
         self.idle_axes=0;
         self.eligible = false;
         self.only_wait=false;
@@ -200,6 +202,9 @@ impl Efficiency {
             "eff_energy={},{},{},{},{},{}",
             m.state, m.on_ms, m.on_mj, m.off_ms, m.off_mj, m.gaps
         );
+        if m.on_charge_mj!=0 || m.off_charge_mj!=0 {
+            let _=writeln!(extra,"eff_charge_mj={},{}",m.on_charge_mj,m.off_charge_mj);
+        }
         let _ = writeln!(extra, "eff_events={},{}", self.coalesced, self.late);
         if let Some((own, child)) = self.usage {
             let _ = writeln!(extra, "eff_cost={own},{child},{}", upper95(&self.latency));
