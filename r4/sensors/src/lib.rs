@@ -176,6 +176,13 @@ impl Monitor {
     /// Independent passive meter view; never feeds policy inputs.
     pub fn interrupt_meter(&mut self) { self.meter.gap(); }
     pub fn discard_meter_interval(&mut self, previous:MeterSummary) { self.meter.reject(previous); }
+    /// Only during a short extra step. Reuse the enumerated zones, not a cached temperature.
+    pub fn ceiling_safe(&mut self,root:&Path,ms:i64)->bool {
+        if self.path!=root || self.off || ms<self.last || ms<=0 {return false;}
+        let Some(fs)=Root::new(root) else{return false;};
+        let t=self.thermal.hottest(&fs,ms/1000,true);
+        (1000..75000).contains(&t) && self.thermal.skin(&fs,ms/1000)<40 && fs.adpf()<=0
+    }
     pub fn meter_summary(&self) -> MeterSummary {
         self.meter.summary()
     }

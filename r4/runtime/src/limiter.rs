@@ -1,10 +1,17 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-//! Per-policy trial decisions only. The coordinator owns writes and restoration.
-use crate::{config::Config, daemon::Input, read_small, Paths};
+//! Dynamic ceiling: one owned policy and one real lower OPP, never a fixed MHz floor.
+//! The coordinator is the sole actuator and owns withdrawal on all invalidations.
+use crate::{daemon::Input, read_small, Paths};
 use sf_device::Policy;
 use std::fmt::Write;
 
 const HOLD_MS: i64 = 3000;
+pub(crate) const PROBE_MS: i64 = 1200;
+pub(crate) const GUARD_POLL_MS: i32 = 180;
+const MIN_INTERVAL_MS: i64 = 100;
+const MAX_INTERVAL_MS: i64 = 1100;
+const REARM_MS: i64 = 15_000;
+const FAILURE_MS: i64 = 30_000;
 pub(crate) const LOW_PCT: u32 = 30;
 type Stat = [Option<[u64; 8]>; 16];
 
@@ -19,9 +26,7 @@ fn parse(text: &str) -> Option<Stat> {
         else {
             continue;
         };
-        let Some(row) = cpus.get_mut(id) else {
-            continue;
-        };
+        let row = cpus.get_mut(id)?;
         // guest and guest_nice are already included in user and nice.
         let mut ticks = [0; 8];
         let mut n = 0;
@@ -111,11 +116,12 @@ pub(crate) fn step(p: &Policy, base: i64, min: i64, cur: i64) -> Result<i64, &'s
     if base <= 0 || base > p.hw_max || !p.frequencies.contains(&base) {
         return Err("invalid_base");
     }
-    let high = base - base / 10;
+    let high = base - base * 14 / 100;
+    if p.boost.contains(&base){return Err("no_step");}
     if !(high..=p.hw_max).contains(&cur) {
         return Err("frequency");
     }
-    let next = p.snap(base - 1).filter(|&v| v >= high).ok_or("no_step")?;
+    let next = p.snap(base - 1).filter(|&v| v >= high && !p.boost.contains(&v)).ok_or("no_step")?;
     if min <= 0 || min < p.hw_min || next <= min {
         return Err("floor");
     }
@@ -135,6 +141,9 @@ struct Window {
     deadline: i64,
     retry_at: i64,
     setbacks: u8,
+    fingerprint: u64,
+    min: i64,
+
 }
 
 impl Window {
@@ -142,6 +151,8 @@ impl Window {
         self.low_ms = 0;
         self.high_samples = 0;
         self.base = 0;
+        self.min = 0;
+
     }
 
     fn stop(&mut self, now: i64, pressure: bool) {
@@ -154,7 +165,9 @@ impl Window {
         } else {
             self.setbacks.saturating_sub(1)
         };
-        self.retry_at = now.saturating_add(3000 << self.setbacks);
+        self.retry_at = now.saturating_add(if pressure {
+            FAILURE_MS.saturating_mul(1_i64 << self.setbacks.saturating_sub(1)).min(120_000)
+        } else { REARM_MS });
         self.deadline = 0;
         self.target = 0;
     }
@@ -170,6 +183,28 @@ pub(crate) struct Limiter {
     windows: [Window; 16],
     proposed: bool,
     confirmed: bool,
+    /// Domain selected for this quiet episode; never move an active lease.
+    selected: Option<u32>,
+    /// Frequency table and membership generation, including all siblings.
+    generation: u64,
+    domain: Option<u32>,
+    online: u32,
+    retry:i64,
+    started_at:i64,
+    active_ms:u64,
+    observations:[u64;8],
+    /// Do not grant again in the same quiet episode after a timeout.
+    spent: bool,
+    started_count: u64,
+    matched_count: u64,
+    exited_count: u64,
+    rejected_count: u64,
+    pressure_count: u64,
+    external_count: u64,
+    touch_count: u64,
+    last_policy: Option<u32>,
+    last_normal: i64,
+    last_trial: i64,
     why: Option<&'static str>,
 }
 
@@ -200,188 +235,156 @@ pub(crate) fn wait_pct(before: i64, after: i64, dt: i64) -> Option<i64> {
 }
 
 impl Limiter {
-    pub(crate) fn sample(&mut self, p: &Paths, cfg: &Config, input: &Input, policies: &[Policy]) {
-        let s = &input.sample;
-        if s.charging || !matches!(s.stat_power, "on" | "sensor") {
-            let why = if s.charging {
-                "charging"
-            } else if s.stat_power == "plugged" {
-                "plugged"
-            } else {
-                "power_unknown"
-            };
-            self.lost(input.now, why);
-            return;
+    pub(crate) fn select(policies:&[Policy])->Option<u32>{
+        // Never infer a cluster from the index or number of cores.
+        let p=policies.iter().min_by_key(|p|p.hw_max)?;
+        let mut seen=0;
+        for x in policies {
+            if x.id>=16 || x.members==0 || x.members&seen!=0 || x.members&(1<<x.id)==0
+                || x.hw_min<=0 || x.hw_max<=x.hw_min || x.frequencies.len()<2
+                || x.frequencies[0]<x.hw_min || x.frequencies.last().is_none_or(|q|*q>x.hw_max)
+                || !x.frequencies.windows(2).all(|q|q[0]<q[1]) || (x.id!=p.id && x.hw_max==p.hw_max) {return None;}
+            seen|=x.members;
         }
-        let total = read_small(&p.root.join("proc/pressure/cpu"), 1024)
-            .ok()
-            .and_then(|v| some_total(std::str::from_utf8(&v).ok()?));
-        let Some(total) = total else {
-            self.lost(input.now, "pressure");
-            return;
-        };
-        let Some(stat) = read_stat(p) else {
-            self.lost(input.now, "sample_lost");
-            return;
-        };
-        let mode = cfg.fields.number("LIMITER_SAMPLE", 1, 3, 3);
-        self.observe(stat, input, mode, policies, total);
+        Some(p.id)
     }
+    fn shape(policies:&[Policy])->u64 {
+        policies.iter().fold(0u64,|h,p|h.rotate_left(11)^crate::daemon::energy_map::shape(p).rotate_left(p.id&63))
+    }
+    pub(crate) fn sample(&mut self, p:&Paths, input:&Input, policies:&[Policy]) {
+        if input.sample.charging || input.sample.stat_power!="on" {self.lost(input.now,"charging");return;}
+        let Some((stat,total))=Self::meters(p) else{self.lost(input.now,"sample_lost");return;};
+        self.observe(stat,input,2,policies,total);
+    }
+    fn meters(p:&Paths)->Option<(Stat,i64)>{
+        let bytes=read_small(&p.root.join("proc/pressure/cpu"),1024).ok()?;
+        Some((read_stat(p)?,some_total(std::str::from_utf8(&bytes).ok()?)?))
+    }
+    pub(crate) fn interrupt(&mut self,now:i64){self.lost(now,"guard");}
+    pub(crate) fn touch_edge(&mut self){self.spent=false;}
+    pub(crate) fn stale(&self,id:u32,base:i64)->bool { self.last_policy!=Some(id) || self.last_normal!=base || !self.confirmed }
 
-    pub(crate) fn interrupt(&mut self, now:i64) {self.lost(now,"guard");}
-    pub(crate) fn reject(&mut self, index:usize,now:i64) {
-        self.windows[index].stop(now,true);
-        self.proposed=false;
-        self.why=Some("veto");
-    }
-    fn lost(&mut self, now: i64, why: &'static str) {
-        for w in &mut self.windows {
-            w.stop(now, true);
-            w.peak = None;
+    pub(crate) fn lost(&mut self,now:i64,why:&'static str){
+        if let Some(id)=self.selected.take(){
+            let w=&mut self.windows[id as usize];let failed=!matches!(why,"trial_expired"|"touch"|"focus");
+            w.stop(now,failed);self.retry=self.retry.max(w.retry_at);
+            if self.confirmed {self.exited_count+=1;self.active_ms+=now.saturating_sub(self.started_at).clamp(0,PROBE_MS) as u64;}
+            if matches!(why,"busy"|"pressure"){self.pressure_count+=1;}
+            if why=="touch"{self.touch_count+=1;}
+            if why=="external"{self.external_count+=1;}
+            self.spent=true;
         }
-        self.at = now;
-        self.mode = 0;
-        self.total_us = None;
-        self.proposed = false;
-        self.confirmed = false;
-        self.why = Some(why);
+        if let Some(i)=self.domain.take(){let w=&mut self.windows[i as usize];w.reset_samples();w.peak=None;}
+        self.at=now;self.total_us=None;self.mode=0;self.proposed=false;self.confirmed=false;self.why=Some(why);
     }
-
-    fn observe(&mut self, stat: Stat, input: &Input, mode: i32, policies: &[Policy], total: i64) {
-        let now = input.now;
-        let dt = now.saturating_sub(self.at);
-        let wait = self.total_us.and_then(|old| wait_pct(old, total, dt));
-        let fresh = self.mode == mode && self.app == input.package && (100..=1500).contains(&dt);
-        let pressure = !(0..5).contains(&input.sample.psi_pct) || !matches!(wait, Some(0..=4));
-        self.proposed = false;
-        self.confirmed = false;
-        self.why = Some(if !fresh {
-            "warmup"
-        } else if pressure {
-            "pressure"
+    pub(crate) fn reject(&mut self,now:i64,why:&'static str){
+        self.rejected_count+=1;self.lost(now,why);
+    }
+    pub(crate) fn submitted(&mut self,now:i64,ok:bool){
+        self.started_count+=1;
+        if ok {self.started_at=now;self.matched_count+=1;self.confirmed=true;self.proposed=false;}
+    }
+    pub(crate) fn remaining(&self,now:i64)->i64 {
+        let Some(id)=self.selected else{return 0;};let w=self.windows[id as usize];
+        if now<self.started_at || now<self.at {return 0;}
+        w.deadline.saturating_sub(now).clamp(0,PROBE_MS)
+    }
+    pub(crate) fn unchanged(&self,policies:&[Policy],min:i64)->bool {
+        self.selected.is_some_and(|id| self.confirmed && self.generation==Self::shape(policies)
+            && self.windows[id as usize].min==min && Self::select(policies)==Some(id))
+    }
+    pub(crate) fn is_cooling(&self,now:i64)->bool {now<self.retry}
+    pub(crate) fn active_pressure(&mut self,p:&Paths,now:i64)->bool{
+        let Some(id)=self.selected else{return true;};let dt=now.saturating_sub(self.at);
+        if dt<MIN_INTERVAL_MS{return dt<0;}
+        if dt>MAX_INTERVAL_MS{return true;}
+        let Some((stat,total))=Self::meters(p)else{return true;};
+        let busy=self.stressed(&stat,total,dt,self.online,self.windows[id as usize].baseline);
+        self.prev=stat;self.total_us=Some(total);self.at=now;busy
+    }
+    fn stressed(&self,stat:&Stat,total:i64,dt:i64,online:u32,baseline:u32)->bool {
+        if online==0 || stat.iter().enumerate().any(|(i,v)|v.is_some()!=(online&(1<<i)!=0)) {return true;}
+        let Some(peak)=load(&self.prev,stat,online,false) else{return true;};
+        !matches!(self.total_us.and_then(|v|wait_pct(v,total,dt)),Some(0..=4)) || peak>=55 || (peak>=35 && peak>=baseline+15)
+    }
+    fn observe(&mut self,stat:Stat,input:&Input,mode:i32,policies:&[Policy],total:i64){
+        let now=input.now;
+        let Some(id)=Self::select(policies) else {self.lost(now,"domain");return;};
+        let p=policies.iter().find(|p|p.id==id).unwrap();
+        let online=policies.iter().fold(0,|m,x|m|x.members);
+        if stat.iter().enumerate().any(|(i,x)| x.is_some()!=(online&(1<<i)!=0)) {self.lost(now,"sample_lost");return;}
+        let generation=Self::shape(policies);
+        let dt=now.saturating_sub(self.at);
+        let same=self.domain==Some(id) && self.generation==generation && online==self.online && self.mode==mode && self.app==input.package
+            && (MIN_INTERVAL_MS..=MAX_INTERVAL_MS).contains(&dt);
+        let load=if same {load(&self.prev,&stat,online,false)} else {None};
+        let queue=self.total_us.and_then(|x|wait_pct(x,total,dt));
+        if !same {self.lost(now,"warmup");}
+        if self.app!=input.package{self.spent=false;self.app.clone_from(&input.package);}
+        self.at=now;self.generation=generation;self.mode=mode;self.domain=Some(id);self.online=online;
+        self.total_us=Some(total);self.prev=stat;
+        let w=&mut self.windows[id as usize];
+        w.members=p.members;w.online=p.members;w.fingerprint=crate::daemon::energy_map::shape(p);w.peak=None;
+        let Some(peak)=load else {if same {self.lost(now,"sample_lost");}return;};
+        if !(0..5).contains(&input.sample.psi_pct) || !matches!(queue,Some(0..=4)) {self.lost(now,"pressure");return;}
+        if w.deadline!=0 {
+            if peak>=55 || (peak>=35 && peak>=w.baseline+15) {self.lost(now,"busy");return;}
+            if now>=w.deadline {self.lost(now,"trial_expired");return;}
         } else {
-            "sample_lost"
-        });
-        // Linux emits per-CPU stat rows only for online CPUs. Never average in
-        // offline siblings or credit a delta across a hotplug transition.
-        let mut online = 0u32;
-        for (id, row) in stat.iter().enumerate() {
-            if row.is_some() {
-                online |= 1 << id;
+            if peak>=LOW_PCT {
+                // A new busy episode can rearm, but never in the same quiet span.
+                self.spent=false;w.reset_samples();self.why=Some("busy");return;
             }
+            if now<self.retry || now<w.retry_at {w.reset_samples();self.why=Some("backoff");return;}
+            if w.base>0 {w.low_ms=(w.low_ms+dt).min(HOLD_MS);}
+            self.why=Some("warmup");
         }
-        for (id, w) in self.windows.iter_mut().enumerate() {
-            w.peak = None;
-            let Some(p) = policies.iter().find(|p| p.id as usize == id) else {
-                w.stop(now, true);
-                w.members = 0;
-                continue;
-            };
-            let mask = p.members & online;
-            let same = w.members == p.members && w.online == mask;
-            w.members = p.members;
-            w.online = mask;
-            if !fresh || !same || pressure {
-                w.stop(now, true);
-                continue;
-            }
-            let Some(peak) = load(&self.prev, &stat, mask, false) else {
-                w.stop(now, true);
-                continue;
-            };
-            if w.deadline != 0 {
-                let rebound = peak >= 55 || (peak >= 35 && peak >= w.baseline + 15);
-                if rebound || now >= w.deadline {
-                    w.stop(now, rebound);
-                    self.why = Some(if rebound { "busy" } else { "trial_expired" });
-                    continue;
-                }
-            } else {
-                if now < w.retry_at {
-                    self.why = Some("backoff");
-                    continue;
-                }
-                let pct = if mode == 1 {
-                    load(&self.prev, &stat, mask, true).unwrap_or(100)
-                } else {
-                    peak
-                };
-                if peak >= 35 || pct >= LOW_PCT {
-                    w.reset_samples();
-                    self.why = Some("busy");
-                    continue;
-                }
-                if w.base > 0 {
-                    w.low_ms = (w.low_ms + dt).min(HOLD_MS);
-                }
-                self.why = Some("warmup");
-            }
-            w.peak = Some(peak);
-        }
-        self.prev = stat;
-        self.total_us = Some(total);
-        self.at = now;
-        self.mode = mode;
-        if self.app != input.package {
-            self.app.clone_from(&input.package);
-        }
+        w.peak=Some(peak);
     }
-
-    pub(crate) fn target(
-        &mut self,
-        policy: &Policy,
-        base: i64,
-        min: i64,
-        cur: i64,
-        live_max: i64,
-    ) -> Option<i64> {
-        let w = self.windows.get_mut(policy.id as usize)?;
-        if w.members != policy.members || self.at < w.retry_at {
-            return None;
-        }
-        if w.deadline != 0 {
-            if w.base != base
-                || live_max != w.target
-                || cur > live_max
-                || step(policy, base, min, cur) != Ok(w.target)
-            {
-                w.stop(self.at, true);
-                self.why = Some("readback");
-                return None;
+    pub(crate) fn target(&mut self,p:&Policy,base:i64,min:i64,cur:i64,live_max:i64)->Option<i64>{
+        if self.domain!=Some(p.id){return None;}
+        let i=p.id as usize;
+        let w=self.windows.get_mut(i)?;
+        if w.members!=p.members || w.online!=p.members || w.fingerprint!=crate::daemon::energy_map::shape(p){self.lost(self.at,"topology");return None;}
+        if w.deadline!=0 {
+            if w.base!=base || w.min!=min || self.at>=w.deadline || live_max!=w.target || !(min..=live_max).contains(&cur) {
+                self.lost(self.at,"external");return None;
             }
-            self.confirmed = true;
-            return Some(w.target);
+            self.confirmed=true;return Some(w.target);
         }
-        // A restored base must actually be visible before crediting quiet time.
-        if base <= 0 || live_max != base {
-            w.reset_samples();
-            self.why = Some("readback");
-            return None;
-        }
-        if w.base != base {
-            w.reset_samples();
-            w.base = base;
-        }
-        let peak = w.peak.take()?;
-        let next = match step(policy, base, min, cur) {
-            Ok(next) if cur <= base && cur > next => next,
-            result => {
-                w.high_samples = 0;
-                self.why = Some(result.err().unwrap_or("frequency"));
-                return None;
-            }
+        if self.spent {self.why=Some("spent");return None;}
+        if self.at<self.retry || self.at<w.retry_at {return None;}
+        if base<=0 || live_max!=base {w.reset_samples();self.why=Some("readback");return None;}
+        if w.base!=base || w.min!=min {w.reset_samples();w.base=base;w.min=min;}
+        let peak=w.peak.take()?;
+        let next=match step(p,base,min,cur){
+            Ok(n) if cur>n && cur<=base && p.frequencies.contains(&cur)=>n,
+            result=>{w.high_samples=0;self.why=Some(result.err().unwrap_or("frequency"));return None;}
         };
-        w.high_samples = (w.high_samples + 1).min(2);
-        if w.low_ms < HOLD_MS || w.high_samples < 2 {
-            return None;
-        }
-        w.deadline = self.at.saturating_add(6000);
-        w.baseline = peak;
-        w.target = next;
-        self.proposed = true;
+        w.high_samples=(w.high_samples+1).min(2);
+        if w.low_ms<HOLD_MS || w.high_samples<2{return None;}
+        w.target=next;w.baseline=peak;w.deadline=self.at.saturating_add(PROBE_MS);
+        self.started_at=self.at;self.selected=Some(p.id);self.proposed=true;
+        self.last_policy=Some(p.id);self.last_normal=base;self.last_trial=next;
         Some(next)
     }
 
+    // One classification per completed frame, not per domain. No foreground names.
+    pub(crate) fn counters(&mut self,out:&mut String) {
+        let slot=if self.confirmed {0} else {match self.why.unwrap_or("off") {
+            "warmup"|"frequency"=>1,"pressure"|"busy"=>2,"guard"|"charging"|"touch"|"focus"|"off"=>3,
+            "domain"|"model"|"no_step"|"floor"=>4,"unowned"|"external"|"readback"=>5,
+            "spent"|"backoff"|"trial_expired"=>6,_=>7,
+        }};
+        self.observations[slot]=self.observations[slot].saturating_add(1);
+        let start=out.len();
+        let [a,b,c,d,e,f,g,h]=self.observations;
+        let _=writeln!(out,"dc_observe={a},{b},{c},{d},{e},{f},{g},{h}");
+        if self.started_count>0 || self.rejected_count>0 {
+           let _=writeln!(out,"dc_counts={},{},{},{},{},{},{},{},{},{},{}",self.started_count,self.matched_count,self.exited_count,self.rejected_count,self.pressure_count,self.touch_count,self.external_count,self.active_ms,self.last_policy.unwrap_or(16),self.last_normal,self.last_trial);
+        }
+        if out.len()>8191 {out.truncate(start);}
+    }
     pub(crate) fn status(&self, out: &mut String) {
         // sf-events observes frequency events, not reliable hardware cycle counts.
         let src = match self.mode {
@@ -450,9 +453,9 @@ mod tests {
                 (3..=4).contains(&i).then_some(1_800_000)
             );
         }
-        assert_eq!(l.windows[0].retry_at, 11_000);
+        assert_eq!(l.windows[0].retry_at, 35_000);
         l.lost(6000, "sample_lost");
-        assert_eq!(l.windows[0].retry_at, 11_000);
+        assert_eq!(l.windows[0].retry_at, 35_000);
         assert_eq!(step(&p, 2_000_000, 1_800_000, 2_000_000), Err("floor"));
         assert_eq!(step(&p, 2_000_000, p.hw_min, 1_700_000), Err("frequency"));
         assert_eq!(step(&p, 1_700_000, p.hw_min, 1_700_000), Err("no_step"));
@@ -468,38 +471,42 @@ mod tests {
 
     #[test]
     fn cluster_peak_veto_and_fresh_base_after_expiry() {
-        let mut p = policy();
-        p.members = 7; // cpu2 offline
-        let mut l = Limiter::default();
-        let mut input = Input::default();
-        input.sample.psi_pct = 0;
-        let mut busy = 0;
-        for i in 0..=19 {
-            input.now = i * 1000;
-            busy += if i == 3 { 40 } else { 10 };
-            let total = (i + 1) * 100;
-            let stat = parse(&format!(
-                "cpu0 {busy} 0 0 {}\ncpu1 0 0 0 {total}",
-                total - busy
-            ))
-            .unwrap();
-            l.observe(stat, &input, 1, std::slice::from_ref(&p), 0);
-            let live = if (7..=15).contains(&i) {
-                1_800_000
-            } else {
-                p.hw_max
-            };
-            let want = (6..12).contains(&i) || i == 19;
-            assert_eq!(
-                l.target(&p, p.hw_max, p.hw_min, live, live),
-                want.then_some(1_800_000),
-                "tick {i}"
-            );
-            if i == 6 {
-                assert!(!l.confirmed);
-            }
+        let mut p=policy();p.members=7;
+        let mut l=Limiter::default();let mut x=Input::default();x.sample.psi_pct=0;
+        for i in 1..=20 {
+            x.now=i*350;
+            let stat=parse(&format!("cpu0 {} 0 0 {}\ncpu1 0 0 0 {}",10*i,90*i,100*i)).unwrap();
+            l.observe(stat,&x,1,std::slice::from_ref(&p),0);
+            assert!(l.target(&p,p.hw_max,p.hw_min,p.hw_max,p.hw_max).is_none());
         }
-        l.lost(20_000, "sample_lost");
-        assert_eq!(l.windows[0].retry_at, 26_000);
+        assert_eq!(l.domain,None);
     }
+    #[test]
+    fn different_numbers_one_step_never_renew_or_staircase(){
+        let mut p=policy(); p.id=4;p.members=1<<4;
+        p.frequencies=vec![500000,1260000,1630000,1720000,2000000];
+        let mut big=policy();big.hw_max=3000000;big.frequencies.push(3000000);
+        let policies=[big,p.clone()];let mut x=Input::default();x.sample.psi_pct=0;
+        let mut l=Limiter::default();let mut leases=0;
+        for i in 0..=170 {
+            x.now=1000+i*350;
+            let stat=parse(&format!("cpu0 {} 0 0 {}\ncpu4 {} 0 0 {}",5*i,95*i,5*i,95*i)).unwrap();
+            l.observe(stat,&x,2,&policies,i*50);
+            assert!(l.target(&policies[0],3000000,500000,3000000,3000000).is_none());
+            let live=if (10..=12).contains(&i){1720000}else{2000000};
+            if let Some(v)=l.target(&p,2000000,500000,live,live){
+                assert_eq!(v,1720000);assert!((9..=12).contains(&i));
+                if l.proposed {l.submitted(x.now,true);leases+=1;}
+            }
+            if i==9 {assert_eq!(l.remaining(x.now+1199),1);assert_eq!(l.remaining(x.now+1200),0);}
+        }
+        assert_eq!(leases,1);assert!(l.spent);assert_eq!(l.selected,None);
+        let mut tie=p.clone();tie.id=5;tie.members=32;
+        assert_eq!(Limiter::select(&[p.clone(),tie]),None);
+        p.frequencies[3]=1719999;
+        assert_eq!(step(&p,2000000,500000,2000000),Err("no_step"));
+        p.frequencies[3]=1720000;p.boost.push(1720000);
+        assert!(step(&p,2000000,500000,2000000).is_err());
+    }
+
 }

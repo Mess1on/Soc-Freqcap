@@ -158,7 +158,7 @@ pub(super) struct EnergyMap {
 /// Fingerprint of everything a cached curve was derived from. A changed
 /// topology, member set, OPP list, boost list or hardware range invalidates
 /// the old verification instead of reusing it.
-pub(super) fn shape(p: &Policy) -> u64 {
+pub(crate) fn shape(p: &Policy) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     let mut mix = |v: u64| {
         h ^= v;
@@ -267,6 +267,18 @@ impl EnergyMap {
         }
         let pick = suggest(&slot.curve, base_khz, 0);
         Some(pick != base_khz && pick == next_khz)
+    }
+
+    /// Dynamic mode only. A larger performance concession needs an exact
+    /// same-domain model, efficient neighbours and a larger cost reduction.
+    pub(super) fn dynamic(&self,p:&Policy,base:i64,next:i64)->bool {
+        let Some(s)=self.slots.iter().find(|s|s.id==p.id && s.shape==shape(p)) else{return false};
+        let c=&s.curve;
+        if c.status!=Status::Ready || c.usable<TIERS || base<=c.reference[0] || base<=next || next*100<base*86 {return false;}
+        let Some(w)=c.points.windows(2).find(|w|w[0].khz==next && w[1].khz==base)else{return false};
+        let (lo,hi)=(w[0],w[1]);
+        !lo.skip && !hi.skip && hi.cost>0 && lo.cost>0 && i128::from(lo.cost)*100<=i128::from(hi.cost)*95
+            && i128::from(lo.perf)*100>=i128::from(hi.perf)*86 && utility(&lo,c.points.last().unwrap(),0)>utility(&hi,c.points.last().unwrap(),0)
     }
 
     // Observed decrease in basis points, not joules or permission to lower a cap.
@@ -1932,6 +1944,20 @@ mod tests {
             assert!(a.test_record().contains("audit_reason=unowned"));
             assert!(!paths.runtime.exists() && !paths.cpus().join("cpufreq/policy0/scaling_max_freq").exists());
         }
+    }
+    #[test]
+    fn approved_wide_budget_is_model_bound_not_a_global_relaxation(){
+        let (t,pols)=sm8750("dynamic");let mut map=EnergyMap::default();map.refresh(&t.root,&pols,10000);
+        for (base,next) in [(1996800,1785600),(1785600,1555200)]{
+            assert_ne!(map.assess(0,base,next),Some(true));
+            assert!(map.dynamic(&pols[0],base,next));
+            let mut altered=pols[0].clone();altered.members=1;
+            assert!(!map.dynamic(&altered,base,next));
+        }
+        assert!(!map.dynamic(&pols[0],1996800,1555200));
+        assert!(!map.dynamic(&pols[1],1689600,1401600));
+        assert!(!map.dynamic(&pols[0],1152000,960000));
+        assert!(!EnergyMap::default().dynamic(&pols[0],1996800,1785600));
     }
     #[test]
     fn native_bends_are_per_domain_and_never_survive_a_bad_table(){

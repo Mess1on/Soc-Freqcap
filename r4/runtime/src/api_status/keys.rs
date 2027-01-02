@@ -61,7 +61,7 @@ pub(super) fn allowed(key: &str) -> bool {
         | "learn_rate" | "learn_sessions" | "learning_weight" | "lim" | "liml0" | "liml1"
         | "liml2" | "limt0" | "limt1" | "limt2" | "lmsrc" | "lmwant" | "lmwhy" | "lrn" | "min_control"
         | "ntier" | "pid" | "prime" | "psi" | "psib" | "psifrz" | "psiv" | "pw" | "r4_boost" | "r4_boost_scene"
-        | "r4_cpuset" | "r4_fas" | "r4_kernel" | "r4_limiter" | "r4_min" | "r4_min_state"
+        | "r4_cpuset" | "r4_fas" | "r4_kernel" | "r4_dynamic" | "r4_limiter" | "r4_min" | "r4_min_state"
         | "r4_offline" | "r4_offline_state" | "r4_scene" | "r4_threads" | "reason" | "relief"
         | "rnd_ev" | "rnd_why" | "scene_category" | "scene_core" | "scene_stage" | "screen"
         | "sf_options" | "skin" | "smart" | "smart_cpu" | "smart_cpu_peak" | "smart_cpu_weighted"

@@ -93,6 +93,9 @@ impl Contact {
         // SAFETY: one initialized poll slot, descriptor borrowed only here.
         self.had_activity && unsafe { libc::poll(&mut slot, 1, 0) } == 0
     }
+    pub(super) fn recent_touch(&self,now:i64)->bool {
+        self.had_activity && self.file.is_none() && self.retry==now.saturating_add(1200)
+    }
     pub(super) fn reset(&mut self) {
         *self = Self::default();
     }

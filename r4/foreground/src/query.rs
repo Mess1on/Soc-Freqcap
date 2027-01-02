@@ -65,7 +65,7 @@ fn relevant_window(bytes: &[u8]) -> bool {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum Query { Window, Input, Power, WeChatCamera, AlipayCamera }
+pub(crate) enum Query { TrialWindow, Window, Input, Power, WeChatCamera, AlipayCamera }
 
 // A pipe signals data, EOF and HUP without timer polling. There is no
 // cancellation callback to run for a Window/Input query. Retain 8 ms polls
@@ -79,7 +79,7 @@ fn poll_ms(query:Query,eof:bool,pidfd:bool,left:std::time::Duration)->i32 {
 impl Query {
     fn slot(self) -> usize {
         match self {
-            Self::Window => 0,
+            Self::Window | Self::TrialWindow => 0,
             Self::Input => 1,
             Self::Power => 2,
             Self::WeChatCamera | Self::AlipayCamera => 3,
@@ -101,12 +101,12 @@ impl Query {
     }
 
     fn attempt(self, root: &Root, line: impl FnMut(&str), keep: impl Fn() -> bool) -> bool {
-        let relevant: fn(&[u8]) -> bool = if matches!(self, Self::Window) { relevant_window } else { accept_all };
+        let relevant: fn(&[u8]) -> bool = if matches!(self, Self::Window|Self::TrialWindow) { relevant_window } else { accept_all };
         let mut feed = Feed { line, partial: Vec::new(), remaining: 2 * 1024 * 1024, relevant };
         #[cfg(all(target_os = "android", not(test)))]
         if root.live { return self.android(&mut feed, keep); }
         let fixture = match self {
-            Self::Window => "dev/soc_freqcap/dumpsys_window",
+            Self::Window | Self::TrialWindow => "dev/soc_freqcap/dumpsys_window",
             Self::Input => "dev/soc_freqcap/dumpsys_input",
             Self::Power => "dev/soc_freqcap/dumpsys_power",
             Self::WeChatCamera => "dev/soc_freqcap/camera_wx",
@@ -137,13 +137,13 @@ impl Query {
             *pending = None;
         }
         let (args, secs): (&[&str], _) = match self {
-            Self::Window => (&["-t", "1", "window", "displays"], 1),
+            Self::Window | Self::TrialWindow => (&["-t", "1", "window", "displays"], 1),
             Self::Input => (&["-t", "1", "input"], 1),
             Self::Power => (&["-t", "2", "power"], 2),
             Self::WeChatCamera => (&["appops", "get", "--user", "current", "com.tencent.mm", "CAMERA"], 1),
             Self::AlipayCamera => (&["appops", "get", "--user", "current", "com.eg.android.AlipayGphone", "CAMERA"], 1),
         };
-        let deadline = Instant::now() + Duration::from_secs(secs);
+        let deadline = Instant::now() + if matches!(self,Self::TrialWindow){Duration::from_millis(70)}else{Duration::from_secs(secs)};
         let mut command = Command::new(if matches!(self, Self::WeChatCamera | Self::AlipayCamera) { "/system/bin/cmd" } else { "/system/bin/dumpsys" });
         command.args(args).env_clear().stdin(Stdio::null()).stderr(Stdio::null()).stdout(Stdio::piped());
         let owner = std::process::id();

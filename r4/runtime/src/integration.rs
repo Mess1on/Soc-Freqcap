@@ -623,7 +623,7 @@ fn smart_thermal_edge_and_fas_reload_are_visible_next_patrol() -> io::Result<()>
 fn limiter_without_ai_uses_live_floor_and_withdraws_to_base() -> io::Result<()> {
     let m=Mirror::new()?;
     let base=CONF.replace("CPU_PCT_LITTLE=55","CPU_PCT_LITTLE=56");
-    fs::write(m.0.config(),format!("{base}LIMITER=1\nR4_OPT_LIMITER=1\n"))?;
+    fs::write(m.0.config(),format!("{base}LIMITER=1\nR4_OPT_LIMITER=1\nR4_OPT_DYNAMIC=1\n"))?;
     m.put(&format!("{C}/policy0/cpuinfo_cur_freq"),"1996800")?;
     m.put("proc/pressure/cpu","some avg10=0.00 total=1000\n")?;
     let mut d=Daemon::claim(&m.0)?;
@@ -632,7 +632,7 @@ fn limiter_without_ai_uses_live_floor_and_withdraws_to_base() -> io::Result<()> 
     input.sample.stat_power="on";
     input.sample.psi_pct=0;
     for i in 1..=5 {
-        m.put("proc/stat",&format!("cpu0 {} 0 0 {}\n",10*i,90*i))?;
+        m.put("proc/stat",&dynamic_stat(i))?;
         assert!(d.prepare(&m.0).is_some());
         d.sampled(&m.0,&input,true)?;
         m.check(if i<5 {"1996800"}else{"1900800"},"2112000","600000000");
@@ -651,7 +651,7 @@ fn limiter_without_ai_uses_live_floor_and_withdraws_to_base() -> io::Result<()> 
 fn limiter_rejects_next_opp_at_live_floor_without_ai() -> io::Result<()> {
     let m=Mirror::new()?;
     let base=CONF.replace("CPU_PCT_LITTLE=55","CPU_PCT_LITTLE=56");
-    fs::write(m.0.config(),format!("{base}LIMITER=1\nR4_OPT_LIMITER=1\n"))?;
+    fs::write(m.0.config(),format!("{base}LIMITER=1\nR4_OPT_LIMITER=1\nR4_OPT_DYNAMIC=1\n"))?;
     // 硬件下限 384000，但在用下限正好为下一档；即使负载平稳也不得试压。
     let dir=format!("{C}/policy0");
     m.put(&format!("{dir}/scaling_min_freq"),"1900800")?;
@@ -663,7 +663,7 @@ fn limiter_rejects_next_opp_at_live_floor_without_ai() -> io::Result<()> {
     input.sample.stat_power="on";
     input.sample.psi_pct=0;
     for i in 1..=8 {
-        m.put("proc/stat",&format!("cpu0 {} 0 0 {}\n",10*i,90*i))?;
+        m.put("proc/stat",&dynamic_stat(i))?;
         assert!(d.prepare(&m.0).is_some());
         let s=d.sampled(&m.0,&input,true)?;
         contains_all(&s,&["cpu_min_khz_0=1900800","cpu_max_khz_0=1996800","cpu_goal_0=1996800","lim=0"]);
@@ -1591,7 +1591,7 @@ fn devfreq_khz_is_diagnostic_only_even_on_a_known_path() -> io::Result<()> {
 fn limiter_withdrawal_never_lifts_above_pretrial_cap() -> io::Result<()> {
     let m=Mirror::new()?;
     let base=CONF.replace("CPU_PCT_LITTLE=55","CPU_PCT_LITTLE=56");
-    fs::write(m.0.config(),format!("{base}LIMITER=1\nR4_OPT_LIMITER=1\n"))?;
+    fs::write(m.0.config(),format!("{base}LIMITER=1\nR4_OPT_LIMITER=1\nR4_OPT_DYNAMIC=1\n"))?;
     m.put(&format!("{C}/policy0/cpuinfo_cur_freq"),"1996800")?;
     m.put("proc/pressure/cpu","some avg10=0.00 total=1000\n")?;
     let mut d=Daemon::claim(&m.0)?;
@@ -1599,7 +1599,7 @@ fn limiter_withdrawal_never_lifts_above_pretrial_cap() -> io::Result<()> {
         confirmed:true,source:"window".into(),..Input::default()};
     input.sample.stat_power="on";input.sample.psi_pct=0;
     for i in 1..=5 {
-        m.put("proc/stat",&format!("cpu0 {} 0 0 {}\n",10*i,90*i))?;
+        m.put("proc/stat",&dynamic_stat(i))?;
         assert!(d.prepare(&m.0).is_some());d.sampled(&m.0,&input,true)?;input.now+=1000;
     }
     m.check("1900800","2112000","600000000");
@@ -1662,7 +1662,7 @@ fn trial_retired_before_slow_sample_and_no_raise_after_external_change() -> io::
         let m=Mirror::new()?;
         let p=&m.0;
         let base=CONF.replace("CPU_PCT_LITTLE=55","CPU_PCT_LITTLE=56");
-        fs::write(p.config(),format!("{base}LIMITER=1\nR4_OPT_LIMITER=1\n"))?;
+        fs::write(p.config(),format!("{base}LIMITER=1\nR4_OPT_LIMITER=1\nR4_OPT_DYNAMIC=1\n"))?;
         m.put(&format!("{C}/policy0/cpuinfo_cur_freq"),"1996800")?;
         m.put("proc/pressure/cpu","some avg10=0.00 total=1000\n")?;
         let mut d=Daemon::claim(p)?;
@@ -1670,7 +1670,7 @@ fn trial_retired_before_slow_sample_and_no_raise_after_external_change() -> io::
             confirmed:true,source:"window".into(),..Input::default()};
         x.sample.stat_power="on";x.sample.psi_pct=0;
         for i in 1..=5 {
-            m.put("proc/stat",&format!("cpu0 {} 0 0 {}\n",10*i,90*i))?;
+            m.put("proc/stat",&dynamic_stat(i))?;
             assert!(d.prepare(p).is_some());d.sampled(p,&x,true)?;x.now+=1000;
         }
         assert!(d.active_trial());m.check("1900800","2112000","600000000");
@@ -1903,4 +1903,51 @@ fn external_raise_during_strict_trial_cancels_the_old_retraction()->io::Result<(
     let s=load_at(&m,&mut d,t,13,"dev.daily",1<<6)?;
     contains_all(&s,&["cpu_submitted_6=0","cpu_result_6=matched"]);
     assert!(d.finish()?.is_empty());m.check("3628800","2438400","900000000");Ok(())
+}
+
+fn dynamic_stat(i:i64)->String{
+    (0..8).map(|cpu|format!("cpu{cpu} {} 0 0 {}\n",10*i,90*i)).collect()
+}
+
+#[test]
+fn dynamic_never_carries_over_to_another_app_or_reclaims_an_external_floor()->io::Result<()> {
+    for reason in ["busy","touch","external","focus","charge","gap","changed","timeout","floor"] {
+        let m=Mirror::new()?;let p=&m.0;
+        let base=CONF.replace("CPU_PCT_LITTLE=55","CPU_PCT_LITTLE=56");
+        fs::write(p.config(),format!("{base}LIMITER=1\nR4_OPT_LIMITER=1\nR4_OPT_DYNAMIC=1\nCHG_UNCAP=0\n"))?;
+        let max=format!("{C}/policy0/scaling_max_freq");
+        m.put(&format!("{C}/policy0/cpuinfo_cur_freq"),"1996800")?;
+        m.put("proc/pressure/cpu","some avg10=0.00 total=1000\n")?;
+        let mut d=Daemon::claim(p)?;
+        let mut x=Input{now:mono_ms(),screen:Some(true),package:Some("dev.daily".into()),confirmed:true,source:"window".into(),..Input::default()};
+        x.sample.stat_power="on";x.sample.psi_pct=0;x.sample.power_mw=1200;
+        for i in 0..=10 {
+            m.put("proc/stat",&dynamic_stat(i+1))?;
+            assert!(d.prepare(p).is_some());let out=d.sampled(p,&x,true)?;
+            if i<10 {assert!(!d.active_trial());} else {contains_all(&out,&["lim=1","lmwhy=matched"]);assert!(out.contains("dc_counts=1,1,0,"));}
+            x.now+=350;
+        }
+        assert!(d.active_trial());m.check("1900800","2112000","600000000");
+        match reason {
+            "touch"=>{d.retire_short_trial(p)?;},
+            "external"=>{m.put(&max,"1536000")?;d.retire_short_trial(p)?;},
+            "charge"=>x.sample.charging=true,
+            "focus"=>x.package=Some("dev.other".into()),
+            "gap"=>{x.confirmed=false;x.package=None;},
+            "timeout"=>x.now+=1500,
+            "changed"=>{fs::write(p.config(),base.replace("LITTLE=56","LITTLE=44"))?;assert!(d.prepare(p).is_some());},
+            "floor"=>m.put(&max,"787200")?,
+            _=>x.sample.psi_pct=98,
+        }
+        let out=d.sampled(p,&x,true)?;
+        assert!(!d.active_trial(),"{reason}");assert!(out.contains("\nlim=0\n"));
+        let expected=match reason{"external"|"changed"=>"1536000","floor"=>"787200",_=>"1996800"};
+        m.check(expected,"2112000","600000000");
+        if !matches!(reason,"gap"|"charge"|"changed"|"floor"){
+            m.put(&max,"2112000")?;x.now+=350;d.sampled(p,&x,true)?;
+            m.check("1996800","2112000","600000000");
+        }
+        assert!(d.finish()?.is_empty());
+        if reason=="floor"{assert_eq!(fs::read_to_string(p.root.join(&max))?.trim(),"787200");}
+    }Ok(())
 }

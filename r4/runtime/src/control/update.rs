@@ -125,7 +125,8 @@ pub(super) fn plan(text: &str, cmd: &str, args: &[&str]) -> Result<(usize, Strin
     for line in text.split_terminator('\n') {
         if let Some((raw, _)) = line.split_once('=') {
             let key = raw.trim_ascii();
-            if (key=="R4_OPT_GPU_FLOORS" && edits.contains_key("GPU_BOOST_OFF"))
+            if (key=="R4_OPT_DYNAMIC" && (edits.contains_key("LIMITER") || edits.contains_key("LIMITER_APPS") || edits.contains_key("STRATEGY")))
+                || (key=="R4_OPT_GPU_FLOORS" && edits.contains_key("GPU_BOOST_OFF"))
                 || (renew && key=="R4_OPT_KT_PRESETS") || edits.contains_key(key)
                 || key.strip_prefix("R4_OPT_").is_some_and(|k| schema::opt_in(k) && edits.contains_key(k))
                 || key.strip_prefix("AI_CAP_").is_some_and(|k| schema::cap(k) && edits.contains_key(k)) {
@@ -140,6 +141,9 @@ pub(super) fn plan(text: &str, cmd: &str, args: &[&str]) -> Result<(usize, Strin
         if schema::opt_in(key) { let _ = writeln!(body, "R4_OPT_{key}={}", u8::from(!import)); }
     }
     if !import && edits.get("GPU_BOOST_OFF")==Some(&"1"){body.push_str("R4_OPT_GPU_FLOORS=1\n");}
+    if !import && edits.get("LIMITER")==Some(&"1") && !edits.contains_key("STRATEGY") && old.get("STRATEGY")==Some("cap") {
+        body.push_str("R4_OPT_DYNAMIC=1\n");
+    }
     if retain || (!import && cpuset_edit==Some("1")) { body.push_str("R4_OPT_KT_PRESETS=1\n"); }
     let fields = crate::config::Fields::parse(&body);
     if ["BIG_MIN", "BIG_OFFLINE"].iter().all(|k| fields.get(k)==Some("1") && fields.get(&format!("R4_OPT_{k}"))==Some("1")) {

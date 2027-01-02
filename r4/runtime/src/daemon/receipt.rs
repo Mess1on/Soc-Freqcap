@@ -338,7 +338,7 @@ impl Daemon {
             self.events.arm(input.now,alerts);
             self.eff.note_arms(if self.events.stream.backend()==1 {quiet}else{0});
         } else {self.eff.idle_axes=0;}
-        // Phase 2 is post-action observation only. No proposed ceiling is
+        // Post-action observation only. No proposed ceiling is
         // returned to apply_cpu and no input stream is opened.
         let sample=&input.sample;
         let now_boot=crate::service::elapsed_ms();

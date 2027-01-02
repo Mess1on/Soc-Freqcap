@@ -55,6 +55,11 @@ pub(super) fn render(text: &str, export: bool) -> String {
     else if !export { values.entry(EVIDENCE).or_insert("0"); }
     if !export { values.entry("CHG_UNCAP").or_insert("1"); }
 
+    if !export {
+        let f=crate::config::Fields::parse(text);
+        if f.get("R4_OPT_DYNAMIC")!=Some("1") || f.get("LIMITER")!=Some("1") || f.get("R4_OPT_LIMITER")!=Some("1")
+            || (f.contains("LIMITER_APPS") && f.get("LIMITER_APPS")!=Some("1")) {values.insert("LIMITER","0");}
+    }
     if !export && crate::config::Fields::parse(text).get("R4_OPT_GPU_FLOORS")!=Some("1") {
         values.insert("GPU_BOOST_OFF","0");
     }

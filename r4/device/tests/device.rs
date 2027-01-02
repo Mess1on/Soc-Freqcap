@@ -1237,3 +1237,27 @@ fn kgsl_thermal_and_gmu_readbacks_do_not_change_the_control_axis()->io::Result<(
     assert_eq!(e.gpu_ui("")?.unwrap().limit_hz,Some(600000000));
     assert!(!f.0.join(JOURNAL).exists());Ok(())
 }
+
+#[test]
+fn dynamic_bound_step_cannot_bypass_an_external_cap_or_table_change()->io::Result<()>{
+    let f=Fixture::cpu()?;let table=MAX0.replace("scaling_max_freq","scaling_available_frequencies");
+    f.put(&table,"384000 787200 1555200 1785600 1996800 2112000 3628800")?;
+    let mut e=f.engine()?;e.foreground_context(1);let p=e.topology()?.remove(0);
+    assert!(!e.dynamic_step(&p,1996800,1785600,&||true)?.submitted);
+    assert!(e.foreground_patrol(&p,1996800,false,None,&||true)?.submitted);
+    assert!(!e.try_owned_step(0,1996800,1785600,&||true)?.submitted);
+    assert!(!e.dynamic_step(&p,1996800,1555200,&||true)?.submitted);
+    f.put(&table,"384000 787200 1555200 1785600 1900800 1996800 2112000 3628800")?;
+    assert!(!e.dynamic_step(&p,1996800,1785600,&||true)?.submitted);
+    f.put(&table,"384000 787200 1555200 1785600 1996800 2112000 3628800")?;
+    let permit=std::cell::Cell::new(0);
+    assert!(!e.dynamic_step(&p,1996800,1785600,&||{permit.set(permit.get()+1);permit.get()<3})?.submitted);
+    assert_eq!(permit.get(),3);assert_eq!(f.read(MAX0)?.trim(),"1996800");
+    assert!(e.dynamic_step(&p,1996800,1785600,&||true)?.submitted);
+    assert!(e.withdraw_cpu(0,1785600,1996800)?);
+    assert_eq!(f.read(MAX0)?.trim(),"1996800");
+    assert!(e.dynamic_step(&p,1996800,1785600,&||true)?.submitted);
+    f.put(MAX0,"1555200")?;e.withdraw_cpu(0,1785600,1996800)?;
+    assert_eq!(f.read(MAX0)?.trim(),"1555200");assert!(e.handoff()?.is_empty());
+    assert_eq!(f.read(MAX0)?.trim(),"1555200");Ok(())
+}

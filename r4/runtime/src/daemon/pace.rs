@@ -8,7 +8,7 @@ use super::audit::Block;
 // No positive permission comes from this predicate.
 pub(super) fn wide_only(p:&super::Policy,base:i64)->bool{
     base>p.hw_min && p.hw_min>0 && base<=p.hw_max && !p.boost.contains(&base)
-        && p.frequencies.contains(&base) && p.snap(base-1).is_some_and(|n|n>=p.hw_min && 10*n<9*base)
+        && p.frequencies.contains(&base) && p.snap(base-1).is_some_and(|n|n>=p.hw_min && 100*n<86*base)
 }
 
 pub(crate) const EXTRA:i32=300;

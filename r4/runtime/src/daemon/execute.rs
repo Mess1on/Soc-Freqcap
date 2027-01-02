@@ -83,7 +83,8 @@ impl Daemon {
         self.plans = [CpuPlan::default(); 16];
         self.random = [None; 16];
         self.retry_handoff = true;
-        self.temporary = [None; 16];
+        if self.active_trial(){self.limiter.lost(crate::mono_ms(),"recovery");}
+        self.temporary = [None; 16];self.fence=None;
         self.contact.reset();
         self.game_pending |= self.game_cap.take().is_some();
         let left = if quiet {self.e.dark_handoff()?} else {self.e.handoff()?};
@@ -170,6 +171,18 @@ impl Daemon {
         input: &Input,
         decision: Decision,
     ) -> io::Result<sf_fas::Report> {
+        // Direct callers and configuration transitions must not carry a
+        // short step into a new frame, even when the next action is Hold.
+        if self.active_trial() {
+            let mut ceiling=i64::MAX;
+            if let Some((i,_))=self.temporary.iter().enumerate().find(|(_,x)|x.is_some_and(|v|!v.park)) {
+                if let Some(pol)=self.e.topology()?.iter().find(|q|q.id==i as u32){
+                    let base=input.frame.cpu(&self.cfg,pol,self.e.cpu_min(pol.id).unwrap_or(0));
+                    ceiling=pol.snap(decision.apply.ceiling(pol,base)).unwrap_or(0);
+                }
+            }
+            self.end_dynamic(p,"focus",ceiling)?;
+        }
         self.begin_frame(p, input, &decision)?;
         self.standby_action(p, input)?;
         self.dispatch_action(p, input, &decision.apply)?;
@@ -208,7 +221,7 @@ impl Daemon {
         }
         if decision.reset_drift {
             self.contact.reset();
-            self.limiter=Default::default();
+            self.limiter.lost(input.now,"focus");
             self.e.reset_cpu_observations();
             for plan in &mut self.plans {plan.forget_denial();}
             self.eff.invalidate();
@@ -228,7 +241,7 @@ impl Daemon {
             self.controls.set_scene_core(0, false);
             // Re-online CPUs and restore task groups before restoring affinity.
             self.controls.release(p)?;
-            self.limiter = Default::default();
+            self.limiter.lost(input.now,"guard");
         }
         // 线程按包独立巡检。焦点切换与频控场景交接不撤销其他进程的规则。
         self.session.clone_from(&input.package);
@@ -360,30 +373,29 @@ impl Daemon {
                 }
             }
         }
-        // Negative preflight only. No estimate here can start or extend a trial.
-        // Never suppress cleanup and do not let the random path inherit a grant.
-        let dormant=apply.limiter && !self.retry_handoff && self.game_cap.is_none()
-            && self.temporary.iter().all(Option::is_none) && self.random.iter().all(Option::is_none)
-            && (self.cfg.cpumax_random_drop_pct>0 || self.cfg.cpumax_half_step
-                || self.no_neighbour(input,apply,&policies));
-        let limiter_enabled = apply.limiter && !dormant;
+        // Choose a single physical domain before any dwell. No current
+        // application, no adjacent point or no owned base means no new lease.
+        let pick=if apply.limiter && !apply.min_requested && !self.retry_handoff && self.controls.offline()==0
+            && !self.cfg.cpumax_half_step && self.cfg.cpumax_random_drop_pct==0 && input.frame.ai==[0;3]
+            && self.random.iter().all(Option::is_none) && self.temporary.iter().all(Option::is_none)
+            && self.topology==policies {crate::limiter::Limiter::select(&policies)} else {None};
+        let dormant=apply.limiter && (pick.is_none() || self.no_neighbour(input,apply,&policies));
+        let mut run=None;
         if dormant {
             if let Some(a)=self.eff.audit.as_mut(){a.skipped();}
-            self.limiter.interrupt(input.now);
+            self.limiter.lost(input.now,if self.cfg.cpumax_half_step || self.cfg.cpumax_random_drop_pct>0 {"conflict"}else if pick.is_none(){"domain"}else{"no_step"});
             self.contact.reset();
-        }
-        if limiter_enabled {
-            let busy = !self.check_interaction(p,input);
-            if !busy && p.root==std::path::Path::new("/") {
-                self.eff.eco.map.refresh(&p.root,&policies,crate::mono_ms());
+        } else if let Some(id)=pick {
+            let q=policies.iter().find(|v|v.id==id).unwrap();
+            let b=input.frame.cpu(&self.cfg,q,0);let goal=q.snap(apply.ceiling(q,b)).unwrap_or(0);
+            if self.limiter.is_cooling(input.now) {self.limiter.lost(input.now,"backoff");}
+            else if !self.e.holding_cpu(id,goal) {self.limiter.lost(input.now,"unowned");}
+            else if !self.check_interaction(p,input){self.limiter.interrupt(input.now);}
+            else {
+                self.eff.eco.map.refresh(&p.root,&policies,input.now);
+                self.limiter.sample(p,input,&policies); run=Some(id);
             }
-            if busy {self.limiter.interrupt(input.now);} else {
-                self.limiter.sample(p, &self.cfg, input, &policies);
-            }
-        } else if !dormant {
-            self.limiter = Default::default();
-            self.contact.reset();
-        }
+        } else {self.limiter.lost(input.now,"off");self.contact.reset();}
         let evidence_ok = self.evidence(p, input, apply, &policies);
         let mut goals = [0u32; 16];
         // Topology changes cannot transfer a dwell to an absent policy.
@@ -396,7 +408,7 @@ impl Daemon {
                 continue;
             }
             seen |= 1 << i;
-            if !self.apply_cpu(p, input, apply, &policy, (evidence_ok,dormant), &mut goals)? {
+            if !self.apply_cpu(p, input, apply, &policy, (evidence_ok,run!=Some(policy.id)), &mut goals)? {
                 return Ok(());
             }
         }
@@ -407,6 +419,7 @@ impl Daemon {
                 self.cpu[i] = Report::default();
             }
         }
+        if self.active_trial() && !self.permitted(p){self.end_dynamic(p,"guard",0)?;return Ok(());}
         // The final readback, not this proposal, decides event sensitivity.
         self.events.armed=goals;
         self.apply_gpu(p, input, apply.gpu_pct)
@@ -441,7 +454,7 @@ impl Daemon {
         // The limiter needs Min, Cur and Max from the same policy snapshot.
         // AI and BIG_MIN alone only need Min. The writer rechecks the floor.
         let live = if limiter_enabled && !requested && !dormant {
-            Some(self.e.cpu(policy.id)?)
+            Some(self.e.cpu_display(policy.id)?)
         } else {
             None
         };
@@ -473,20 +486,20 @@ impl Daemon {
                 )
             })
         };
-        if !park && trial.is_some_and(|next| {
-            let other=self.temporary.iter().enumerate().any(|(j,t)|j!=i && t.is_some());
-            let held=self.temporary[i].map_or(baseline,|old|old.applied);
-            other || !self.e.holding_cpu(policy.id,held) || !self.e.owns_cpu_request(policy.id)
-                || policy.boost.contains(&next) || policy.boost.contains(&baseline)
-                || self.eff.eco.map.assess(policy.id,baseline,next)==Some(false)
-                || (p.root==std::path::Path::new("/") && (self.eff.eco.map.assess(policy.id,baseline,next)!=Some(true)
-                    || !self.contact.check(p,crate::mono_ms()) || self.random.iter().any(Option::is_some)
+        if let Some(next)=trial.filter(|_| !park) {
+            let live_device=p.root==std::path::Path::new("/");
+            let model=self.eff.eco.map.dynamic(policy,baseline,next);
+            let narrow=next*100>=baseline*90;
+            let eligible=if narrow {self.eff.eco.map.assess(policy.id,baseline,next)==Some(true) || model} else {model};
+            let pending=self.e.pending();
+            let veto=if !eligible && (live_device || !narrow || self.eff.eco.map.assess(policy.id,baseline,next).is_some()) {Some("model")}
+                else if !self.e.holding_cpu(policy.id,baseline) || !self.e.owns_cpu_request(policy.id) {Some("unowned")}
+                else if self.temporary.iter().any(Option::is_some) || self.random.iter().any(Option::is_some)
                     || self.threads.has_pending() || self.submitted.iter().any(|s|*s) || self.retry_handoff
-                    || {let pending=self.e.pending();pending.settling!=0 || pending.fault || pending.masked!=0
-                        || pending.walt || pending.msm || pending.mtk}))
-                || !self.eff.eco.can_try(policy.id,now)
-        }) {
-            self.limiter.reject(i,now);trial=None;
+                    || pending.settling!=0 || pending.fault || pending.masked!=0 || pending.walt || pending.msm || pending.mtk
+                    || !self.eff.eco.can_try(policy.id,now) {Some("recovery")}
+                else if live_device && !self.arm_fence(p,input){Some("focus")}else{None};
+            if let Some(why)=veto {self.limiter.reject(now,why);trial=None;}
         }
         let target = apply.ceiling(policy, trial.unwrap_or(base));
         // Keep the trial identity separately: the last receipt is cleared
@@ -603,20 +616,29 @@ impl Daemon {
                 if denied.is_some(){ self.eff.eco.fast_denials+=1; }
                 let result=if trial.is_some() && !park {
                     if !self.before_submit(p)? { return Ok(false); }
-                    let (owner,cfg,stamp,contact)=(&self.owner,&self.cfg,self.stamp,&self.contact);
+                    let (owner,cfg,stamp,contact,fence)=(&self.owner,&self.cfg,self.stamp,&self.contact,&self.fence);
                     let permit=||Self::authorized(owner,cfg,stamp,p) && (p.root!=std::path::Path::new("/") ||
-                        (contact.quiet() && sf_sensors::charging_now(&p.root)==Some(false)
+                        (fence.as_ref().is_some_and(|f|f.stable(&p.root)) && contact.quiet() && sf_sensors::charging_now(&p.root)==Some(false)
                             && (0..=220).contains(&crate::mono_ms().saturating_sub(now))));
                     submit(&mut self.e, &mut self.events.stats, &mut self.submitted, Axis::Cpu(i),
-                        |e| e.try_owned_step(policy.id,baseline,target,&permit).map(Some))?
+                        |e| e.dynamic_step(policy,baseline,target,&permit).map(Some))?
                 } else {match denied {Some(r)=>Some(r), None=>self.patrol(p, policy, target, park, half_step, extra)?}};
                 let Some(r) = result else {
                     return Ok(false);
                 };
                 if retry_peak && r.submitted {self.eff.peak_submits=self.eff.peak_submits.saturating_add(1);}
-                if trial.is_some() && !park && !r.submitted { self.limiter.reject(i,now); }
+                if trial.is_some() && !park && !r.submitted { self.fence=None; self.limiter.reject(now,"veto"); }
                 if trial.is_some() && r.submitted {
                     self.temporary[i] = Some(super::Temporary {applied:r.target,baseline,members:policy.members,park});
+                    if !park {
+                        let ok=r.status==sf_device::Status::Applied && r.actual==Some(target) && self.e.holding_cpu(policy.id,target);
+                        self.limiter.submitted(if p.root==std::path::Path::new("/"){crate::mono_ms()}else{now},ok);
+                        self.trial_boot=crate::service::elapsed_ms();
+                        if !ok || !self.permitted(p) || (p.root==std::path::Path::new("/") && !self.contact.quiet()) {
+                            self.end_dynamic(p,if ok {"touch"}else{"external"},baseline)?;
+                            self.cpu[i]=Report::idle(baseline,"unconfirmed");return Ok(false);
+                        }
+                    }
                 }
                 if strict_now {
                     if let Some(x) = extra {

@@ -683,7 +683,16 @@ impl Engine {
     /// exact adjacent non-boost OPP again inside the normal writer.
     pub fn try_owned_step(&mut self,id:u32,base:i64,next:i64,guard:&dyn Fn()->bool)->io::Result<Outcome> {
         if id>=16 || base<=next || next<=0 {return Err(invalid());}
-        self.checked_ceiling(id,next,false,false,None,Some((base,guard)),None)
+        self.checked_ceiling(id,next,false,false,None,Some((base,guard,90)),None)
+    }
+
+    /// Explicit short-lease writer. Keep the existing 90% contract for all
+    /// other callers. Bind the exception to the exact selected cluster.
+    pub fn dynamic_step(&mut self, selected:&Policy,base:i64,next:i64,guard:&dyn Fn()->bool)->io::Result<Outcome>{
+        if selected.id>=16 || base<=next || next<=0 || base>MAX || self.context.is_none() || self.screen_off || !guard(){
+            return Ok(Outcome::new(Status::Rejected,next,None));
+        }
+        self.checked_ceiling(selected.id,next,false,false,None,Some((base,guard,86)),Some((selected,guard)))
     }
     /// Bind the normal proposal to its exact frequency domain. Recheck the
     /// coordinator lease after journaling and immediately before fd validation.
@@ -694,7 +703,7 @@ impl Engine {
     }
     #[allow(clippy::too_many_arguments)]
     fn checked_ceiling(&mut self,id:u32,target_khz:i64,park:bool,half_step:bool,extra:Option<i64>,
-        trial: Option<(i64,&dyn Fn()->bool)>, expected: Option<(&Policy,&dyn Fn()->bool)>) -> io::Result<Outcome> {
+        trial: Option<(i64,&dyn Fn()->bool,i64)>, expected: Option<(&Policy,&dyn Fn()->bool)>) -> io::Result<Outcome> {
         let path = max_path(id);
         let index = id as usize;
         // Consume the earlier observation even on I/O failure. Only a new
@@ -769,10 +778,10 @@ impl Engine {
             self.samples[index] = None;
             return Ok(Outcome::new(Status::Unconfirmed, 0, Some(node.raw)));
         }
-        if let Some((normal,guard))=trial {
+        if let Some((normal,guard,percent))=trial {
             if !owned || node.raw!=normal || !self.settled(&path,node) || base!=target_khz
                 || !p.frequencies.contains(&normal) || p.snap(normal-1)!=Some(base)
-                || base*100<normal*90 || p.boost.contains(&normal) || p.boost.contains(&base) || !guard(){
+                || base*100<normal*percent || p.boost.contains(&normal) || p.boost.contains(&base) || !guard(){
                 return Ok(Outcome::new(Status::Rejected,base,Some(node.raw)));
             }
         }
@@ -863,7 +872,7 @@ impl Engine {
                 }
             }
             floor(root, &p, node, base, goal, park)?;
-            if trial.is_some_and(|(_,permit)|!permit()) || expected.is_some_and(|(_,permit)|!permit()) {return Err(invalid());}
+            if trial.is_some_and(|(_,permit,_)|!permit()) || (trial.is_none() && expected.is_some_and(|(_,permit)|!permit())) {return Err(invalid());}
             Ok(())
         })?;
         let out=self.outcome(&path, node, goal, submitted, Some)?;

@@ -43,6 +43,25 @@ impl Focus {
     }
 }
 
+/// A fresh, strict, cancellable check for a short user-authorized experiment.
+/// No fallback, no focus caching and no foreground identity returned to callers.
+pub struct FocusFence { prior:Snapshot, uid:u32 }
+impl FocusFence {
+    pub fn acquire(path:&Path,name:&str,protected:impl Fn(&str)->bool,keep:impl Fn()->bool)->Option<Self>{
+        let root=Root::new(path).ok()?;
+        let prior=Snapshot::read(&root,true);
+        if prior.hint.as_ref().is_some_and(|h| !h.verified || h.package!=name) || !keep(){return None;}
+        let uid=window::one_visible(&root,name,&keep)?;
+        if !prior.top.passive_only(&root,name,uid,&protected) || !prior.unchanged(&root,true) || !keep(){return None;}
+        Some(Self{prior,uid})
+    }
+    pub fn stable(&self,path:&Path)->bool{Root::new(path).is_ok_and(|root|self.prior.unchanged(&root,true))}
+    pub fn same_window(&self,path:&Path,name:&str,keep:impl Fn()->bool)->bool{
+        let Ok(root)=Root::new(path) else{return false;};
+        window::one_visible(&root,name,keep)==Some(self.uid) && self.prior.unchanged(&root,true)
+    }
+}
+
 #[derive(Default)]
 pub struct Observer {
     root: Option<(u64, u64)>,

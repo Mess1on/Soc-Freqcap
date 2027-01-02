@@ -618,7 +618,7 @@ fn private_audit_has_no_authority_or_export_and_invalidates()->io::Result<()>{
 #[test]
 fn impossible_step_saves_work_but_never_grants_event_coalescing()->io::Result<()>{
     let mut m=Mirror::new()?;m.0.replay_age_ms=Some(0);let p=&m.0;
-    fs::write(p.config(),format!("{CONF}PROBE_CADENCE=1\nECO_AUDIT=1\nR4_OPT_LIMITER=1\nLIMITER=1\n"))?;
+    fs::write(p.config(),format!("{CONF}PROBE_CADENCE=1\nECO_AUDIT=1\nR4_OPT_LIMITER=1\nR4_OPT_DYNAMIC=1\nLIMITER=1\n"))?;
     let mut x=Input{now:10000,screen:Some(true),confirmed:true,package:Some("dev.daily".into()),source:"window".into(),overlay_valid:true,..Input::default()};
     x.sample.stat_power="on";x.sample.power_mw=900;x.sample.psi_pct=0;x.sample.temperature_milli=39000;
     let mut d=Daemon::claim(p)?;assert!(d.prepare(p).is_some());
@@ -642,7 +642,7 @@ fn private_audit_ignores_aliases_and_never_authorizes_control(){
 #[test]
 fn passive_window_still_recaps_vendor_max_and_respects_external_floor()->io::Result<()> {
     let mut m=Mirror::new()?;m.0.replay_age_ms=Some(0);let p=&m.0;
-    fs::write(p.config(),format!("{CONF}PROBE_CADENCE=1\nR4_OPT_LIMITER=1\nLIMITER=1\n"))?;
+    fs::write(p.config(),format!("{CONF}PROBE_CADENCE=1\nR4_OPT_LIMITER=1\nR4_OPT_DYNAMIC=1\nLIMITER=1\n"))?;
     let mut d=Daemon::claim(p)?;
     let mut x=Input{screen:Some(true),confirmed:true,package:Some("dev.ordinary".into()),source:"window".into(),overlay_valid:true,..Input::default()};
     x.sample.stat_power="on";x.sample.power_mw=900;x.sample.psi_pct=0;x.sample.temperature_milli=39000;

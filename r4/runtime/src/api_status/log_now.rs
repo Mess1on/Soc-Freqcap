@@ -36,6 +36,13 @@ fn describe(raw:&str)->Option<String>{
             let _=writeln!(out,"  硬件最低 {hw} / 系统下限 {lo} kHz · {note}（本模块不写 CPU 下限）");
         }
     }
+    if let Ok(v)=f.get("dc_counts").split(',').map(str::parse::<u64>).collect::<Result<Vec<_>,_>>() {
+        if let [sub,matched,exits,rejected,_,_,_,ms,_,_,_]=v.as_slice() {
+            if matched<=sub && exits<=matched && *ms<=exits.saturating_mul(1200) {
+                let _=writeln!(out,"动态封顶 · 提交 {sub} 次 · 确认 {matched} 次 · 结束 {exits} 次 · 否决 {rejected} 次 · 累计试验 {ms} ms");
+            }
+        }
+    }
     if let Some((a,b))=f.get("eff_pace").split_once(',').and_then(|(a,b)|Some((a.parse::<u64>().ok()?,b.parse::<u64>().ok()?))){
         let _=writeln!(out,"窗口巡检 · 延长等待 {a} 次 · 恢复常规复查 {b} 次");
     }
@@ -84,6 +91,8 @@ mod tests {
         assert!(describe(&raw.replace("ta_pending=0\n","")).is_none());
         assert!(describe(&format!("{raw}tick=8\n")).is_none());
         assert!(describe(&raw.replace(crate::VERSION,"earlier")).is_none());
+        assert!(describe(&format!("{raw}dc_counts=3,2,2,1,0,1,0,2031,0,1996800,1785600\n")).unwrap().contains("累计试验 2031 ms"));
+        assert!(!describe(&format!("{raw}dc_counts=1,3,2,1,0,1,0,2031,0,1996800,1785600\n")).unwrap().contains("累计试验"));
         let raised=describe(&format!("{raw}cpu_hw_min_khz_6=300000\ncpu_min_khz_6=633600\neff_pace=42,2\n")).unwrap();
         assert!(raised.contains("硬件最低 300000 / 系统下限 633600") && raised.contains("来源待核查") && raised.contains("延长等待 42 次"));
         let waiting=describe(&format!("{}eff_restore=2,1,7,1\n",raw.replace("handoff_pending=0","handoff_pending=1"))).unwrap();

@@ -252,6 +252,12 @@ impl Input {
     }
 }
 
+pub(crate) fn one_visible(root:&Root,name:&str,keep:impl Fn()->bool)->Option<u32>{
+    let mut windows=Windows::default();
+    if !Query::TrialWindow.guarded(root,|line|windows.line(line),&keep) || !keep(){return None;}
+    windows.passive_uid(name)
+}
+
 pub(crate) fn probe(root: &Root, game: &impl Fn(&str) -> bool, direct_only: bool, passive:&mut Option<u32>) -> (Option<Pick>, bool) {
     *passive=None;
     let mut windows = Windows::default();

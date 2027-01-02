@@ -198,15 +198,20 @@ pub(crate) fn run(p:&Paths)->io::Result<()> {
             let mut merged=false;
             let mut extended=false;
             while !daemon.stopping() {
-                let part=left.min(if daemon.active_trial(){280}else{1600});
+                let part=if daemon.active_trial(){daemon.dynamic_wait()}else{left.min(1600)};
                 let sleeping=daemon.sleeping();
                 let wakes=daemon.wake_count();
                 let lost=daemon.event_loss();
                 let mask=daemon.idle_mask(p,part)?;
                 let edge=daemon.foreground_edge();
+                if daemon.active_trial(){
+                    let uncertain=mask!=0 || edge==Some(true) || lost!=daemon.event_loss();
+                    if daemon.continue_dynamic(p,&sampler.foreground,&mut sampler.sensors,uncertain)? {continue;}
+                    if edge==Some(true){sampler.foreground.invalidate();sampler.strict_edge=true;}
+                    break;
+                }
                 if edge==Some(true){daemon.cancel_pace();sampler.foreground.invalidate();sampler.strict_edge=true;break;}
                 if wakes!=daemon.wake_count() || lost!=daemon.event_loss() || mask!=0 {daemon.cancel_pace();}
-                if daemon.active_trial() {break;}
                 // A single-domain early signal can only be merged up to the
                 // *original* 350 ms deadline. A second event always goes full.
                 if !merged && delay==350 && !sleeping && !daemon.stopping()

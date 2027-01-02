@@ -229,7 +229,8 @@ impl super::Daemon {
             self.contact.reset();
             return false;
         }
-        let ok = self.contact.check(p, x.now);
+        let ok = self.contact.check(p,x.now);
+        if self.contact.recent_touch(x.now){self.limiter.touch_edge();}
         if !ok
             || x.sample.psi_steps != 0
             || x.sample.thermal_steps != 0
@@ -246,7 +247,8 @@ impl super::Daemon {
             || !matches!(x.source.as_str(), "window" | "top")
             || !matches!(x.frame.mode, super::Mode::Global)
             || matches!(x.frame.category, Some(0 | 5))
-            || x.sample.avg10x100 >= 500
+            || x.sample.avg10x100 < 0 || x.sample.avg10x100 >= 500
+            || x.sample.power_mw<=0 || x.sample.adpf>0 || x.sample.skin_c>=40 || x.frame.ai!=[0;3]
             || x.sample.stall >= 50
             || x.sample.temperature_milli <= 0
             || x.sample.temperature_milli >= 75_000
@@ -264,46 +266,65 @@ impl super::Daemon {
         }
         x.now >= self.eff.eco.protected_until
     }
-    /// Do not run a slow WM query while an experimental tightening is active.
-    /// Cancel just this one step before the next sampling cycle. The normal
-    /// coordinator still owns all full handoffs, lock losses and reconfiguration.
-    pub(crate) fn retire_short_trial(&mut self, p: &crate::Paths) -> std::io::Result<()> {
-        let Some((i, old)) = self
-            .temporary
-            .iter()
-            .enumerate()
-            .find_map(|(i, o)| o.filter(|x| !x.park).map(|x| (i, x)))
-        else {
+    /// Short trials have a separate, non-renewable deadline. An ordinary
+    /// observation always begins with no extra step, including on errors.
+    pub(super) fn arm_fence(&mut self,p:&crate::Paths,x:&Input)->bool{
+        let Some(name)=x.package.as_deref() else{return false;};
+        let keep=||self.contact.quiet() && (0..=180).contains(&crate::mono_ms().saturating_sub(x.now));
+        self.fence=sf_foreground::FocusFence::acquire(&p.root,name,|n|self.cfg.is_game(n)||self.cfg.has_app_mode(n),keep);
+        self.fence.is_some()
+    }
+    pub(crate) fn dynamic_wait(&self)->i32{
+        let left=self.limiter.remaining(crate::mono_ms()).min(crate::limiter::PROBE_MS.saturating_sub(crate::service::elapsed_ms().saturating_sub(self.trial_boot)));
+        // Leave space for the 70 ms cancellable focus check. Never extend an
+        // expired trial simply because a normal sampling deadline is later.
+        left.clamp(0,i64::from(crate::limiter::GUARD_POLL_MS)) as i32
+    }
+    pub(super) fn end_dynamic(&mut self,p:&crate::Paths,why:&'static str,ceiling:i64)->std::io::Result<()>{
+        let Some((i,old))=self.temporary.iter().enumerate().find_map(|(i,o)|o.filter(|v|!v.park).map(|v|(i,v)))else{return Ok(());};
+        let now=crate::mono_ms();self.fence=None;
+        self.limiter.lost(now,why);self.eff.eco.guard(now);
+        if why=="touch" {self.limiter.touch_edge();self.eff.eco.key_edges=self.eff.eco.key_edges.saturating_add(1);}
+        if matches!(why,"pressure"|"busy"){self.eff.eco.rebounds=self.eff.eco.rebounds.saturating_add(1);}
+        if !self.owner.alive(){return Err(std::io::ErrorKind::AlreadyExists.into());}
+        let same=self.e.topology()?.iter().any(|q|q.id==i as u32 && q.members==old.members && q.frequencies.contains(&old.baseline)
+            && q.snap(old.baseline-1)==Some(old.applied) && !q.boost.contains(&old.baseline) && !q.boost.contains(&old.applied));
+        // On a changed generation don't invent a restorative goal. The next
+        // prepare() can bind the withdrawal to the tighter of both policies.
+        if !self.permitted(p) && !self.owner.should_stop(){return Ok(());}
+        let back=old.baseline.min(ceiling);
+        if same && !self.owner.should_stop() && !self.retry_handoff && back>0
+            && self.e.withdraw_cpu(i as u32,old.applied,back)? {
+            self.temporary[i]=None;self.plans[i]=Default::default();self.eff.eco.exits+=1;
             return Ok(());
-        };
-        if !self.permitted(p)
-            || self.retry_handoff
-            || self.scene != super::Scene::Normal
-            || self.sleeping()
-        {
-            return Ok(());
         }
-        let now = crate::mono_ms();
-        let edge = !self.contact.check(p, now);
-        if edge {
-            self.eff.eco.key_edges += 1;
-            self.eff.eco.guard(now);
-            self.eff.eco.rebounds = self.eff.eco.rebounds.saturating_add(1);
-        }
-        self.limiter.interrupt(now);
-        if !self.e.topology()?.iter().any(|q| {
-            q.id == i as u32 && q.members == old.members && q.frequencies.contains(&old.baseline)
-        }) || !self.permitted(p)
-        {
-            return Ok(());
-        }
-        if self.e.withdraw_cpu(i as u32, old.applied, old.baseline)? {
-            self.temporary[i] = None;
-            self.plans[i] = Default::default();
-            self.eff.eco.exits += 1;
-        } else {
-            self.eff.eco.retried += 1;
-        }
-        Ok(())
+        self.eff.eco.retried+=1;
+        // Escalate a blocked rollback to the original writer's normal
+        // recovery path. Never erase its intent, restore by value or re-arm.
+        self.release_all(p)?;Ok(())
+    }
+    pub(crate) fn retire_short_trial(&mut self,p:&crate::Paths)->std::io::Result<()>{
+        self.end_dynamic(p,"guard",i64::MAX)
+    }
+    pub(crate) fn continue_dynamic(&mut self,p:&crate::Paths,observer:&sf_foreground::Observer,sensors:&mut sf_sensors::Monitor,edge:bool)->std::io::Result<bool>{
+        let Some((i,old))=self.temporary.iter().enumerate().find_map(|(i,o)|o.filter(|v|!v.park).map(|v|(i,v)))else{return Ok(false);};
+        let now=crate::mono_ms();let boot=crate::service::elapsed_ms();
+        let due=|| self.limiter.remaining(crate::mono_ms())>0 && (0..crate::limiter::PROBE_MS).contains(&crate::service::elapsed_ms().saturating_sub(self.trial_boot));
+        let veto=if !self.contact.quiet() {Some("touch")}
+            else if edge || self.scene!=super::Scene::Normal || self.retry_handoff || self.sleeping() || !self.permitted(p) || !self.cfg.enabled("LIMITER") {Some("guard")}
+            else if !due(){Some("trial_expired")}
+            else if sf_sensors::charging_now(&p.root)!=Some(false) {Some("charging")}
+            else if self.limiter.stale(i as u32,old.baseline) || !self.e.holding_cpu(i as u32,old.applied) || !self.limiter.unchanged(&self.e.topology()?,self.e.cpu_min(i as u32).unwrap_or(0)) {Some("external")}
+            else if !sensors.ceiling_safe(&p.root,boot) {Some("guard")}
+            else if observer.changed(&p.root) || !self.fence.as_ref().zip(self.session.as_deref()).is_some_and(|(f,app)|{
+                f.stable(&p.root) && f.same_window(&p.root,app,|| self.contact.quiet() && due())
+            }) {Some(if self.contact.quiet(){"focus"}else{"touch"})}
+            else if !due(){Some("trial_expired")}
+            else if !self.permitted(p) || !self.e.holding_cpu(i as u32,old.applied){Some("external")}
+            else if self.limiter.active_pressure(p,now){Some("pressure")}
+            else if !self.contact.quiet(){Some("touch")}
+            else {None};
+        if let Some(reason)=veto {self.end_dynamic(p,reason,i64::MAX)?;return Ok(false);}
+        Ok(true)
     }
 }

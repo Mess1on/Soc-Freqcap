@@ -74,7 +74,7 @@ impl<'a> Rows<'a> {
             // fields are not emitted, but some are needed for validation.
             if !hardware
                 && !allowed(k)
-                && !matches!(k, "cap_pending" | "ver" | "config_failures")
+                && !matches!(k, "cap_pending" | "ver" | "config_failures" | "dc_counts")
                 && !numbered(k, "cpucur_")
                 && !numbered(k, "cpu_max_khz_")
                 && !numbered(k, "cpu_min_khz_")

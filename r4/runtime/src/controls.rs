@@ -925,7 +925,7 @@ impl Controls {
             .owned
             .keys()
             .any(|k| matches!(k, Key::Kernel(..) | Key::Cpuset(_)));
-        let _=writeln!(out,"r4_boost={}\nr4_boost_scene={}\nr4_offline={}\nr4_min={}\nr4_kernel={}\nr4_cpuset={}\nkt_cpuset_presets=1\nr4_limiter=1\nr4_threads=1\nr4_fas=1",
+        let _=writeln!(out,"r4_boost={}\nr4_boost_scene={}\nr4_offline={}\nr4_min={}\nr4_kernel={}\nr4_cpuset={}\nkt_cpuset_presets=1\nr4_limiter=1\nr4_dynamic=1\nr4_threads=1\nr4_fas=1",
             u8::from(!self.boost.entries.is_empty()),u8::from(!self.boost.entries.is_empty()),u8::from(self.online),u8::from(self.min),u8::from(!self.kernel.is_empty()),u8::from(self.cpuset_supported));
         let src=if self.boost.entries.is_empty(){"none"}else{self.boost.source};
         let detail=if self.gpu_state=="blocked" {"conflict"}

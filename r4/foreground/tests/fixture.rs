@@ -549,3 +549,20 @@ fn idle_ime_child_needs_two_negative_flags_and_no_other_focus(){
     f.write(WINDOW,SAME);f.write("proc/37/cmdline","dev.accessibility:overlay");
     o.sample(&f.0,2000,false);o.sample(&f.0,2400,false);assert!(!o.checkpoint_lit(&f.0,"dev.daily",2750,|_|false));
 }
+
+#[test]
+fn dynamic_requires_fresh_exclusive_window_and_can_cancel_during_read(){
+    let f=mixed_fixture();
+    let fresh=||sf_foreground::FocusFence::acquire(&f.0,"dev.daily",|_|false,||true);
+    let g=fresh().expect("one verified visible task");
+    assert!(g.same_window(&f.0,"dev.daily",||true));
+    assert!(!g.same_window(&f.0,"dev.daily",||false));
+    assert!(!g.same_window(&f.0,"dev.other",||true));
+    for key in ["mImeShowing=false","mIsImeShowing=false","mode=fullscreen","mCurrentFocus="]{
+        f.write(WINDOW,&SAME.replace(key,"unknown"));assert!(fresh().is_none());assert!(!g.same_window(&f.0,"dev.daily",||true));
+    }
+    f.write(WINDOW,SAME);assert!(sf_foreground::FocusFence::acquire(&f.0,"dev.daily",|p|p=="dev.worker",||true).is_none());
+    f.write("proc/31/status","Uid: 10352 10352 10352 10353");assert!(fresh().is_none());
+    f.write("proc/31/status","Uid: 10352 10352 10352 10352");
+    f.write("proc/31/stat",&format!("31 (task) S {}303 0", "0 ".repeat(18)));assert!(!g.stable(&f.0));
+}

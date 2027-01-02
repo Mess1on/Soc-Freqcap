@@ -20,7 +20,7 @@ pub use decision::Selector;
 mod drift;
 mod efficiency;
 mod daily;
-mod energy_map;
+pub(crate) mod energy_map;
 mod economy;
 mod pairing;
 mod study;
@@ -191,6 +191,8 @@ pub struct Daemon {
     threads:crate::threads::Threads,
     limiter:crate::limiter::Limiter,
     contact:contact::Contact,
+    fence:Option<sf_foreground::FocusFence>,
+    trial_boot:i64,
     edge:edge::Edge,
     quiet:crate::limiter::QuietLoad,
     random_reason:&'static str,
@@ -234,7 +236,7 @@ impl Daemon {
         let controls=crate::controls::Controls::discover(paths,&topology);
         let cfg=Config::load(paths)?;
         let started=mono_ms();
-        Ok(Self {owner,controls,threads,topology,edge:Default::default(),contact:Default::default(),limiter:Default::default(),random:[None;16],temporary:[None;16],
+        Ok(Self {owner,controls,threads,topology,edge:Default::default(),contact:Default::default(),fence:None,trial_boot:0,limiter:Default::default(),random:[None;16],temporary:[None;16],
             quiet:Default::default(),random_reason:"inactive",
             min_state:"off",trial:Default::default(),game_cap:None,game_pending:false,session:None,selector:Selector::default(),scene:Scene::Recovery,verified_dark:false,e:engine,
             eff:Default::default(),events:Watch::new(paths.root==std::path::Path::new("/")),fas:sf_fas::Observer::default(),stamp:None,cfg,started,tick:0,drift:Default::default(),submitted:[false;17],gpu_before:None,gpu_path:None,
@@ -252,7 +254,7 @@ impl Daemon {
                 self.e.cancel_dark_repeat();
                 self.controls.reset_conflicts();
                 self.drift.iter_mut().for_each(drift::Drift::reset);
-                self.quiet.clear();
+                self.quiet.clear();self.contact.reset();self.limiter.lost(mono_ms(),"guard");
                 self.eff.invalidate();
                 self.e.reset_cpu_observations();
                 let audit=cfg.fields.get("ECO_AUDIT")==Some("1");
@@ -336,7 +338,8 @@ impl Daemon {
         let decision = self.selector.decide(&self.cfg, input, loaded, previous);
         self.verified_dark=loaded && input.screen==Some(false) && input.package.is_none();
         let frame = self.execute(p, input, decision)?;
-        let text = self.observe_receipt(p, input)?.render(&frame.status);
+        let mut text = self.observe_receipt(p, input)?.render(&frame.status);
+        if self.cfg.enabled("LIMITER") {self.limiter.counters(&mut text);}
         self.owner.publish(&text)?;
         Ok(text)
     }

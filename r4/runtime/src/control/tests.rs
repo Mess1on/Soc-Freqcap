@@ -186,3 +186,18 @@ fn retired_floor_knobs_are_not_write_permissions(){
     let out=call(&["conf_import_many","CPU_MIN_LOCK=1","CPU_MIN_PCT_LITTLE=60","GPU_PCT=45"],"STRATEGY=cap\n");
     assert!(out.starts_with("OK 1\n") && !out.contains("CPU_MIN") && out.contains("GPU_PCT=45"));
 }
+
+#[test]
+fn dynamic_caps_need_fresh_local_grant_never_from_old_config_or_import(){
+    let old="STRATEGY=cap\nLIMITER=1\nLIMITER_APPS=1\nR4_OPT_LIMITER=1\n";
+    let check=|s:&str|crate::config::Config::parse(crate::config::Fields::parse(s)).enabled("LIMITER");
+    assert!(!check(old));assert!(call(&["conf_get"],old).contains("\nLIMITER=0\n"));
+    let output=call(&["conf_set_many","LIMITER=1","LIMITER_APPS=1"],old);
+    let body=output.strip_prefix("OK 2\n").unwrap();
+    assert!(check(body));assert!(call(&["conf_get"],body).contains("\nLIMITER=1\n"));
+    assert!(!call(&["conf_export"],body).contains("R4_OPT_DYNAMIC"));
+    for s in ["LIMITER=1","LIMITER_APPS=1","STRATEGY=cap"] {assert!(!check(&call(&["conf_import_many",s],body)));}
+    for s in ["LIMITER=1","LIMITER_APPS=1","R4_OPT_DYNAMIC=1","R4_OPT_LIMITER=1"]{assert!(!check(&format!("{body}{s}\n")));}
+    assert!(!check(&call(&["conf_set","LIMITER","0"],body)));
+    assert!(execute(&["conf_set","R4_OPT_DYNAMIC","1"],old.as_bytes()).is_err());
+}
